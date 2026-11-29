@@ -32,10 +32,10 @@ delta through ``PrivateOutputGate.hold``:
   and held until its transcript is accepted and verified.
 - the assistant's own words picked up by the microphone (echo the canceller
   missed, for example "stood" of "understood") are recognised against the
-  transcript this gate just released (``is_echo``) and are not a newer turn;
-  a tool follow-up that started on such echo continues its chain's request.
-  Any other reply that starts on an echoed activity is verified like any
-  other (and denied: the echo has no owner score).
+  transcript this gate just released (``is_echo``) and are not a newer turn.
+  Echo never authorizes anything: a reply that starts on an echoed activity
+  is still verified for it; without an owner score it is withheld, but it
+  does not end the wake (no one else spoke).
 
 Ordinary non-private conversation is never held.
 """
@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from collections import deque
 from collections.abc import AsyncIterable, Callable
 
@@ -55,18 +56,38 @@ MAX_TRANSCRIPT_SECONDS = 60.0
 _POLL = 0.05
 MAX_HELD_ITEMS = 4096
 MAX_HELD_BYTES = 8 * 1024 * 1024
-# A user transcript is the assistant's own echo when its letters occur, in
+# A user transcript is the assistant's own echo when its words occur, in
 # order and contiguously, in what the assistant said in the last ECHO_WINDOW
-# seconds. ECHO_GRACE: how long a "not echo" answer may still change while the
-# output transcript catches up.
-ECHO_WINDOW_SECONDS = 15.0
+# seconds; only its first word may be the end of a spoken word and its last
+# word the start of one (an echo clipped at either side: "stood" from
+# "understood"). ECHO_GRACE: how long a "not echo" answer may still change
+# while the output transcript catches up.
+ECHO_WINDOW_SECONDS = 10.0
 ECHO_GRACE_SECONDS = 3.0
-ECHO_MIN_LETTERS = 3
+ECHO_MIN_LETTERS = 4
 _ECHO_CACHE = 64
+_WORD = re.compile(r"[^\W_]+")
 
 
-def _letters(text: str) -> str:
-    return "".join(ch for ch in text.casefold() if ch.isalnum())
+def _words(text: str) -> list[str]:
+    return _WORD.findall(text.casefold())
+
+
+def _contains_clipped(spoken: list[str], heard: list[str]) -> bool:
+    n = len(heard)
+    for start in range(len(spoken) - n + 1):
+        window = spoken[start : start + n]
+        if n == 1:
+            if heard[0] in window[0]:
+                return True
+            continue
+        if (
+            window[0].endswith(heard[0])
+            and window[-1].startswith(heard[-1])
+            and window[1:-1] == heard[1:-1]
+        ):
+            return True
+    return False
 
 
 class PrivateOutputGate:
@@ -118,8 +139,8 @@ class PrivateOutputGate:
         ECHO_WINDOW_SECONDS; a positive answer is kept for the turn, a negative
         one may still turn positive for ECHO_GRACE_SECONDS (output transcript
         can lag the audio). Turns shorter than ECHO_MIN_LETTERS letters are
-        never echo. This never authorizes output: a reply that starts on an
-        echoed activity is still verified (and denied) like any other.
+        never echo. This never authorizes output; it only keeps an echo from
+        re-holding an approved reply or ending the wake.
         """
         if turn_id is None or self._turn_text is None:
             return False
@@ -128,13 +149,15 @@ class PrivateOutputGate:
         if cached is not None and (cached[0] or now - cached[1] > ECHO_GRACE_SECONDS):
             return cached[0]
         try:
-            heard = _letters(self._turn_text(turn_id) or "")
+            heard = _words(self._turn_text(turn_id) or "")
         except Exception:  # noqa: BLE001 - unknown text: not echo
-            heard = ""
-        spoken = _letters(
-            " ".join(t for at, t in self._spoken if now - at <= ECHO_WINDOW_SECONDS)
+            heard = []
+        spoken = _words(
+            "".join(t for at, t in self._spoken if now - at <= ECHO_WINDOW_SECONDS)
         )
-        echo = len(heard) >= ECHO_MIN_LETTERS and heard in spoken
+        echo = sum(map(len, heard)) >= ECHO_MIN_LETTERS and _contains_clipped(
+            spoken, heard
+        )
         self._echo[turn_id] = (echo, cached[1] if cached else now)
         while len(self._echo) > _ECHO_CACHE:
             self._echo.pop(next(iter(self._echo)))
@@ -142,28 +165,21 @@ class PrivateOutputGate:
             LOGGER.info("Assistant echo recognised | turn_id=%s", turn_id)
         return echo
 
-    def _request_epoch(self, initial_epoch, chain_epoch=None):
-        """The activity whose request this streaming reply must be verified
-        for: the one it started on, or a newer accepted, non-echo user turn.
-
-        A tool follow-up generation that started on activity whose only
-        transcript is the assistant's own echo (its "let me check" picked up
-        during the tool step) continues its chain's request: ``chain_epoch``.
-        """
+    def _request_epochs(self, initial_epoch) -> tuple:
+        """The activities whose requests this streaming reply must be verified
+        for: the one it started on and, once accepted, the newest later
+        non-echo user turn (both must be the owner's)."""
         if initial_epoch is None:
-            return self._settlement.activity_epoch()
+            return (self._settlement.activity_epoch(),)
         newer = self._settlement.newer_turn(initial_epoch, skip=self.is_echo)
-        if newer is not None:
-            return newer[0]
-        if (
-            chain_epoch is not None
-            and chain_epoch < initial_epoch
-            and self.is_echo(self._settlement.current_request(initial_epoch))
-        ):
-            # Only echo since the chain's request: no one else spoke.
-            if self._settlement.newer_turn(chain_epoch, skip=self.is_echo) is None:
-                return chain_epoch
-        return initial_epoch
+        return (initial_epoch,) if newer is None else (initial_epoch, newer[0])
+
+    @staticmethod
+    def _checked_request(task, request):
+        try:
+            return task.result()[1]
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001
+            return request
 
     def required(self) -> bool:
         return bool(
@@ -221,18 +237,15 @@ class PrivateOutputGate:
         Held output is bounded while waiting for that actual verdict.
         """
         initial_epoch = self._settlement.speech_epoch()
-        chain_request = getattr(self._settlement, "speech_chain_request", None)
-        chain_epoch = None
-        if chain_request is not None and chain_request() is not None:
-            chain_epoch = self._settlement.turn_epoch(chain_request())
         iterator = stream.__aiter__()
         held = deque()
         held_bytes = 0
         approved = None
-        verdict = None
-        verdict_key = None
+        verdicts: tuple = ()
+        verdict_keys = None
         ended = False
         end_deadline = None
+        request = None
         upcoming = asyncio.ensure_future(iterator.__anext__())
         try:
             while True:
@@ -240,28 +253,29 @@ class PrivateOutputGate:
                     self.dropped_frames += len(held)
                     return
                 required = self.required()
-                epoch = self._request_epoch(initial_epoch, chain_epoch)
-                request = self._settlement.current_request(epoch)
-                key = (epoch, request)
+                key = tuple(
+                    (epoch, self._settlement.current_request(epoch))
+                    for epoch in self._request_epochs(initial_epoch)
+                )
+                request = key[-1][1]
                 if approved != key:
                     approved = None
                 if required and held and approved is None:
-                    if verdict_key != key:
-                        verdict = self._shared_verdict(epoch, request)
-                        verdict_key = key
-                    if verdict.done():
-                        try:
-                            checked_request = verdict.result()[1]
-                        except (Exception, asyncio.CancelledError):  # noqa: BLE001
-                            checked_request = request
-                        # A final transcript can arrive while the verdict was
+                    if verdict_keys != key:
+                        verdicts = tuple(self._shared_verdict(*k) for k in key)
+                        verdict_keys = key
+                    if all(v.done() for v in verdicts):
+                        # A final transcript can arrive while a verdict was
                         # waiting. Rebind before using its result, never release
                         # on an earlier turn just because it shares an epoch.
-                        if checked_request != request:
-                            verdict_key = None
+                        if any(
+                            self._checked_request(v, k[1]) != k[1]
+                            for v, k in zip(verdicts, key, strict=True)
+                        ):
+                            verdict_keys = None
                             await asyncio.sleep(0)
                             continue
-                        if not self._decide(verdict, kind):
+                        if not all(self._decide(v, kind) for v in verdicts):
                             self.dropped_frames += len(held)
                             return
                         approved = key
@@ -287,8 +301,7 @@ class PrivateOutputGate:
                 waiting = []
                 if upcoming is not None:
                     waiting.append(upcoming)
-                if verdict is not None and not verdict.done():
-                    waiting.append(verdict)
+                waiting.extend(v for v in verdicts if not v.done())
                 if not waiting:
                     await asyncio.sleep(_POLL)
                     continue
@@ -347,6 +360,17 @@ class PrivateOutputGate:
                 request,
             )
             return True
+        if self.is_echo(request):
+            # The model answered the assistant's own echoed words: withhold the
+            # reply (it has no owner verdict), but no one else spoke, so the
+            # wake is not ended.
+            LOGGER.warning(
+                "Private output withheld | reason=assistant_echo | kind=%s | "
+                "turn_id=%s",
+                kind,
+                request,
+            )
+            return False
         LOGGER.warning(
             "Private output withheld | reason=speaker_not_verified | kind=%s | "
             "turn_id=%s",

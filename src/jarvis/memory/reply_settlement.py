@@ -64,7 +64,6 @@ class ReplySettlement:
         self._turn_epochs: dict[str, int] = {}
         self._epoch_turns: dict[int, str] = {}
         self._speech_epoch = None
-        self._speech_chain_request: str | None = None
         # A reply can start before the first transcript of a wake exists.
         # Missing request identity is not the absence of an active chain.
         self._chain_active = False
@@ -145,10 +144,6 @@ class ReplySettlement:
         if not self._chain_active:
             self._start_chain()
             self._chain_tool = False
-            self._speech_chain_request = None
-        else:
-            # A follow-up generation (after a tool step) of this chain.
-            self._speech_chain_request = self._chain_request
         try:
             self._speech_epoch = self._activity_epoch()
         except Exception:  # noqa: BLE001 - no epoch: per-generation binding off
@@ -248,14 +243,6 @@ class ReplySettlement:
         # whereas mutations retain the chain's original request. A later
         # transcript/epoch cannot authorize output for an untranscribed one.
         return self._epoch_turns.get(epoch)
-
-    def speech_chain_request(self) -> str | None:
-        """For a follow-up generation (after a tool step), the request of the
-        chain it continues; None for a chain's first generation."""
-        return self._speech_chain_request
-
-    def turn_epoch(self, turn_id) -> int | None:
-        return self._turn_epochs.get(turn_id)
 
     def newer_turn(self, epoch, skip=None) -> tuple[int, str] | None:
         """(epoch, turn_id) of the newest accepted user turn of an activity

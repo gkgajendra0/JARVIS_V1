@@ -103,7 +103,8 @@ def test_clear_buffer_removes_pcm_already_queued_in_the_render_player():
     )
     output.clear_buffer()
     assert cleared == [True]
-    assert output._player._buffer == bytearray()
+    # Silenced in place: the PortAudio callback may be between len() and slice.
+    assert output._player._buffer == bytearray(len(b"private queued PCM"))
 
 
 class _QueuedTrack:
@@ -144,6 +145,10 @@ def _pcm_values(buffer) -> set[int]:
     return set(np.frombuffer(bytes(buffer), dtype=np.int16).tolist())
 
 
+def _count(buffer, value) -> int:
+    return int(np.count_nonzero(np.frombuffer(bytes(buffer), dtype=np.int16) == value))
+
+
 async def _until(condition, seconds=2.0):
     for _ in range(int(seconds / 0.01)):
         if condition():
@@ -173,7 +178,7 @@ async def test_clear_flushes_the_stock_player_in_place(monkeypatch, location):
             await _until(lambda: len(player._buffer) >= 96_000 // 2)
         output.clear_buffer()
         await asyncio.sleep(0.25)
-        assert player._buffer == bytearray()
+        assert _pcm_values(player._buffer) <= {0}
         assert player._mixer._queue.qsize() == 0
         # Nothing was torn down: same player, device stream and mixer loop.
         assert output._player is player
@@ -183,8 +188,8 @@ async def test_clear_flushes_the_stock_player_in_place(monkeypatch, location):
         fresh = rtc.AudioFrame(b"\x02\x00" * 480, 48_000, 1, 480)
         for _ in range(20):
             track.queue.put_nowait(fresh)
-        await _until(lambda: len(player._buffer) >= 19_200)
-        assert _pcm_values(player._buffer) == {2}
+        await _until(lambda: _count(player._buffer, 2) >= 9_600)
+        assert _pcm_values(player._buffer) <= {0, 2}
     finally:
         await player.aclose()
 
@@ -201,8 +206,7 @@ async def test_clear_leaves_at_most_one_mixer_chunk_in_flight(monkeypatch):
         await asyncio.sleep(0.02)
         output.clear_buffer()
         await asyncio.sleep(0.3)
-        chunk_bytes = player._mixer._chunk_size * 2
-        assert len(player._buffer) <= chunk_bytes
+        assert _count(player._buffer, 1) <= player._mixer._chunk_size
         assert player._stream.active
     finally:
         await player.aclose()
@@ -224,6 +228,28 @@ async def test_clear_empties_the_track_stream_ring_without_closing_it():
     output.clear_buffer()
     assert len(ring._queue) == 0
     assert output._player._track_streams["TR"][0] is stream
+    # The mixer's next read waits for new audio instead of spinning on a
+    # still-set event with an empty ring (which froze the event loop).
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(ring.get(), 0.2)
+    ring.put("fresh")
+    assert await asyncio.wait_for(ring.get(), 0.2) == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_clear_keeps_the_track_streams_end_marker():
+    from livekit.rtc._utils import RingQueue
+
+    output = MediaDevicesAudioOutput(SimpleNamespace(), output_device=None)
+    ring = RingQueue(10)
+    ring.put("old")
+    ring.put(None)
+    output._source = SimpleNamespace(queued_duration=0.0, clear_queue=lambda: None)
+    output._player = SimpleNamespace(
+        _buffer=bytearray(), _track_streams={"TR": (SimpleNamespace(_queue=ring), 0)}
+    )
+    output.clear_buffer()
+    assert await asyncio.wait_for(ring.get(), 0.2) is None
 
 
 @pytest.mark.asyncio
@@ -243,12 +269,11 @@ async def test_real_output_chain_survives_a_clear(monkeypatch):
         await _until(lambda: bool(player._buffer))
         output.clear_buffer()
         await asyncio.sleep(0.25)
-        player._buffer.clear()  # anything older than the clear is gone now
         await output.capture_frame(rtc.AudioFrame(b"\x02\x00" * 4800, 48_000, 1, 4800))
         assert output._player is player and output._source is source
         assert player._stream is stream and stream.active
         assert player._play_task is play_task and not play_task.done()
-        await _until(lambda: bool(player._buffer))
+        await _until(lambda: _count(player._buffer, 2) > 0)
         assert _pcm_values(player._buffer) <= {0, 2}
     finally:
         await output.aclose()

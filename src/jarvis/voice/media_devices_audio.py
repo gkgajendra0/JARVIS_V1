@@ -242,8 +242,14 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         if player is None:
             return
         render = getattr(player, "_buffer", None)
-        if isinstance(render, bytearray):
-            render.clear()
+        if isinstance(render, bytearray) and render:
+            # Silence it without changing its length: the PortAudio callback
+            # reads len() and then slices on its own thread, and a buffer that
+            # shrinks in between makes it raise, which stops the device stream.
+            # The callback consumes this silence in real time (the mixer only
+            # runs ahead by what has arrived), so the next reply is not delayed
+            # beyond what was already queued for the speaker.
+            render[:] = bytes(len(render))
         mixer = getattr(player, "_mixer", None)
         buffers = getattr(mixer, "_buffers", None)
         if isinstance(buffers, dict):
@@ -263,9 +269,20 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             for item in kept:
                 mixed.put_nowait(item)
         for entry in list(getattr(player, "_track_streams", {}).values()):
-            ring = getattr(getattr(entry[0], "_queue", None), "_queue", None)
-            if isinstance(ring, collections.deque):
-                ring.clear()
+            queue = getattr(entry[0], "_queue", None)
+            ring = getattr(queue, "_queue", None)
+            if not isinstance(ring, collections.deque):
+                continue
+            # Keep the end-of-stream marker. RingQueue.get() loops on its event
+            # while the deque is empty and the event stays set once anything was
+            # put: emptying the deque without clearing the event would make the
+            # mixer spin forever without yielding (frozen event loop).
+            kept = [item for item in ring if item is None]
+            ring.clear()
+            ring.extend(kept)
+            event = getattr(queue, "_event", None)
+            if not ring and isinstance(event, asyncio.Event):
+                event.clear()
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if self._closed:
@@ -428,6 +445,10 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         if source is not None:
             source.clear_queue()
         self._flush_render_queues()
+        # The resampler (Gemini 24 kHz -> 48 kHz) keeps a few ms of the cut
+        # reply; the next reply starts from a fresh one.
+        self._resampler = None
+        self._resampler_input_rate = None
 
         had_current = self._current_samples > 0
         current_sequence = self._current_segment_sequence

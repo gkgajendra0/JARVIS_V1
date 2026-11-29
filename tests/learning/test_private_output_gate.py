@@ -605,7 +605,8 @@ async def test_real_newer_words_are_not_mistaken_for_echo():
 @pytest.mark.asyncio
 async def test_a_reply_to_an_echoed_activity_is_still_verified():
     """Echo recognition never authorizes output: a generation that starts on
-    the echoed activity is held for that turn's verdict like any other."""
+    the echoed activity is held for that turn's verdict like any other (and,
+    with no owner score, withheld)."""
     world = World(echo=True)
     world.say("Which hotel did we book?", score=0.72)
     produce, task = await _approved_stream(world, "transcript")
@@ -618,21 +619,25 @@ async def test_a_reply_to_an_echoed_activity_is_still_verified():
     world.played.clear()
     await asyncio.wait_for(world.model_speaks(PRIVATE), 2)
     assert world.played == []
-    assert world.denied == [echo.turn_id]
+    assert world.denied == []  # withheld; no one else spoke, the wake stays
 
 
-def test_echo_needs_contiguous_letters_of_recent_speech():
+def test_echo_needs_contiguous_words_of_recent_speech():
     async def check():
         world = World(echo=True)
         world.gate.note_spoken("I understood")
         world.gate.note_spoken(" your question.")
         cases = {
-            "stood": True,
+            "stood": True,  # clipped: the end of "understood"
             "Stood?": True,
+            "stood your": True,
             "your question": True,
+            "your quest": True,  # clipped at the end
             "no": False,  # too short to tell apart
             "question your": False,
             "the hotel": False,
+            "top": False,  # under four letters
+            "dyour": False,  # never across a word boundary
         }
         for text, expected in cases.items():
             turn = world.c.accept_turn(ConversationRole.USER, text)
@@ -670,21 +675,42 @@ async def test_pending_output_buffer_is_bounded_and_closes_on_overflow(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_a_tool_follow_up_after_echo_of_let_me_check_continues_its_request():
+async def test_a_tool_follow_up_after_echo_is_withheld_without_ending_the_wake():
     """Jarvis says "Let me check", the microphone picks up "check" during the
-    tool step: the follow-up still answers the verified owner request. Real
-    words from someone else in that gap still hold and deny it."""
-    for interloper, expect in ((None, PRIVATE), ("Tell me too", [])):
+    tool step, and the follow-up starts on that activity. Echo authorizes
+    nothing, so the follow-up is withheld, but no one else spoke, so the wake
+    stays. Real words from someone else in that gap end it."""
+    for interloper in (None, "Tell me too"):
         world = World(echo=True)
         world.say("Which hotel did we book?", score=0.72)
         produce, task = await _approved_stream(world, "transcript")
-        await produce.put("Let me check.")
+        await produce.put("Let me check that.")
         await produce.put(None)
         await asyncio.wait_for(task, 1)
         world.settlement.speech_finished(tool_call=True, interrupted=False)
-        world.say("check", score=None)
-        if interloper is not None:
-            world.say(interloper, score=None)
+        world.say("check that", score=None)
+        other = world.say(interloper, score=None) if interloper else None
         world.played.clear()
         await asyncio.wait_for(world.model_speaks(PRIVATE), 2)
-        assert world.played == expect, interloper
+        assert world.played == [], interloper
+        assert world.denied == ([other.turn_id] if other else []), interloper
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first_score", "expect"), [(0.25, []), (0.72, PRIVATE)])
+async def test_a_newer_owner_turn_never_stands_in_for_an_unverified_start(
+    first_score, expect
+):
+    """A reply starts on speech whose transcript is still pending; the owner
+    then speaks and is verified. The reply is still held for the request it
+    started on (a late transcript of someone else is denied)."""
+    world = World()
+    first = world.say("Which hotel?", resolve=False)
+    task = asyncio.create_task(world.model_speaks(PRIVATE))
+    await asyncio.sleep(0.05)
+    world.say("And the room?", score=0.72)
+    await asyncio.sleep(0.2)
+    assert world.played == []
+    world.book.resolve(first.turn_id, score=first_score, reason="scored")
+    await asyncio.wait_for(task, 2)
+    assert world.played == expect
