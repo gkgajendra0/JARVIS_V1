@@ -31,13 +31,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections import deque
 from collections.abc import AsyncIterable, Callable
 
 LOGGER = logging.getLogger(__name__)
 
-TRANSCRIPT_WAIT_SECONDS = 5.0
+TRANSCRIPT_WAIT_SECONDS = 60.0
 MAX_TRANSCRIPT_SECONDS = 60.0
 _POLL = 0.05
+MAX_HELD_ITEMS = 4096
+MAX_HELD_BYTES = 8 * 1024 * 1024
 
 
 class PrivateOutputGate:
@@ -83,123 +86,141 @@ class PrivateOutputGate:
                 return False, None
             await asyncio.sleep(_POLL)
 
-    def _shared_verdict(self, epoch) -> asyncio.Task:
-        task = self._verdicts.get(epoch)
+    def _shared_verdict(self, epoch, request=None) -> asyncio.Task:
+        key = (epoch, request)
+        task = self._verdicts.get(key)
         if task is None:
             task = asyncio.ensure_future(self._verdict(epoch))
-            self._verdicts[epoch] = task
+            self._verdicts[key] = task
             while len(self._verdicts) > 16:
                 old = self._verdicts.pop(next(iter(self._verdicts)))
                 if not old.done():
                     old.cancel()
         return task
 
-    async def hold(self, stream: AsyncIterable, *, kind: str = "audio"):
-        """Yield ``stream``'s items only once they may be heard (see module).
+    def close(self) -> None:
+        for task in self._verdicts.values():
+            if not task.done():
+                task.cancel()
+        self._verdicts.clear()
 
-        Held items are released the moment the owner verdict lands, not when
-        the next item arrives. While the stream runs the verdict may wait for
-        the request's transcript; after the stream ends it gets
-        ``transcript_wait`` more seconds. A generation whose transcript never
-        arrives is never heard; that alone does not end the wake (no speaker
-        was judged)."""
-        epoch = self._settlement.speech_epoch()
-        approved_epoch = None
+    @staticmethod
+    def _item_bytes(item) -> int:
+        data = getattr(item, "data", None)
+        if data is not None:
+            return getattr(data, "nbytes", len(data))
+        if isinstance(item, str):
+            return len(item.encode("utf-8"))
+        return len(item) if isinstance(item, (bytes, bytearray, memoryview)) else 1
+
+    async def hold(self, stream: AsyncIterable, *, kind: str = "audio"):
+        """One release path for buffered and live items.
+
+        Every yielded item checks closing, current speech activity and exact
+        accepted request again. Output EOF is not input-transcript completion:
+        the stock Google plugin may publish final input only at turn_complete.
+        Held output is bounded while waiting for that actual verdict.
+        """
+        initial_epoch = self._settlement.speech_epoch()
         iterator = stream.__aiter__()
-        decided: bool | None = None
-        verdict: asyncio.Task | None = None
-        held: list = []
+        held = deque()
+        held_bytes = 0
+        approved = None
+        verdict = None
+        verdict_key = None
         ended = False
-        upcoming: asyncio.Future | None = asyncio.ensure_future(iterator.__anext__())
+        end_deadline = None
+        upcoming = asyncio.ensure_future(iterator.__anext__())
         try:
             while True:
-                if decided is None and verdict is not None and verdict.done():
-                    decided = self._decide(verdict, kind)
-                    if decided:
-                        approved_epoch = epoch
-                        while held:
-                            if self._closing():
-                                decided = False
-                                break
-                            yield held.pop(0)
+                if self._closing():
                     self.dropped_frames += len(held)
-                    held.clear()
-                if ended:
-                    if decided is None and verdict is not None:
+                    return
+                required = self.required()
+                current_epoch = self._settlement.activity_epoch()
+                epoch = initial_epoch if current_epoch is None else current_epoch
+                request = self._settlement.current_request(epoch)
+                key = (epoch, request)
+                if approved != key:
+                    approved = None
+                if required and held and approved is None:
+                    if verdict_key != key:
+                        verdict = self._shared_verdict(epoch, request)
+                        verdict_key = key
+                    if verdict.done():
                         try:
-                            await asyncio.wait_for(
-                                asyncio.shield(verdict), self._transcript_wait
-                            )
-                        except asyncio.CancelledError:
-                            current = asyncio.current_task()
-                            if current is not None and current.cancelling():
-                                raise  # this stream itself is being cancelled
-                            # The shared verdict was evicted: fail closed.
-                            decided = False
-                            self.dropped_frames += len(held)
-                            held.clear()
+                            checked_request = verdict.result()[1]
+                        except (Exception, asyncio.CancelledError):  # noqa: BLE001
+                            checked_request = request
+                        # A final transcript can arrive while the verdict was
+                        # waiting. Rebind before using its result, never release
+                        # on an earlier turn just because it shares an epoch.
+                        if checked_request != request:
+                            verdict_key = None
+                            await asyncio.sleep(0)
                             continue
-                        except TimeoutError:
-                            decided = False
+                        if not self._decide(verdict, kind):
                             self.dropped_frames += len(held)
-                            held.clear()
-                            LOGGER.warning(
-                                "Private output withheld | reason=request_unresolved | "
-                                "kind=%s",
-                                kind,
-                            )
-                        continue
-                    break
-                waiting = [upcoming]
-                if decided is None and verdict is not None:
+                            return
+                        approved = key
+                if held and (not required or approved == key):
+                    item, size = held.popleft()
+                    held_bytes -= size
+                    yield item
+                    # Re-enter the same checks after EACH item, including when
+                    # flushing buffered audio/text and the upstream is at EOF.
+                    continue
+                if ended:
+                    if not held:
+                        return
+                    if asyncio.get_running_loop().time() >= end_deadline:
+                        self.dropped_frames += len(held)
+                        LOGGER.warning(
+                            "Private output withheld | reason=request_unresolved | kind=%s",
+                            kind,
+                        )
+                        return
+                waiting = []
+                if upcoming is not None:
+                    waiting.append(upcoming)
+                if verdict is not None and not verdict.done():
                     waiting.append(verdict)
+                if not waiting:
+                    await asyncio.sleep(_POLL)
+                    continue
                 done, _ = await asyncio.wait(
-                    waiting, return_when=asyncio.FIRST_COMPLETED
+                    waiting, timeout=_POLL, return_when=asyncio.FIRST_COMPLETED
                 )
-                if upcoming not in done:
-                    continue  # the verdict landed: handled at the loop top
+                if upcoming is None or upcoming not in done:
+                    continue
                 try:
                     item = upcoming.result()
                 except StopAsyncIteration:
                     ended, upcoming = True, None
+                    end_deadline = (
+                        asyncio.get_running_loop().time() + self._transcript_wait
+                    )
                     continue
                 upcoming = asyncio.ensure_future(iterator.__anext__())
-                if decided is not False and self._closing():
-                    # Checked before every forwarded item, approved or not.
-                    decided = False
+                size = self._item_bytes(item)
+                held.append((item, size))
+                held_bytes += size
+                if required and approved is None:
+                    self.held_frames += 1
+                if len(held) > MAX_HELD_ITEMS or held_bytes > MAX_HELD_BYTES:
                     self.dropped_frames += len(held)
-                    held.clear()
-                if decided is False:
-                    self.dropped_frames += 1
-                    continue
-                if decided is True:
-                    now = self._settlement.activity_epoch()
-                    if (
-                        self.required()
-                        and now is not None
-                        and approved_epoch is not None
-                        and now != approved_epoch
-                    ):
-                        # Newer speech began while an approved reply streams:
-                        # the earlier approval does not cover it; hold again
-                        # until the newer request is judged.
-                        epoch, decided, verdict = now, None, None
-                    else:
-                        yield item
-                        continue
-                if verdict is None:
-                    if not self.required():
-                        yield item
-                        continue
-                    verdict = self._shared_verdict(epoch)
-                held.append(item)
-                self.held_frames += 1
+                    LOGGER.warning(
+                        "Private output withheld | reason=buffer_limit | kind=%s", kind
+                    )
+                    if self._on_denied is not None:
+                        self._on_denied(request)
+                    return
         finally:
             if upcoming is not None and not upcoming.done():
                 upcoming.cancel()
                 with contextlib.suppress(BaseException):
                     await upcoming
-            close = getattr(stream, "aclose", None)
+            close = getattr(iterator, "aclose", None)
             if close is not None:
                 with contextlib.suppress(Exception):
                     await close()

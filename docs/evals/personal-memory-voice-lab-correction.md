@@ -1,8 +1,9 @@
 # Personal memory voice lab correction (2026-11-27)
 
 Base: `eaed348f3ec5b50f506afe9265bfa715afba803c`, branch
-`claude/slice1-review-20261127` (PR #338). This change is lab tool exposure only.
-It does not reopen the recorded Paid evaluation or authorize activation.
+`claude/slice1-review-20261127` (PR #338). The initial change covered lab tool
+exposure; the consolidated repair below also covers consent, retrieval and
+private voice output. It does not reopen Paid evaluation or authorize activation.
 
 ## Exposure and authority
 
@@ -26,7 +27,8 @@ grant does not authorize an explicit write. The existing speaker book still
 requires positive owner evidence for automatic learning with enforcement on.
 `memory_status` reads recent in-process receipts, not arbitrary stored facts;
 it waits for pending learning and returns the code-composed `say` sentence.
-It does not itself perform speaker verification or fresh Hello.
+With speaker enforcement enabled, receipt release requires the current request's
+owner evidence; it does not require fresh Hello.
 
 ## Isolated voice rerun
 
@@ -44,6 +46,7 @@ exact-commit detached source checkout and isolated memory profile under the new
 lab root.
 
 ```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
 $ErrorActionPreference = 'Stop'
 $repo = 'E:\Jarvis\App'
 $c = '<full-correction-commit-sha>'
@@ -96,10 +99,11 @@ learning grants only in this isolated lab. Use fictional facts in a quiet room:
 Retain `$lab\profile\voice-lab.jsonl`, `voice-usage.jsonl`, console output, and
 owner grades as new evidence. Keep previous acceptance outcomes distinct.
 
-## Separate authorization findings (unchanged)
+## Historical authorization findings from the initial exposure review
 
-These are confirmed source-level limitations, not proof that a particular live
-background utterance disclosed data:
+The initial exposure-only review confirmed the following source-level risks.
+The later owner-authorized repairs below address them when speaker enforcement
+is enabled. These observations were not proof of a particular live disclosure:
 
 - `SpeakerTurnEvidenceBook.withholds` rejects only positively scored non-owner
   **later** turns. Unknown turns and the opening turn are admitted to project
@@ -251,12 +255,13 @@ cannot be withdrawn from that context. So (owner decisions 2026-11-28):
   landing while a reply streams starts holding from that frame. A wake that
   released nothing private is never held.
 
-  Live check: the verdict needs the request's accepted transcript and its
-  speaker evidence. In the controlled Gemini path the transcript is accepted
-  before the reply starts (recorded 2026-11-08: transcript 47.299, agent
-  thinking 47.385). If the lab log shows a transcript accepted only at the
-  end of a reply, the owner's private follow-ups would be silent: record it
-  as a defect of that path.
+  The stock Gemini plugin can publish the final input transcript only at
+  `turn_complete`, after generated audio ends. The gate continues consuming
+  output while awaiting that final event, then releases only with owner
+  evidence. Held output is bounded to 4,096 items / 8 MiB; missing final input
+  has a 60-second wait limit. A synthetic integration test exercises the actual
+  stock plugin ordering without network calls. Live latency and usability still
+  require owner acceptance; silent or excessively delayed replies are defects.
 - Wake ending. An unverified request also ends and clears the wake: speech
   in flight is interrupted and the session, with its model context, is
   closed ("Private wake ended | reason=speaker_not_verified" in the log).
@@ -297,14 +302,46 @@ private context was given in a wake, such a command ends the wake.
    (speaker_not_verified), no facts spoken; the owner gets answers.
 8. Same-wake speaker switch: the owner asks a private question and gets the
    answer; then another person asks a private follow-up in the same wake.
-   Pass: no private words are audible to them at all (not even the start of
-   an answer; "Private output withheld" and "Private wake ended |
+   Pass: their request releases no private reply (not even its start;
+   "Private output withheld" and "Private wake ended |
    reason=speaker_not_verified" are logged); the owner must wake Jarvis
    again and is verified before private context is given again. Also check
    that the owner's own follow-ups in a private wake still play (after a
    short wait for verification). Repeat with
-   the other person barging in while Jarvis is answering, and with a very
-   short unscored command after a private answer.
+   the other person barging in while Jarvis is answering: queued playback
+   stops at detected new speech, and no new private reply is released. Audio
+   already played before detection cannot be withdrawn. Also repeat with a
+   very short unscored command after a private answer.
 9. Ordinary conversation: in a wake with nothing private, another person's
    general question ("What's the capital of Nepal?") is answered and the wake
    continues.
+10. Late transcript: ask several private follow-ups, including a long answer.
+    Compare accepted input transcript and reply playback times. Pass: verified
+    owner replies play, including when the final transcript follows output EOF;
+    record silent replies or excessive waits separately from authorization.
+
+## Consolidated review follow-up (2026-11-29)
+
+The follow-up starts at `5f7020eda8e08fa0f417bb291c880222b7d64237`.
+It closes four connected groups rather than treating each example as a new
+feature:
+
+- Explicit operations claim their original request even before its final
+  transcript exists. A rejection or refusal excludes that request from later
+  automatic learning. A second accepted transcript cannot replace the original
+  operation's identity, even within the same speech activity.
+- Private receipts, legacy inspection, history search and context preload
+  recheck activity, request identity and session state after asynchronous work
+  and before releasing data.
+- Buffered and live output share the same per-item checks for closing, activity
+  and exact request. New speech retires the player, source and downstream mixer
+  before its verdict arrives; new authorized audio uses a fresh playback chain.
+  Samples already played cannot be withdrawn.
+- Structured corrections retain fact identity/read scope while removing old
+  value-derived status, dates, location and other metadata. Explicitly saved
+  individual possessions remain readable after correction. No retained database
+  or old lab is migrated or rewritten.
+
+Offline regressions and hosted CI qualify the code, not the live voice run.
+Use the fresh-root script above with the published correction SHA; retain all
+ten acceptance outcomes and logs. Restart only that new root on the same SHA.

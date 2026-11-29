@@ -303,11 +303,27 @@ class MemoryAgentTools:
         if self._receipts is not None:
             self._receipts.mark_disclosed(self._conversation.session_id)
 
+    def _read_current(self, turn, epoch) -> bool:
+        return (
+            self._conversation.status is ConversationStatus.ACTIVE
+            and self._owner_turn_id() == getattr(turn, "turn_id", None)
+            and self._conversation.user_activity_epoch == epoch
+        )
+
     async def _speaker_verified(self, turn) -> bool:
+        epoch = self._conversation.user_activity_epoch
+        binding = self._request_binding
+        if binding is not None:
+            request = binding.bind_request()
+            if request is not None and request != getattr(turn, "turn_id", None):
+                return False
         book = self._speaker_evidence
-        if book is None or not book.enforcing:
-            return True
-        return await book.owner_verified(getattr(turn, "turn_id", None))
+        verified = (
+            True
+            if book is None or not book.enforcing
+            else await book.owner_verified(getattr(turn, "turn_id", None))
+        )
+        return verified and self._read_current(turn, epoch)
 
     def _readable_only_as_personal_fact(self, predicate, sensitivity) -> bool:
         """In a session whose owner-memory reads see only registered
@@ -524,7 +540,21 @@ class MemoryAgentTools:
         change is refused: the original request is excluded from learning
         and nothing is written for either turn."""
         binding = self._request_binding
-        request_id = binding.bind_request() if binding is not None else None
+        if binding is not None and hasattr(binding, "claim_request"):
+
+            def claim_bound(turn_id):
+                claim = getattr(self._service, "claim_explicit_request", None)
+                if claim is not None:
+                    claim(session_id=self._conversation.session_id, turn_id=turn_id)
+
+            request_id = binding.claim_request(claim_bound)
+            if request_id is None:
+                raise ExplicitMemoryAuthorizationError(
+                    "The original memory request transcript is not available; "
+                    "nothing was changed. Ask the owner to repeat the request."
+                )
+        else:
+            request_id = binding.bind_request() if binding is not None else None
         try:
             latest = self._latest_user_turn()
         except MemoryToolGroundingError:
@@ -629,9 +659,9 @@ class MemoryAgentTools:
                 "semantic memory recall is not enabled for this session"
             )
         turn = self._latest_user_turn()
+        activity_epoch = self._conversation.user_activity_epoch
         if not await self._speaker_verified(turn):
             raise PermissionError("This request was not verified as the owner's voice")
-        activity_epoch = self._conversation.user_activity_epoch
 
         def validate_recall_source():
             if (
@@ -661,6 +691,7 @@ class MemoryAgentTools:
             }
         if decision.evidence is None:
             raise RuntimeError("semantic recall released without trusted evidence")
+        validate_recall_source()
         record = decision.evidence.assertion
         LOGGER.info(
             "Semantic memory recall released | turn_id=%s | predicate=%s | "
@@ -691,9 +722,12 @@ class MemoryAgentTools:
             ExplicitMemoryAction.INSPECT,
         )
         _require_grounded_target(turn, predicate)
+        activity_epoch = self._conversation.user_activity_epoch
         if not await self._speaker_verified(turn):
             raise PermissionError("This request was not verified as the owner's voice")
         result = await self._service.inspect_exact(predicate=predicate)
+        if not self._read_current(turn, activity_epoch):
+            raise PermissionError("The original memory request changed before release")
         record = result.record
         if record.sensitivity is Sensitivity.LOCAL_ONLY:
             LOGGER.info(
@@ -840,6 +874,7 @@ class MemoryAgentTools:
     async def verified_memory_status(self, wait: float = 6.0) -> dict[str, object]:
         from jarvis.memory.memory_receipts import RECENT_TURNS
 
+        activity_epoch = self._conversation.user_activity_epoch
         owner_turns = [
             t
             for t in reversed(self._conversation.turns)
@@ -874,6 +909,12 @@ class MemoryAgentTools:
         await self._receipts.wait_learning(
             session, tuple(t.turn_id for t in owner_turns[1:]), wait
         )
+        if not self._read_current(owner_turns[0], activity_epoch):
+            return {
+                "say": SPEAKER_NOT_VERIFIED,
+                "turns": [],
+                "rule": "Speak the say sentence exactly as given.",
+            }
         view = self._receipts.view(session, [t.turn_id for t in owner_turns])
         self._receipts.issue(session, view["say"], owner_turns[0].turn_id)
         if any(entry["operations"] for entry in view["turns"]):

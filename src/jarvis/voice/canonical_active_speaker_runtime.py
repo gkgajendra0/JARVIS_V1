@@ -630,6 +630,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 if event.new_state == "speaking":
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
+                        self._stop_private_playback_for_activity(
+                            session, bridge.conversation.session_id
+                        )
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
@@ -1351,6 +1354,35 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             or (receipts is not None and receipts.disclosed(session_id))
         )
 
+    def _stop_private_playback_for_activity(self, session, session_id) -> None:
+        # A verdict arrives after local speech onset. Stop queued playback
+        # immediately; output for the new activity must pass its own gate.
+        if (
+            not self.config.speaker_evidence_enforcement
+            or self._live_session is not session
+            or not self._private_context_released(session_id)
+        ):
+            return
+        self._interrupt_private_audio(session)
+
+    def _interrupt_private_audio(self, session) -> None:
+        output = getattr(self.audio, "output", None)
+        if output is not None:
+            try:
+                output.clear_buffer()
+            except Exception as exc:  # noqa: BLE001 - still interrupt and close
+                LOGGER.warning(
+                    "Private audio clear failed | error=%s", type(exc).__name__
+                )
+        try:
+            interrupted = session.interrupt()
+            if asyncio.isfuture(interrupted) or asyncio.iscoroutine(interrupted):
+                asyncio.ensure_future(interrupted)
+        except Exception as exc:  # noqa: BLE001 - buffer was already cleared
+            LOGGER.warning(
+                "Private audio interrupt failed | error=%s", type(exc).__name__
+            )
+
     def _end_private_wake(self, session, reason, turn_id=None) -> None:
         """Stop all further speech in this wake and close it (its model
         context with it)."""
@@ -1361,14 +1393,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         if already:
             return
         LOGGER.warning("Private wake ended | reason=%s | turn_id=%s", reason, turn_id)
-        try:
-            interrupted = session.interrupt()
-            if asyncio.isfuture(interrupted) or asyncio.iscoroutine(interrupted):
-                asyncio.ensure_future(interrupted)
-        except Exception as exc:  # noqa: BLE001 - ending the wake still follows
-            LOGGER.warning(
-                "Private wake interrupt failed | error=%s", type(exc).__name__
-            )
+        self._interrupt_private_audio(session)
         if self._active_end is not None:
             self.private_wakes_ended += 1
             self._active_end.set()
@@ -1397,6 +1422,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         )
         self._private_output_gate = gate
         register_output_gate(session, gate)
+        bridge.add_close_observer(gate.close)
         bridge.add_close_observer(lambda: unregister_output_gate(session, gate))
 
     def _attach_private_disclosure_guard(self, session, bridge, evidence):

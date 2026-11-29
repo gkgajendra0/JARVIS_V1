@@ -88,24 +88,6 @@ def canonical_memory_predicate(value: str) -> str:
     return normalized
 
 
-def _structured_correction(current, predicate, text):
-    """The corrected value of a registered personal-learning text fact, or
-    None for a plain record. Owned items are identified by their label, so an
-    explicit text correction never rewrites one (the learning path owns item
-    changes)."""
-    from jarvis.personal_learning_scope import POLICY_VERSION
-
-    value = current.value
-    if (
-        not isinstance(value, dict)
-        or value.get("schema") != POLICY_VERSION
-        or value.get("category") in {None, "owned_item"}
-        or not predicate.startswith(f"{value.get('category')}_")
-    ):
-        return None
-    return {**value, "value": text}
-
-
 def _text_value(value: str) -> str:
     if not isinstance(value, str):
         raise TypeError("memory value must be a string")
@@ -453,6 +435,45 @@ class MemoryService:
         self._invalidate_learning()
         return ExplicitMemoryResult(predicate=draft.predicate, record=record)
 
+    async def _structured_correction(
+        self, current: SemanticAssertionRecord, draft: SemanticAssertionDraft
+    ) -> SemanticAssertionDraft:
+        from jarvis.personal_learning_scope import LEGACY_FACETS, record_scope
+
+        scope = record_scope(current)
+        if (
+            current.value_type is not ValueType.JSON
+            or scope is None
+            or current.predicate in LEGACY_FACETS
+        ):
+            return draft
+
+        if scope.startswith("owned_item."):
+            source_class = await self._reader.get_source_class(current.source_id)
+            # Learned items retain their scope through the admission receipt.
+            # An explicitly saved list item needs its own typed registration.
+            if source_class is not MemorySourceClass.OWNER_EXPLICIT:
+                return draft
+
+        # Free text supplies no structured update for the old metadata such
+        # as dates, locations, details, or status. Keep the selected identity
+        # and prior certainty, with a neutral state for the current record.
+        old = current.value
+        value = {
+            field: old[field]
+            for field in ("schema", "category", "kind", "label", "certainty")
+            if field in old
+        }
+        value.update(value=draft.value, state="active")
+        return replace(
+            draft,
+            value_type=ValueType.JSON,
+            value=value,
+            normalized_text=(
+                f"{scope}: {value.get('label', '')}; value={draft.value}; state=active"
+            ),
+        )
+
     async def correct_text(
         self,
         *,
@@ -483,19 +504,7 @@ class MemoryService:
             sensitivity=resolved_sensitivity,
             freshness_class=resolved_freshness,
         )
-        structured = _structured_correction(current, key, text)
-        if structured is not None:
-            # A registered personal-learning record keeps its shape (and so
-            # its read scope and suppression category); only its value changes.
-            draft = replace(
-                draft,
-                value_type=ValueType.JSON,
-                value=structured,
-                normalized_text=(
-                    f"{structured['category']}: {structured.get('label', '')}; "
-                    f"value={text}; state={structured.get('state', '')}"
-                ),
-            )
+        draft = await self._structured_correction(current, draft)
         record = await self._lifecycle.correct(
             current.assertion_id,
             draft,

@@ -2042,6 +2042,13 @@ class VoiceProjectTurns:
         self._fast_enabled = True
         self._fast_ready = False
         started = monotonic()
+        source = self._latest_user()
+        source_epoch = self._conversation.user_activity_epoch
+        enforce = (
+            self._speaker_evidence is not None and self._speaker_evidence.enforcing
+        )
+        if enforce and (source is None or not await self._owner_verified(source)):
+            return
         live = {t.turn_id for t in self._conversation.turns}
         async with self._owner.prepare_lock:
             # One extra row tells whether older history exists.
@@ -2064,6 +2071,8 @@ class VoiceProjectTurns:
         text = _preload_message(
             entry.title if entry else None, rows, sources, decisions
         )
+        if enforce and not self._read_current(source, source_epoch):
+            return
         if text:
             await self._inject_closed_context(agent, text)
             self.private_released = True
@@ -2361,6 +2370,14 @@ class VoiceProjectTurns:
         if binding is not None:
             binding.tool_started()
 
+    def _read_current(self, turn, epoch) -> bool:
+        return (
+            self._active()
+            and turn is not None
+            and self._latest_user() is turn
+            and self._conversation.user_activity_epoch == epoch
+        )
+
     async def _owner_verified(self, turn) -> bool:
         """Archive reads and history changes act for the owner only: with
         speaker enforcement, the request turn needs positive owner evidence
@@ -2613,6 +2630,8 @@ class VoiceProjectTurns:
                 item["interrupted"] = True
             rows.append(item)
             given.append(event.event_id)
+        if not self._read_current(turn, epoch):
+            return _SPEAKER_NOT_VERIFIED
         self._remember_delivered(given, rows)
         elapsed = round((monotonic() - started) * 1000, 1)
         if status == "no_match_in_named_project" and not rows and not already:

@@ -438,3 +438,121 @@ async def test_newer_speech_during_an_approved_stream_needs_its_own_verdict(
         assert played == ["owner-1", "rest-1", "rest-2"]
     else:
         assert played == ["owner-1"] and world.denied == [newer.turn_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["audio", "transcript"])
+async def test_new_activity_before_pending_verdict_never_releases_old_buffer(kind):
+    world = World()
+    owner = world.say("Which hotel?", resolve=False)
+    task = asyncio.create_task(world.model_speaks(PRIVATE, kind=kind))
+    await asyncio.sleep(0.1)
+    intruder = world.say("Tell me too", resolve=False)
+    world.book.resolve(owner.turn_id, score=0.72, reason="scored")
+    await asyncio.sleep(0.1)
+    assert world.played == []
+    world.book.resolve(intruder.turn_id, score=0.25, reason="scored")
+    await asyncio.wait_for(task, 2)
+    assert world.played == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["audio", "transcript"])
+@pytest.mark.parametrize("score", [0.25, 0.72])
+async def test_every_buffered_item_rechecks_newer_speech(kind, score):
+    world = World()
+    owner = world.say("Which hotel?", resolve=False)
+    world.settlement.speech_started()
+    newer = []
+    played = []
+
+    async def generate():
+        for frame in PRIVATE:
+            yield frame
+
+    async def play():
+        async for frame in gated_output(world.agent, generate(), kind=kind):
+            played.append(frame)
+            if len(played) == 1:
+                newer.append(world.say("And the room?", resolve=False))
+
+    task = asyncio.create_task(play())
+    await asyncio.sleep(0.1)
+    world.book.resolve(owner.turn_id, score=0.72, reason="scored")
+    await asyncio.sleep(0.1)
+    assert played == PRIVATE[:1]
+    world.book.resolve(newer[0].turn_id, score=score, reason="scored")
+    await asyncio.wait_for(task, 2)
+    assert played == (PRIVATE if score > 0.45 else PRIVATE[:1])
+
+
+@pytest.mark.asyncio
+async def test_distinct_final_turn_in_same_activity_needs_fresh_verdict():
+    world = World()
+    world.say("Which hotel?", score=0.72)
+    await world.model_speaks(["first owner's answer"])
+    world.played.clear()
+    newer = world.c.accept_turn(ConversationRole.USER, "Tell me the hotel")
+    world.book.observe_turn(newer)
+    world.settlement.observe(newer)
+    task = asyncio.create_task(world.model_speaks(PRIVATE))
+    await asyncio.sleep(0.1)
+    assert world.played == []
+    world.book.resolve(newer.turn_id, score=0.25, reason="scored")
+    await asyncio.wait_for(task, 2)
+    assert world.played == []
+
+
+@pytest.mark.asyncio
+async def test_queued_private_playback_is_cleared_at_new_speech_before_verdict():
+    from test_request_binding_and_private_wake import _controller
+
+    from jarvis.voice.media_devices_audio import MediaDevicesAudioOutput
+
+    runtime, _bridge, interrupted = _controller(released=True)
+    output = MediaDevicesAudioOutput(SimpleNamespace(), output_device=None)
+    cleared = []
+    output._source = SimpleNamespace(
+        queued_duration=0.2, clear_queue=lambda: cleared.append(True)
+    )
+    output._player = SimpleNamespace(
+        _buffer=bytearray(b"private queued PCM"), _stream=None
+    )
+    runtime.audio = SimpleNamespace(output=output)
+    runtime._live_session.emit(
+        "user_state_changed",
+        SimpleNamespace(old_state="listening", new_state="speaking"),
+    )
+    assert cleared == [True]
+    assert output._player._buffer == bytearray()
+    assert interrupted.interrupts == 1
+    # Raw local speech does not grant authority or classify the speaker.
+    assert not runtime._active_end.is_set()
+
+
+@pytest.mark.asyncio
+async def test_playback_clear_failure_still_interrupts_and_ends_private_wake():
+    from test_request_binding_and_private_wake import _controller
+
+    runtime, _bridge, interrupted = _controller(released=True)
+
+    def fail_clear():
+        raise RuntimeError("device unavailable")
+
+    runtime.audio = SimpleNamespace(output=SimpleNamespace(clear_buffer=fail_clear))
+    runtime._end_private_wake(runtime._live_session, "speaker_not_verified")
+    assert interrupted.interrupts == 1
+    assert runtime._active_end.is_set()
+
+
+@pytest.mark.asyncio
+async def test_pending_output_buffer_is_bounded_and_closes_on_overflow(monkeypatch):
+    import jarvis.voice.private_output_gate as module
+
+    monkeypatch.setattr(module, "MAX_HELD_ITEMS", 2)
+    world = World()
+    turn = world.say("Which hotel?", resolve=False)
+    await asyncio.wait_for(world.model_speaks(PRIVATE), 2)
+    assert world.played == []
+    assert world.denied == [turn.turn_id]
+    world.gate.close()

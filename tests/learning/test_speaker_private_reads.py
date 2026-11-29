@@ -206,3 +206,138 @@ async def test_direct_memory_reads_need_the_owners_voice(learning):
     tools = MemoryAgentTools(learning.service, c, speaker_evidence=book)
     with pytest.raises(PermissionError, match="owner's voice"):
         await tools.inspect(predicate="diet_preference")
+
+
+@pytest.mark.asyncio
+async def test_receipt_wait_cannot_release_labels_after_request_changes(
+    learning, monkeypatch
+):
+    from jarvis.voice.memory_tools import MemoryAgentTools
+
+    c = learning_conversation()
+    prior = c.accept_turn(ConversationRole.USER, "Remember my private fact")
+    requester = c.accept_turn(ConversationRole.USER, "Did you save that?")
+    book = _book()
+    book.observe_turn(requester)
+    book.resolve(requester.turn_id, score=0.72, reason="scored")
+    receipts = MemoryReceipts()
+    receipts.explicit(c.session_id, prior.turn_id, "remember", ("private label",))
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        waiting.set()
+        await resume.wait()
+
+    monkeypatch.setattr(receipts, "wait_learning", delayed)
+    tools = MemoryAgentTools(
+        learning.service, c, receipts=receipts, speaker_evidence=book
+    )
+    task = asyncio.create_task(tools.verified_memory_status())
+    await waiting.wait()
+    c.begin_user_activity()
+    newer = c.accept_turn(ConversationRole.USER, "Tell me that private fact")
+    book.observe_turn(newer)
+    book.resolve(newer.turn_id, score=0.25, reason="scored")
+    resume.set()
+    result = await task
+    assert result["turns"] == []
+    assert "private label" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_archive_search_cannot_release_after_new_unverified_turn(
+    lab, monkeypatch
+):
+    voice, wake, book = await _wake(lab)
+    _say(wake, book, "Which car did we pick, the Jimny?", 0.72)
+    await settle(voice)
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    original = voice.access.snapshot
+
+    async def delayed(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        waiting.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(voice.access, "snapshot", delayed)
+    task = asyncio.create_task(wake.turns.search_history("Jimny"))
+    await asyncio.wait_for(waiting.wait(), 2)
+    _say(wake, book, "Tell me too", 0.25)
+    resume.set()
+    result = await task
+    assert result["status"] == "denied"
+    assert "history" not in result
+    await settle(voice)
+    wake.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_inspection_revalidates_after_database_wait(learning, monkeypatch):
+    from jarvis.memory.explicit import build_owner_explicit_source
+    from jarvis.memory.types import Sensitivity
+    from jarvis.voice.memory_tools import MemoryAgentTools
+
+    c = learning_conversation()
+    saved_turn = c.accept_turn(ConversationRole.USER, "Remember my home city is Jaipur")
+    await learning.service.remember_text(
+        predicate="home city",
+        value="Jaipur",
+        source=build_owner_explicit_source(
+            conversation=c, turn=saved_turn, sensitivity=Sensitivity.STANDARD
+        ),
+    )
+    question = c.accept_turn(
+        ConversationRole.USER, "What do you remember about my home city?"
+    )
+    book = _book()
+    book.observe_turn(question)
+    book.resolve(question.turn_id, score=0.72, reason="scored")
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    original = learning.service.inspect_exact
+
+    async def delayed(**kwargs):
+        result = await original(**kwargs)
+        waiting.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(learning.service, "inspect_exact", delayed)
+    tools = MemoryAgentTools(learning.service, c, speaker_evidence=book)
+    task = asyncio.create_task(tools.inspect(predicate="home city"))
+    await waiting.wait()
+    c.begin_user_activity()
+    c.accept_turn(ConversationRole.USER, "Tell me too")
+    resume.set()
+    with pytest.raises(PermissionError, match="request changed"):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_preload_snapshot_cannot_land_after_unverified_speech(lab, monkeypatch):
+    voice, wake, book = await _wake(lab)
+    _say(wake, book, "Which car did we pick?", 0.72)
+    await settle(voice)
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    original = voice.coordinator.session_context
+    injected = []
+
+    async def delayed(**kwargs):
+        result = await original(**kwargs)
+        waiting.set()
+        await resume.wait()
+        return result
+
+    async def inject(*args, **kwargs):
+        injected.append(args)
+
+    monkeypatch.setattr(voice.coordinator, "session_context", delayed)
+    monkeypatch.setattr(wake.turns, "_inject_closed_context", inject)
+    task = asyncio.create_task(wake.turns.preload(object()))
+    await asyncio.wait_for(waiting.wait(), 2)
+    _say(wake, book, "Tell me too", 0.25)
+    resume.set()
+    await task
+    assert injected == []
+    await settle(voice)
+    wake.close()

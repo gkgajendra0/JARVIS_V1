@@ -103,6 +103,9 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._segments: list[_PlaybackSegment] = []
         self._last_completed_quality: PlaybackQualitySnapshot | None = None
         self._closed = False
+        self._started = False
+        self._playback_lock = asyncio.Lock()
+        self._retired_playback: asyncio.Task | None = None
 
     @property
     def started_segment_sequence(self) -> int:
@@ -183,9 +186,15 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._current_player_stream_active_seen = False
 
     async def start(self) -> None:
-        if self._player is not None:
+        if self._started:
             raise RuntimeError("MediaDevices audio output is already started")
+        self._started = True
         self._loop = asyncio.get_running_loop()
+        async with self._playback_lock:
+            await self._open_playback()
+
+    async def _open_playback(self) -> None:
+        generation = self._generation
         self._source = rtc.AudioSource(
             DEVICE_SAMPLE_RATE,
             DEVICE_CHANNELS,
@@ -196,11 +205,44 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             "jarvis-local-speaker-render",
             self._source,
         )
-        self._player = self._media_devices.open_output(
-            output_device=self._output_device
+        player = self._media_devices.open_output(output_device=self._output_device)
+        self._player = player
+        await player.add_track(self._track)
+        if generation == self._generation and not self._closed:
+            await player.start()
+
+    async def _close_retired_playback(self, player, source) -> None:
+        try:
+            await player.aclose()
+        finally:
+            if source is not None:
+                await source.aclose()
+
+    def _retire_playback(self) -> None:
+        player = self._player
+        # The stock player has additional queues and in-flight mixer work.
+        # Cancel its consumer synchronously before yielding to cleanup; no old
+        # mixer can refill the physical render buffer after this boundary.
+        if player is None or not hasattr(player, "_play_task"):
+            return
+        player._running = False
+        task = player._play_task
+        if task is not None:
+            task.cancel()
+        stream = getattr(player, "_stream", None)
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception as exc:  # noqa: BLE001 - still retire every queue
+                LOGGER.warning(
+                    "Speaker render abort failed | error=%s", type(exc).__name__
+                )
+        source = self._source
+        self._player, self._source, self._track = None, None, None
+        self._retired_playback = asyncio.create_task(
+            self._close_retired_playback(player, source),
+            name="jarvis-retired-speaker-render",
         )
-        await self._player.add_track(self._track)
-        await self._player.start()
 
     def _frames_at_canonical_rate(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
         if frame.num_channels != DEVICE_CHANNELS:
@@ -220,11 +262,23 @@ class MediaDevicesAudioOutput(io.AudioOutput):
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if self._closed:
             return
-        source = self._source
+        generation = self._generation
+        async with self._playback_lock:
+            if self._retired_playback is not None:
+                await asyncio.shield(self._retired_playback)
+                self._retired_playback = None
+            if generation != self._generation or self._closed:
+                return
+            if self._source is None and self._started:
+                await self._open_playback()
+            source = self._source
+        if generation != self._generation or self._closed:
+            return
         if source is None:
             raise RuntimeError("MediaDevices audio output is not started")
-        await super().capture_frame(frame)
         for canonical in self._frames_at_canonical_rate(frame):
+            if generation != self._generation or self._closed:
+                return
             playback_started_at: float | None = None
             if self._current_samples == 0:
                 self._current_started_at_wall = time.time()
@@ -240,6 +294,11 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_energy_samples += sample_count
 
             await source.capture_frame(canonical)
+            if generation != self._generation or self._closed:
+                return
+            # A retired in-flight capture never creates an SDK playout
+            # segment that would wait forever for a finish notification.
+            await super().capture_frame(canonical)
             self._current_samples += canonical.samples_per_channel
             player_buffered, player_active, player_stopped = (
                 self._observe_player_state()
@@ -377,6 +436,15 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         )
         if source is not None:
             source.clear_queue()
+        # The pinned MediaDevices player has a second PCM queue downstream
+        # of AudioSource. Clearing only the source leaves that already-mixed
+        # audio audible through a privacy interruption.
+        render_buffer = getattr(self._player, "_buffer", None)
+        if isinstance(render_buffer, bytearray):
+            render_buffer.clear()
+        self._retire_playback()
+        self._resampler = None
+        self._resampler_input_rate = None
 
         had_current = self._current_samples > 0
         current_sequence = self._current_segment_sequence
@@ -449,6 +517,9 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             return
         self.clear_buffer()
         self._closed = True
+        if self._retired_playback is not None:
+            await asyncio.shield(self._retired_playback)
+            self._retired_playback = None
         player = self._player
         self._player = None
         if player is not None:

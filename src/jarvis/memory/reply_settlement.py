@@ -16,16 +16,18 @@ signal. The chain is tracked from speech handles instead:
 - a handle that finished with a tool call continues the chain (its follow-up
   generation comes next); a handle that finished without one, or was
   interrupted, ends it once no handle is open;
-- an owner turn accepted while the chain has not run a tool yet becomes its
-  request (a late transcript of the triggering utterance); one accepted after
-  a tool ran is an interloper: the chain keeps its request, and memory tools
-  refuse to act for either turn;
+- if the triggering activity has no accepted transcript when the chain
+  starts, its first accepted transcript becomes the request, even if a tool
+  already ran; later transcripts and other activities never replace it.
+  Without activity epochs, one late transcript before the first tool may
+  replace the earlier request;
 - a chain idle for longer than CHAIN_IDLE_SECONDS (a tool with no follow-up)
   expires.
 
 A turn is settled when the chain that answered it ended, or, outside any
 chain, when a newer owner turn or an assistant turn is accepted, or the
-conversation ends. Without a speech feed (text harnesses) every tool acts for
+conversation ends. A latest interloper still awaits its own reply when an
+earlier chain ends. Without a speech feed (text harnesses) every tool acts for
 the latest owner turn and an accepted assistant turn settles it. A turn this
 tracker never saw is never settled (learning drops rather than guesses).
 """
@@ -62,6 +64,9 @@ class ReplySettlement:
         self._turn_epochs: dict[str, int] = {}
         self._epoch_turns: dict[int, str] = {}
         self._speech_epoch = None
+        # A reply can start before the first transcript of a wake exists.
+        # Missing request identity is not the absence of an active chain.
+        self._chain_active = False
         self._chain_request: str | None = None
         self._chain_tool = False
         self._open = 0
@@ -73,6 +78,10 @@ class ReplySettlement:
         self._activity_epoch = activity_epoch or (lambda: None)
         self._chain_epoch = None
         self._chain_pre_turn = False
+        # An explicit tool can be rejected before its canonical transcript
+        # arrives. The learning exclusion still belongs to that activity,
+        # even if its reply has already ended or its chain has expired.
+        self._pending_claims: OrderedDict[int, object] = OrderedDict()
         self._expiry = None
 
     # --- conversation ------------------------------------------------------
@@ -87,18 +96,19 @@ class ReplySettlement:
                 self._epoch_turns[self._latest_epoch] = turn.turn_id
                 while len(self._turn_epochs) > self._limit:
                     old_turn = next(iter(self._turn_epochs))
-                    self._epoch_turns.pop(self._turn_epochs.pop(old_turn), None)
+                    old_epoch = self._turn_epochs.pop(old_turn)
+                    if self._epoch_turns.get(old_epoch) == old_turn:
+                        self._epoch_turns.pop(old_epoch, None)
             pending = [t for t, e in self._events.items() if not e.is_set()]
-            if self._chain_request is not None:
+            if self._chain_active:
                 self._waiting.update(pending)
                 epoch = getattr(turn, "user_activity_epoch", None)
-                if not self._chain_tool or (
+                if self._chain_pre_turn and (
                     # Once: only while the request is still the turn from
                     # before the chain started (a second final transcript of
                     # the same speech never takes the binding over).
-                    self._chain_pre_turn
-                    and epoch is not None
-                    and epoch == self._chain_epoch
+                    (self._chain_epoch is not None and epoch == self._chain_epoch)
+                    or (self._chain_epoch is None and not self._chain_tool)
                 ):
                     self._chain_request = turn.turn_id
                     self._chain_pre_turn = False
@@ -112,9 +122,15 @@ class ReplySettlement:
                 turn_id, old = self._events.popitem(last=False)
                 old.set()
                 self._waiting.discard(turn_id)
+            claim = self._pending_claims.pop(self._latest_epoch, None)
+            if claim is not None:
+                # This observer runs before automatic learning's observer.
+                # Claim only the first canonical turn of the exact activity;
+                # subsequent final transcripts never inherit the callback.
+                claim(turn.turn_id)
         elif turn.role is ConversationRole.ASSISTANT:
             pending = [t for t, e in self._events.items() if not e.is_set()]
-            if self._chain_request is not None:
+            if self._chain_active:
                 self._waiting.update(pending)
             else:
                 self._settle(pending)
@@ -125,7 +141,7 @@ class ReplySettlement:
         if not self._speech_feed:
             return
         self._expire()
-        if self._chain_request is None:
+        if not self._chain_active:
             self._start_chain()
             self._chain_tool = False
         try:
@@ -149,7 +165,7 @@ class ReplySettlement:
         if not self._speech_feed:
             return
         self._expire()
-        if self._chain_request is None:
+        if not self._chain_active:
             self._start_chain()
         self._chain_tool = True
         self._last_activity = self._clock()
@@ -165,6 +181,37 @@ class ReplySettlement:
 
     def latest_user(self) -> str | None:
         return self._latest_user
+
+    def claim_request(self, callback) -> str | None:
+        """Exclude the originating explicit request from automatic learning.
+
+        Invoke ``callback(turn_id)`` now if the request is canonical. Otherwise
+        retain one exclusion callback for its activity until the first matching
+        transcript arrives, independently of reply lifetime. This grants no
+        mutation authority: callers must reject while the result is None.
+        A missing activity identity cannot safely exclude a later utterance.
+        """
+        if not callable(callback):
+            raise TypeError("request claim callback must be callable")
+        if self._closed:
+            return None
+        if not self._speech_feed:
+            request = self._latest_user
+            if request is not None:
+                callback(request)
+            return request
+        self.tool_started()
+        if self._chain_request is not None and not (
+            self._chain_pre_turn and self._chain_epoch is not None
+        ):
+            callback(self._chain_request)
+            return self._chain_request
+        if self._chain_epoch is not None:
+            # Repeated calls before the transcript share one exclusion sink.
+            self._pending_claims.setdefault(self._chain_epoch, callback)
+            while len(self._pending_claims) > self._limit:
+                self._pending_claims.popitem(last=False)
+        return None
 
     def activity_epoch(self):
         """The conversation's user activity epoch now."""
@@ -192,32 +239,40 @@ class ReplySettlement:
         request = self._chain_request or self._latest_user
         if epoch is None:
             return request
-        if self._turn_epochs.get(request) == epoch:
-            return request
-        newer = self._epoch_turns.get(epoch)
-        if newer is not None:
-            return newer
-        request_epoch = self._turn_epochs.get(request)
-        if request_epoch is not None and request_epoch > epoch:
-            return request  # a generation older than its accepted request
-        return None
+        # Output follows the latest accepted transcript of this exact activity,
+        # whereas mutations retain the chain's original request. A later
+        # transcript/epoch cannot authorize output for an untranscribed one.
+        return self._epoch_turns.get(epoch)
 
     def _start_chain(self) -> None:
+        self._chain_active = True
         self._chain_request = self._latest_user
-        self._chain_pre_turn = True
         try:
             self._chain_epoch = self._activity_epoch()
         except Exception:  # noqa: BLE001 - no epoch: rebinding by epoch off
             self._chain_epoch = None
+        self._chain_pre_turn = (
+            self._chain_epoch is None or self._chain_epoch not in self._epoch_turns
+        )
 
     def _end_chain(self) -> None:
+        settled = set(self._waiting)
+        if self._chain_request is not None:
+            settled.add(self._chain_request)
+        # A newer request still needs its own reply. An assistant transcript
+        # from this chain may have added it to _waiting in the meantime.
+        if self._latest_user != self._chain_request:
+            settled.discard(self._latest_user)
+            self._waiting.discard(self._latest_user)
+        self._chain_active = False
         self._chain_request = None
         self._chain_tool = False
         self._chain_epoch = None
+        self._chain_pre_turn = False
         if self._expiry is not None:
             self._expiry.cancel()
             self._expiry = None
-        self._settle(tuple(self._waiting))
+        self._settle(settled)
 
     def _arm_expiry(self) -> None:
         """A tool step with no follow-up generation (a stopped response, a
@@ -233,7 +288,7 @@ class ReplySettlement:
 
     def _expire(self) -> None:
         if (
-            self._chain_request is not None
+            self._chain_active
             and self._open == 0
             and self._clock() - self._last_activity > CHAIN_IDLE_SECONDS
         ):
@@ -250,6 +305,8 @@ class ReplySettlement:
 
     def close(self) -> None:
         self._closed = True
+        self._pending_claims.clear()
+        self._chain_active = False
         self._chain_request = None
         if self._expiry is not None:
             self._expiry.cancel()

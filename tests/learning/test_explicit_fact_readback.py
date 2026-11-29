@@ -22,6 +22,20 @@ from test_runtime import conversation
 
 from jarvis.conversation import ConversationRole
 from jarvis.memory.explicit import build_owner_explicit_source
+from jarvis.memory.learning_contracts import (
+    AcceptedLearningSource,
+    EvidenceSpan,
+    LearningBatch,
+    LearningCandidate,
+    LearningCatalog,
+    LearningResolution,
+    LearningResolutionBatch,
+)
+from jarvis.memory.learning_reconciliation import LearningReconciler
+from jarvis.memory.personal_context_projection import (
+    parse_context_requests,
+    project_personal_context,
+)
 from jarvis.memory.retrieval import SemanticRetrievalService
 from jarvis.memory.types import MemorySourceClass, Sensitivity
 
@@ -38,6 +52,19 @@ async def _scoped(learning):
         (record.predicate, scope): record
         for record, scope in await learning.service.canonical_reader.learning_current_scoped()
     }
+
+
+async def _read_named(learning, scope, label):
+    snapshot = await learning.service.canonical_reader.learning_context_snapshot(
+        (scope,)
+    )
+    return project_personal_context(
+        snapshot,
+        parse_context_requests(
+            [{"scope_key": scope, "target_quote": label}],
+            question=f"What do you remember about {label}?",
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -85,6 +112,129 @@ async def test_an_explicit_personal_fact_is_read_corrected_and_forgotten(learnin
         expected_assertion_id=after.assertion_id,
     )
     assert (saved.predicate, "personal_fact") not in await _scoped(learning)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,old_text,fields",
+    [
+        (
+            "event",
+            "My design review was completed yesterday at Atlas Hall due to the deadline.",
+            {"state": "completed", "time_expression": "yesterday"},
+        ),
+        (
+            "plan",
+            "I am considering a design review tomorrow at Atlas Hall due to the deadline.",
+            {
+                "plan_status": "considering",
+                "time_expression": "tomorrow",
+                "slots": {"when": {"value": "tomorrow"}},
+            },
+        ),
+    ],
+    ids=["event", "plan"],
+)
+async def test_history_correction_releases_replacement_without_stale_metadata(
+    learning, scope, old_text, fields
+):
+    c = conversation()
+    turn = c.accept_turn(ConversationRole.USER, old_text)
+    source = AcceptedLearningSource.from_turn("runtime", c, turn, now=100)
+    learning.authority.register_source(learning.grant, source.receipt_id, source=source)
+    label = "design review"
+    candidate = LearningCandidate(
+        category=scope,
+        intent="new",
+        label=label,
+        value=old_text,
+        evidence=[EvidenceSpan(turn_id=turn.turn_id, start=0, end=len(old_text))],
+        location="Atlas Hall",
+        reason="the deadline",
+        **fields,
+    )
+    plan = LearningReconciler(None, None).plan(
+        source,
+        LearningBatch(candidates=[candidate]),
+        LearningCatalog(),
+        LearningResolutionBatch(
+            resolutions=[LearningResolution(candidate_index=0, decision="new")]
+        ),
+    )
+    result = await learning.service.admit_learning(plan, learning.new_permit(plan))
+    assert result.status == "committed"
+    original = await _read_named(learning, scope, label)
+    assert original.status == "selected"
+    assert original.facts[0]["temporal"]["expression"] == fields["time_expression"]
+    assert original.facts[0]["location"] == "Atlas Hall"
+    assert original.facts[0]["reason"] == "the deadline"
+    if scope == "plan":
+        assert original.facts[0]["plan_status"] == "considering"
+        assert original.facts[0]["slots"]["when"]["value"] == "tomorrow"
+
+    record = original.selected[0]
+    new_text = "The design review was cancelled before a date was agreed."
+    corrected = await learning.service.correct_text(
+        predicate=record.predicate,
+        value=new_text,
+        source=_source(c, f"Correction: {new_text}"),
+        expected_assertion_id=record.assertion_id,
+    )
+    updated = await _read_named(learning, scope, label)
+    assert updated.status == "selected"
+    assert updated.selected[0].assertion_id == corrected.record.assertion_id
+    assert updated.selected[0].value["value"] == new_text
+    fact = updated.facts[0]
+    assert new_text in fact["text"]
+    assert fact["state"] == "active"
+    assert {"temporal", "location", "reason", "plan_status", "slots"}.isdisjoint(fact)
+    assert fact["certainty"] == original.facts[0]["certainty"]
+
+    await learning.service.forget_exact(
+        predicate=record.predicate,
+        source=_source(c, "Forget my design review."),
+        expected_assertion_id=corrected.record.assertion_id,
+    )
+    assert (await _read_named(learning, scope, label)).status == "no_match"
+
+
+@pytest.mark.asyncio
+async def test_explicit_split_item_correction_remains_readable_by_name(learning):
+    c = conversation()
+    item, other = await learning.service.remember_owned_items(
+        kind="device",
+        items=("Dell XPS", "iPad Air"),
+        source=_source(c, "Remember my devices are a Dell XPS and an iPad Air."),
+    )
+    assert await learning.count("personal_learning_receipt") == 0
+    scope = "owned_item.device"
+    original = await _read_named(learning, scope, "Dell XPS")
+    assert original.selected[0].assertion_id == item.assertion_id
+    assert original.facts[0]["state"] == "owned"
+
+    new_text = "The Dell XPS was sold last week."
+    corrected = await learning.service.correct_text(
+        predicate=item.predicate,
+        value=new_text,
+        source=_source(c, f"Correction: {new_text}"),
+        expected_assertion_id=item.assertion_id,
+    )
+    updated = await _read_named(learning, scope, "Dell XPS")
+    assert updated.status == "selected"
+    assert updated.selected[0].assertion_id == corrected.record.assertion_id
+    assert updated.selected[0].value["label"] == "Dell XPS"
+    assert updated.selected[0].value["value"] == new_text
+    assert updated.facts[0]["state"] == "active"
+    assert new_text in updated.facts[0]["text"]
+
+    await learning.service.forget_exact(
+        predicate=item.predicate,
+        source=_source(c, "Forget my Dell XPS."),
+        expected_assertion_id=corrected.record.assertion_id,
+    )
+    scoped = await _scoped(learning)
+    assert (item.predicate, scope) not in scoped
+    assert scoped[(other.predicate, scope)].assertion_id == other.assertion_id
 
 
 @pytest.mark.asyncio
