@@ -451,12 +451,16 @@ Manual test at db5813e1: two wakes, owner speech detected, no committed user
 turn, no response, no token usage, inactivity timeout, "speech not done in
 time after interruption".
 
-Finding: this signature predates Memory V1 and is not produced by its code.
+Finding: this signature predates Memory V1, and it was not shown to come from
+the gate, the wake guard or the user-turn code.
 
-- During those wakes no private context had been released, so the output
-  gate passed everything and the wake guard and echo code had nothing to act
-  on; nothing was played, so the only Memory V1 audio code that ran was two
-  clears of an idle player. The user-turn path (microphone, wake handoff,
+- During those wakes no private context had been released (that needs an
+  owner-verified turn first), so the output gate passed everything and the
+  wake guard and echo code had nothing to act on. The two clears are
+  livekit's own interrupt path for a generation that produced no audio; at
+  db5813e1 each ran the in-place flush of livekit's internal queues, which
+  could have contributed (the AudioMixer stream-timeout warning). The
+  user-turn path (microphone, wake handoff,
   Gemini session, transcript commit, inactivity timer) is unchanged in this
   PR.
 - The same sequence (speech detected, no transcript from Gemini, inactivity
@@ -474,4 +478,18 @@ For the next manual run the reply diagnostics are on
 log shows whether Gemini opened a generation, sent turn_complete or reported
 the owner's speech, which separates a provider/handoff stall from a local one.
 The gate also logs "Private output held for owner verification" whenever it
-holds output.
+holds output; "Private output withheld" and "Private wake ended" mark the
+only Memory V1 paths that clear or interrupt playback.
+
+Open items for that run, found in review and not changed here:
+
+- With speaker enforcement on, the project-history preload now happens after
+  the first owner-verified turn (before Memory V1 it happened at session
+  start, before verification). Its context update can reach Gemini while it
+  is answering that first turn and cut or re-request that answer. It cannot
+  stop a turn being committed. Watch for "re-requesting the answer" on first
+  turns.
+- After private context is released, a reply Jarvis itself requests (memory
+  claim correction, learning follow-up) that starts right after a noise onset
+  with no transcript is held until the transcript wait expires; Gemini's next
+  speech event interrupts it.
