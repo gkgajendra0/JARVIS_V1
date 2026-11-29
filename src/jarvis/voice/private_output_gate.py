@@ -246,6 +246,7 @@ class PrivateOutputGate:
         ended = False
         end_deadline = None
         request = None
+        announced = False
         upcoming = asyncio.ensure_future(iterator.__anext__())
         try:
             while True:
@@ -324,6 +325,14 @@ class PrivateOutputGate:
                 held_bytes += size
                 if required and approved is None:
                     self.held_frames += 1
+                    if not announced:
+                        announced = True
+                        LOGGER.info(
+                            "Private output held for owner verification | kind=%s | "
+                            "turn_id=%s",
+                            kind,
+                            request or "pending_transcript",
+                        )
                 if len(held) > MAX_HELD_ITEMS or held_bytes > MAX_HELD_BYTES:
                     self.dropped_frames += len(held)
                     LOGGER.warning(

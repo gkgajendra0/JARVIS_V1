@@ -312,8 +312,9 @@ private context was given in a wake, such a command ends the wake.
    interruption handling normally stops the answer at their speech; once
    their transcript is accepted the rest of the answer is held, it is denied,
    the wake ends and playback is cleared; no reply to them is released.
-   Audio already played cannot be withdrawn, and up to one mixer chunk
-   (about 100 ms) already being assembled at the clear can still be heard.
+   Audio already played cannot be withdrawn, and the owner's approved audio
+   already queued for the speaker (about one second on this machine) still
+   plays out.
    If the agent does not treat their speech as an interruption, the owner's
    answer that is already playing continues until their transcript is
    accepted (it is the owner's answer, not a reply to them); record that
@@ -405,14 +406,14 @@ reference), and clears came only from the agent's filtered interruptions.
 
 Correction (no protection removed):
 
-- `clear_buffer` empties the queued audio downstream of the source in place
-  and stops nothing: the mixer's output queue and stored remainders, the
-  track stream's ring (keeping its end marker and clearing its wake-up event,
-  so the mixer waits instead of spinning), and the render buffer, which is
-  silenced without changing its length because the PortAudio callback reads
-  it on its own thread. The resampler restarts. A mixer chunk already being
-  assembled (≤ 100 ms plus one frame) can still play. The device stream, play
-  task and echo-canceller reference continue.
+- The audio output is the pre-Memory V1 implementation, byte for byte
+  (`media_devices_audio.py` as at aeb987b2): a clear drops the AudioSource
+  queue and nothing else; the player, its device stream and the echo
+  canceller's render reference live for the whole session. (db5813e1 had
+  instead emptied livekit's internal queues in place; that was removed as
+  unnecessary, see below.) Private audio does not depend on clearing
+  playback: unverified output is held at the gate and never reaches the
+  AudioSource, so what is queued for the speaker was already approved.
 - No clear or interrupt on a voice onset. A confirmed barge-in is cleared by
   the agent's interruption handling; a denied request ends the wake, which
   interrupts and clears as before.
@@ -436,15 +437,41 @@ Correction (no protection removed):
 Why CI passed: the audio tests replaced the PortAudio device and asserted the
 teardown itself (stream aborted, player replaced); nothing modelled the echo
 canceller's render reference, real-time playback or echo and false onsets, and
-the gate tests only produced onsets together with real transcripts. The new
-tests run the pinned stock `OutputPlayer` and `AudioMixer` and assert that a
-clear leaves the same player, device stream and play task running and that
-fresh audio plays through it; that a cleared track ring does not spin the
-event loop; and they drive bare onsets, echo transcripts, a late starting
-transcript and real newer speech through the gate and the wake guard. The
-real AudioSource → track → AudioStream chain is exercised in CI only (it
-needs the native livekit library).
+the gate tests only produced onsets together with real transcripts. The
+regression test now runs the pinned stock `OutputPlayer` and `AudioMixer` and
+asserts that a clear leaves the player, device stream, play task and render
+buffer untouched and that fresh audio plays through the same chain; it fails
+on both 05a92cf2 and db5813e1. The gate tests drive bare onsets, echo
+transcripts, a late starting transcript and real newer speech through the
+gate and the wake guard.
 
-Not provable offline: that the restored continuous render reference brings the
-echo back below the model's voice-activity threshold on the owner's hardware.
-Checklist item 11 covers it.
+## Silent wakes at db5813e1 (2026-11-29)
+
+Manual test at db5813e1: two wakes, owner speech detected, no committed user
+turn, no response, no token usage, inactivity timeout, "speech not done in
+time after interruption".
+
+Finding: this signature predates Memory V1 and is not produced by its code.
+
+- During those wakes no private context had been released, so the output
+  gate passed everything and the wake guard and echo code had nothing to act
+  on; nothing was played, so the only Memory V1 audio code that ran was two
+  clears of an idle player. The user-turn path (microphone, wake handoff,
+  Gemini session, transcript commit, inactivity timer) is unchanged in this
+  PR.
+- The same sequence (speech detected, no transcript from Gemini, inactivity
+  timeout, often "speech not done in time after interruption") is in the
+  retained pre-PR labs: aeb987b2 (4 of 16 wakes with speech, e.g. 17:45:37–50),
+  voice-activity-1 at adf8575b (speech 0.03 s after the wake, no turn) and
+  speaker-eval-2 at 4a45dadf (one wake). It is the stall the opt-in reply
+  diagnostics were built for (16–17 Nov). In db5813e1 both wakes had speech
+  starting within 0.7 s of the session opening.
+- Still, to take every doubt out of the audio path, db5813e1's in-place
+  queue flush was removed and the audio output restored to the pre-PR file.
+
+For the next manual run the reply diagnostics are on
+(`JARVIS_VOICE_REPLY_DIAGNOSTICS=1`): if a wake again ends without a turn, the
+log shows whether Gemini opened a generation, sent turn_complete or reported
+the owner's speech, which separates a provider/handoff stall from a local one.
+The gate also logs "Private output held for owner verification" whenever it
+holds output.
