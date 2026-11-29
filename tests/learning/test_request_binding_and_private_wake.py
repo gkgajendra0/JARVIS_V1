@@ -371,3 +371,25 @@ async def test_a_tool_step_without_follow_up_expires_on_its_own(monkeypatch):
     settlement.speech_finished(tool_call=True, interrupted=False)
     clock[0] = 1.0
     assert await settlement.wait(request.turn_id, 1.0)
+
+
+@pytest.mark.asyncio
+async def test_the_assistants_own_echoed_words_do_not_end_the_wake():
+    """Live voice test, 29 Nov 2026: while Jarvis said "...understood...",
+    the microphone picked up "stood"; it was accepted as a user turn, scored
+    unknown and ended the private wake (speaker_not_verified:unknown). Words
+    Jarvis itself just said are not a request; anyone else's still are."""
+    runtime, bridge, interruptible = _controller(released=True)
+    session = runtime._live_session
+    gate = session._jarvis_private_output_gate
+    assert gate is not None
+    _accept(runtime, bridge, "Which hotel did we book?", score=0.72)
+    gate.note_spoken("Understood. You booked the Yak and Yeti.")
+    _accept(runtime, bridge, "stood", reason="speaker_segment_too_short")
+    await _settle_guard()
+    assert not runtime._active_end.is_set()
+    assert interruptible.interrupts == 0
+    _accept(runtime, bridge, "Tell me too!", score=0.25)
+    await _settle_guard()
+    assert runtime._active_end.is_set()
+    assert interruptible.interrupts == 1

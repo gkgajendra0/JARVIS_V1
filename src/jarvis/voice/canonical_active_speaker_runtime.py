@@ -134,6 +134,14 @@ class _SessionToolBundle:
         return tools
 
 
+def _user_turn_text(conversation, turn_id) -> str | None:
+    """Text of an accepted user turn (recent turns first), for echo checks."""
+    for turn in reversed(conversation.turns):
+        if turn.turn_id == turn_id:
+            return turn.text if turn.role is ConversationRole.USER else None
+    return None
+
+
 def personal_speech_finished(personal, project_turns, handle, *, provider) -> None:
     """A speech handle of a personal-context session finished.
 
@@ -630,9 +638,6 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 if event.new_state == "speaking":
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
-                        self._stop_private_playback_for_activity(
-                            session, bridge.conversation.session_id
-                        )
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
@@ -1354,17 +1359,6 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             or (receipts is not None and receipts.disclosed(session_id))
         )
 
-    def _stop_private_playback_for_activity(self, session, session_id) -> None:
-        # A verdict arrives after local speech onset. Stop queued playback
-        # immediately; output for the new activity must pass its own gate.
-        if (
-            not self.config.speaker_evidence_enforcement
-            or self._live_session is not session
-            or not self._private_context_released(session_id)
-        ):
-            return
-        self._interrupt_private_audio(session)
-
     def _interrupt_private_audio(self, session) -> None:
         output = getattr(self.audio, "output", None)
         if output is not None:
@@ -1419,6 +1413,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             closing=lambda: bool(
                 getattr(session, "_jarvis_private_wake_closing", False)
             ),
+            turn_text=lambda turn_id: _user_turn_text(bridge.conversation, turn_id),
         )
         self._private_output_gate = gate
         register_output_gate(session, gate)
@@ -1449,6 +1444,13 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
         async def verify(turn):
             if await evidence.owner_verified(turn.turn_id):
+                return
+            # The assistant's own words picked up by the microphone are not a
+            # request (decided after the evidence wait, so the output transcript
+            # has caught up). A reply that answers them is still held and
+            # verified at the output gate.
+            gate = getattr(session, "_jarvis_private_output_gate", None)
+            if gate is not None and gate.is_echo(turn.turn_id):
                 return
             # Private context may still be arriving (a preload or a tool read
             # in flight): keep watching while this unverified turn is the

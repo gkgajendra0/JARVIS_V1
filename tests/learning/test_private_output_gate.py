@@ -25,7 +25,9 @@ PRIVATE = [f"frame-{i}: you booked the Yak and Yeti" for i in range(6)]
 class World:
     """One wake: conversation, evidence, reply chain, gate, playback."""
 
-    def __init__(self, *, released=True, wait_seconds=5.0, transcript_wait=5.0):
+    def __init__(
+        self, *, released=True, wait_seconds=5.0, transcript_wait=5.0, echo=False
+    ):
         self.c = conversation()
         self.book = SpeakerTurnEvidenceBook(
             threshold=0.45, enforce=True, follow_up=False, wait_seconds=wait_seconds
@@ -43,11 +45,15 @@ class World:
             on_denied=self._deny,
             transcript_wait=transcript_wait,
             closing=lambda: self.closing,
+            turn_text=self._turn_text if echo else None,
         )
         self.session = SimpleNamespace()
         register_output_gate(self.session, self.gate)
         self.agent = SimpleNamespace(session=self.session)
         self.played = []
+
+    def _turn_text(self, turn_id):
+        return next((t.text for t in self.c.turns if t.turn_id == turn_id), None)
 
     def _deny(self, turn_id):
         self.denied.append(turn_id)
@@ -504,30 +510,135 @@ async def test_distinct_final_turn_in_same_activity_needs_fresh_verdict():
 
 
 @pytest.mark.asyncio
-async def test_queued_private_playback_is_cleared_at_new_speech_before_verdict():
+async def test_a_voice_onset_neither_clears_nor_interrupts_playback():
+    """Live voice test, 29 Nov 2026 (05a92cf2): every user-speaking onset
+    cleared playback and interrupted the session. Onsets include the
+    assistant's own echo, so each clear worsened echo cancellation, cut the
+    reply and made the model answer again. An onset authorizes nothing and
+    releases nothing: audio already playing was approved for the verified
+    request; a confirmed barge-in is cleared by the agent's own interruption
+    handling; a denied request ends the wake (which clears)."""
     from test_request_binding_and_private_wake import _controller
 
-    from jarvis.voice.media_devices_audio import MediaDevicesAudioOutput
-
     runtime, _bridge, interrupted = _controller(released=True)
-    output = MediaDevicesAudioOutput(SimpleNamespace(), output_device=None)
     cleared = []
-    output._source = SimpleNamespace(
-        queued_duration=0.2, clear_queue=lambda: cleared.append(True)
+    runtime.audio = SimpleNamespace(
+        output=SimpleNamespace(clear_buffer=lambda: cleared.append(True))
     )
-    output._player = SimpleNamespace(
-        _buffer=bytearray(b"private queued PCM"), _stream=None
-    )
-    runtime.audio = SimpleNamespace(output=output)
     runtime._live_session.emit(
         "user_state_changed",
         SimpleNamespace(old_state="listening", new_state="speaking"),
     )
-    assert cleared == [True]
-    assert output._player._buffer == bytearray()
-    assert interrupted.interrupts == 1
-    # Raw local speech does not grant authority or classify the speaker.
+    assert cleared == []
+    assert interrupted.interrupts == 0
     assert not runtime._active_end.is_set()
+
+
+async def _approved_stream(world, kind):
+    """A verified owner reply streaming item by item; returns (put, task)."""
+    world.settlement.speech_started()
+    produce = asyncio.Queue()
+
+    async def generate():
+        while (item := await produce.get()) is not None:
+            yield item
+
+    async def play():
+        async for item in gated_output(world.agent, generate(), kind=kind):
+            world.played.append(item)
+
+    return produce, asyncio.create_task(play())
+
+
+@pytest.mark.asyncio
+async def test_bare_voice_activity_does_not_stall_an_approved_reply():
+    """A false or echoed voice onset with no transcript is not a request; it
+    must not hold the rest of an approved private answer (it held it until
+    the transcript wait expired, then dropped it)."""
+    world = World()
+    world.say("Which hotel did we book?", score=0.72)
+    produce, task = await _approved_stream(world, "audio")
+    await produce.put("owner-1")
+    await asyncio.sleep(0.1)
+    world.c.begin_user_activity()  # onset; no transcript ever follows
+    await produce.put("owner-2")
+    await produce.put(None)
+    await asyncio.wait_for(task, 1)
+    assert world.played == ["owner-1", "owner-2"]
+    assert world.denied == []
+
+
+@pytest.mark.asyncio
+async def test_the_assistants_echo_neither_reholds_nor_denies_an_approved_reply():
+    world = World(echo=True)
+    world.say("Which hotel did we book?", score=0.72)
+    produce, task = await _approved_stream(world, "transcript")
+    await produce.put("Understood. ")
+    await produce.put("You booked ")
+    await asyncio.sleep(0.1)
+    # The microphone picks up the tail of "Understood" as a user turn.
+    echo = world.say("stood", score=None)
+    assert world.gate.is_echo(echo.turn_id)
+    await produce.put("the Yak and Yeti.")
+    await produce.put(None)
+    await asyncio.wait_for(task, 1)
+    assert world.played == ["Understood. ", "You booked ", "the Yak and Yeti."]
+    assert world.denied == []
+
+
+@pytest.mark.asyncio
+async def test_real_newer_words_are_not_mistaken_for_echo():
+    world = World(echo=True)
+    world.say("Which hotel did we book?", score=0.72)
+    produce, task = await _approved_stream(world, "transcript")
+    await produce.put("Understood. ")
+    await asyncio.sleep(0.1)
+    newer = world.say("Tell me too", score=None)
+    assert not world.gate.is_echo(newer.turn_id)
+    await produce.put("You booked the Yak and Yeti.")
+    await produce.put(None)
+    await asyncio.wait_for(task, 2)
+    assert world.played == ["Understood. "]
+    assert world.denied == [newer.turn_id]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_an_echoed_activity_is_still_verified():
+    """Echo recognition never authorizes output: a generation that starts on
+    the echoed activity is held for that turn's verdict like any other."""
+    world = World(echo=True)
+    world.say("Which hotel did we book?", score=0.72)
+    produce, task = await _approved_stream(world, "transcript")
+    await produce.put("Understood.")
+    await produce.put(None)
+    await asyncio.wait_for(task, 1)
+    world.settlement.speech_finished(tool_call=False, interrupted=False)
+    echo = world.say("stood", score=None)
+    assert world.gate.is_echo(echo.turn_id)
+    world.played.clear()
+    await asyncio.wait_for(world.model_speaks(PRIVATE), 2)
+    assert world.played == []
+    assert world.denied == [echo.turn_id]
+
+
+def test_echo_needs_contiguous_letters_of_recent_speech():
+    async def check():
+        world = World(echo=True)
+        world.gate.note_spoken("I understood")
+        world.gate.note_spoken(" your question.")
+        cases = {
+            "stood": True,
+            "Stood?": True,
+            "your question": True,
+            "no": False,  # too short to tell apart
+            "question your": False,
+            "the hotel": False,
+        }
+        for text, expected in cases.items():
+            turn = world.c.accept_turn(ConversationRole.USER, text)
+            assert world.gate.is_echo(turn.turn_id) is expected, text
+
+    asyncio.run(check())
 
 
 @pytest.mark.asyncio
@@ -556,3 +667,24 @@ async def test_pending_output_buffer_is_bounded_and_closes_on_overflow(monkeypat
     assert world.played == []
     assert world.denied == [turn.turn_id]
     world.gate.close()
+
+
+@pytest.mark.asyncio
+async def test_a_tool_follow_up_after_echo_of_let_me_check_continues_its_request():
+    """Jarvis says "Let me check", the microphone picks up "check" during the
+    tool step: the follow-up still answers the verified owner request. Real
+    words from someone else in that gap still hold and deny it."""
+    for interloper, expect in ((None, PRIVATE), ("Tell me too", [])):
+        world = World(echo=True)
+        world.say("Which hotel did we book?", score=0.72)
+        produce, task = await _approved_stream(world, "transcript")
+        await produce.put("Let me check.")
+        await produce.put(None)
+        await asyncio.wait_for(task, 1)
+        world.settlement.speech_finished(tool_call=True, interrupted=False)
+        world.say("check", score=None)
+        if interloper is not None:
+            world.say(interloper, score=None)
+        world.played.clear()
+        await asyncio.wait_for(world.model_speaks(PRIVATE), 2)
+        assert world.played == expect, interloper

@@ -13,6 +13,7 @@ samples, and the validated JARVIS full-duplex path uses 48 kHz end to end.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import math
 import time
@@ -103,9 +104,6 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._segments: list[_PlaybackSegment] = []
         self._last_completed_quality: PlaybackQualitySnapshot | None = None
         self._closed = False
-        self._started = False
-        self._playback_lock = asyncio.Lock()
-        self._retired_playback: asyncio.Task | None = None
 
     @property
     def started_segment_sequence(self) -> int:
@@ -186,15 +184,9 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._current_player_stream_active_seen = False
 
     async def start(self) -> None:
-        if self._started:
+        if self._player is not None:
             raise RuntimeError("MediaDevices audio output is already started")
-        self._started = True
         self._loop = asyncio.get_running_loop()
-        async with self._playback_lock:
-            await self._open_playback()
-
-    async def _open_playback(self) -> None:
-        generation = self._generation
         self._source = rtc.AudioSource(
             DEVICE_SAMPLE_RATE,
             DEVICE_CHANNELS,
@@ -205,44 +197,11 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             "jarvis-local-speaker-render",
             self._source,
         )
-        player = self._media_devices.open_output(output_device=self._output_device)
-        self._player = player
-        await player.add_track(self._track)
-        if generation == self._generation and not self._closed:
-            await player.start()
-
-    async def _close_retired_playback(self, player, source) -> None:
-        try:
-            await player.aclose()
-        finally:
-            if source is not None:
-                await source.aclose()
-
-    def _retire_playback(self) -> None:
-        player = self._player
-        # The stock player has additional queues and in-flight mixer work.
-        # Cancel its consumer synchronously before yielding to cleanup; no old
-        # mixer can refill the physical render buffer after this boundary.
-        if player is None or not hasattr(player, "_play_task"):
-            return
-        player._running = False
-        task = player._play_task
-        if task is not None:
-            task.cancel()
-        stream = getattr(player, "_stream", None)
-        if stream is not None:
-            try:
-                stream.abort()
-            except Exception as exc:  # noqa: BLE001 - still retire every queue
-                LOGGER.warning(
-                    "Speaker render abort failed | error=%s", type(exc).__name__
-                )
-        source = self._source
-        self._player, self._source, self._track = None, None, None
-        self._retired_playback = asyncio.create_task(
-            self._close_retired_playback(player, source),
-            name="jarvis-retired-speaker-render",
+        self._player = self._media_devices.open_output(
+            output_device=self._output_device
         )
+        await self._player.add_track(self._track)
+        await self._player.start()
 
     def _frames_at_canonical_rate(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
         if frame.num_channels != DEVICE_CHANNELS:
@@ -259,26 +218,63 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         assert self._resampler is not None
         return self._resampler.push(frame)
 
+    def _flush_render_queues(self) -> None:
+        """Drop audio already queued downstream of the AudioSource, in place.
+
+        The pinned livekit 1.1.18 OutputPlayer keeps three more queues after
+        the AudioSource: the track's AudioStream ring, the AudioMixer (stored
+        per-stream remainders and mixed output frames) and the PCM bytearray
+        its PortAudio callback reads. All are emptied here, without stopping
+        anything: the PortAudio output stream, its callback (which feeds the
+        WebRTC APM reverse stream for echo cancellation and the render-delay
+        estimate), the mixer task and the track stay running, so echo
+        cancellation keeps a continuous reference and the next reply starts on
+        a warm device. At most one mixer chunk being assembled at this moment
+        (up to 100 ms) can still reach the speaker.
+
+        Tearing the player down instead (05a92cf2) aborted the device stream
+        on every interruption: playback was cut and restarted cold, and the
+        APM's reverse reference and delay estimate broke until the reopened
+        player fed them again, so Jarvis's own voice leaked into the
+        microphone and was taken for user speech, which caused further
+        interruptions (live voice test, 29 Nov 2026)."""
+        player = self._player
+        if player is None:
+            return
+        render = getattr(player, "_buffer", None)
+        if isinstance(render, bytearray):
+            render.clear()
+        mixer = getattr(player, "_mixer", None)
+        buffers = getattr(mixer, "_buffers", None)
+        if isinstance(buffers, dict):
+            for stream, buffered in list(buffers.items()):
+                if hasattr(buffered, "shape"):
+                    buffers[stream] = buffered[:0]
+        mixed = getattr(mixer, "_queue", None)
+        if isinstance(mixed, asyncio.Queue):
+            kept = []
+            while True:
+                try:
+                    item = mixed.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if item is None:
+                    kept.append(item)  # the mixer's end-of-stream marker
+            for item in kept:
+                mixed.put_nowait(item)
+        for entry in list(getattr(player, "_track_streams", {}).values()):
+            ring = getattr(getattr(entry[0], "_queue", None), "_queue", None)
+            if isinstance(ring, collections.deque):
+                ring.clear()
+
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if self._closed:
             return
-        generation = self._generation
-        async with self._playback_lock:
-            if self._retired_playback is not None:
-                await asyncio.shield(self._retired_playback)
-                self._retired_playback = None
-            if generation != self._generation or self._closed:
-                return
-            if self._source is None and self._started:
-                await self._open_playback()
-            source = self._source
-        if generation != self._generation or self._closed:
-            return
+        source = self._source
         if source is None:
             raise RuntimeError("MediaDevices audio output is not started")
+        await super().capture_frame(frame)
         for canonical in self._frames_at_canonical_rate(frame):
-            if generation != self._generation or self._closed:
-                return
             playback_started_at: float | None = None
             if self._current_samples == 0:
                 self._current_started_at_wall = time.time()
@@ -294,11 +290,6 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_energy_samples += sample_count
 
             await source.capture_frame(canonical)
-            if generation != self._generation or self._closed:
-                return
-            # A retired in-flight capture never creates an SDK playout
-            # segment that would wait forever for a finish notification.
-            await super().capture_frame(canonical)
             self._current_samples += canonical.samples_per_channel
             player_buffered, player_active, player_stopped = (
                 self._observe_player_state()
@@ -436,15 +427,7 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         )
         if source is not None:
             source.clear_queue()
-        # The pinned MediaDevices player has a second PCM queue downstream
-        # of AudioSource. Clearing only the source leaves that already-mixed
-        # audio audible through a privacy interruption.
-        render_buffer = getattr(self._player, "_buffer", None)
-        if isinstance(render_buffer, bytearray):
-            render_buffer.clear()
-        self._retire_playback()
-        self._resampler = None
-        self._resampler_input_rate = None
+        self._flush_render_queues()
 
         had_current = self._current_samples > 0
         current_sequence = self._current_segment_sequence
@@ -517,9 +500,6 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             return
         self.clear_buffer()
         self._closed = True
-        if self._retired_playback is not None:
-            await asyncio.shield(self._retired_playback)
-            self._retired_playback = None
         player = self._player
         self._player = None
         if player is not None:

@@ -308,10 +308,12 @@ private context was given in a wake, such a command ends the wake.
    again and is verified before private context is given again. Also check
    that the owner's own follow-ups in a private wake still play (after a
    short wait for verification). Repeat with
-   the other person barging in while Jarvis is answering: queued playback
-   stops at detected new speech, and no new private reply is released. Audio
-   already played before detection cannot be withdrawn. Also repeat with a
-   very short unscored command after a private answer.
+   the other person barging in while Jarvis is answering: once their
+   transcript is accepted the rest of the answer is held, it is denied, the
+   wake ends and playback is cleared; no new private reply is released.
+   Audio already played cannot be withdrawn, and up to one mixer chunk
+   (about 100 ms) already being assembled at the clear can still be heard.
+   Also repeat with a very short unscored command after a private answer.
 9. Ordinary conversation: in a wake with nothing private, another person's
    general question ("What's the capital of Nepal?") is answered and the wake
    continues.
@@ -319,6 +321,14 @@ private context was given in a wake, such a command ends the wake.
     Compare accepted input transcript and reply playback times. Pass: verified
     owner replies play, including when the final transcript follows output EOF;
     record silent replies or excessive waits separately from authorization.
+11. Audio quality and echo (regression check for 05a92cf2): ask for a long
+    private answer and a long ordinary answer at normal speaker volume, and
+    let both play to the end without speaking. Pass: clear, continuous
+    speech with no cuts, crackle or restarts; no "Private wake ended" and no
+    user turn made of Jarvis's own words (if the log shows "Assistant echo
+    recognised", record it: the canceller let echo through, but it was not
+    treated as a request). Then barge in once as the owner: Jarvis stops
+    promptly and answers the new question once (not twice).
 
 ## Consolidated review follow-up (2026-11-29)
 
@@ -333,10 +343,11 @@ feature:
 - Private receipts, legacy inspection, history search and context preload
   recheck activity, request identity and session state after asynchronous work
   and before releasing data.
-- Buffered and live output share the same per-item checks for closing, activity
-  and exact request. New speech retires the player, source and downstream mixer
-  before its verdict arrives; new authorized audio uses a fresh playback chain.
-  Samples already played cannot be withdrawn.
+- Buffered and live output share the same per-item checks for closing, newer
+  accepted requests and exact request. (The first version of this follow-up
+  also retired the playback chain at every voice onset; that caused the audio
+  regression below and was replaced.) Samples already played cannot be
+  withdrawn.
 - Structured corrections retain fact identity/read scope while removing old
   value-derived status, dates, location and other metadata. Explicitly saved
   individual possessions remain readable after correction. No retained database
@@ -345,3 +356,80 @@ feature:
 Offline regressions and hosted CI qualify the code, not the live voice run.
 Use the fresh-root script above with the published correction SHA; retain all
 ten acceptance outcomes and logs. Restart only that new root on the same SHA.
+
+## Audio regression after 05a92cf2: root cause and correction (2026-11-29)
+
+Live voice test at `05a92cf247baef0785475fbe503b8016e4e3b7c1`: speech was
+unclear, distorted and cut; logs showed repeated `clear_buffer`, changing
+playback generations, render buffer at 0 B mid-reply, the user turn "stood"
+(the tail of Jarvis's own "understood") scored unknown, the private wake ended
+with `speaker_not_verified:unknown`, and answers were requested again.
+
+These events are one feedback loop with three causes:
+
+1. **The playback chain was torn down on every clear** (05a92cf2,
+   `media_devices_audio.py`). `clear_buffer` retired the stock livekit 1.1.18
+   `OutputPlayer`: it aborted the PortAudio stream, cancelled the play task,
+   closed the mixer and `AudioSource`, and opened a new chain on the next
+   frame, with every frame waiting on a lock behind that cleanup. In the pinned
+   source the PortAudio callback of that player is also what feeds the echo
+   canceller its render reference (`apm.process_reverse_stream`) and the
+   output-delay estimate (`set_output_delay`). Each teardown cut the audio,
+   restarted the device cold (underruns, the 0 B buffer) and broke the render
+   reference and delay estimate; the reopened player feeds them again, but the
+   canceller must re-converge after every restart, so Jarvis's own voice
+   reached the microphone in between.
+2. **Every voice-activity onset triggered that clear and an interrupt**
+   (05a92cf2, `canonical_active_speaker_runtime.py`,
+   `_stop_private_playback_for_activity`). An onset is not a request: echo, a
+   cough or a door produce one. This bypassed the agent's own interruption
+   handling (AEC warm-up, false-interruption resume, minimum words) and called
+   `session.interrupt()`, so the model answered again. Echo → onset → teardown
+   → worse echo cancellation → more echo.
+3. **The output gate re-held approved replies on every onset**
+   (5f7020ed, kept in 05a92cf2, `private_output_gate.py`). Approval was keyed
+   to the current activity epoch, so a bare onset held the rest of an approved
+   answer (up to the transcript wait, then dropped it), and the echo turn
+   "stood" became the request to verify: unknown → denied → wake ended.
+
+Before these commits a clear only emptied the `AudioSource` queue, the player
+and its device stream lived for the whole session (continuous render
+reference), and clears came only from the agent's filtered interruptions.
+
+Correction (no protection removed):
+
+- `clear_buffer` empties the queued audio downstream of the source in place
+  (render buffer, mixer buffers and output queue, the track stream's ring) and
+  stops nothing; one mixer chunk (≤ 100 ms) already being assembled can still
+  play. The device stream, play task and echo-canceller reference continue.
+- No clear or interrupt on a voice onset. A confirmed barge-in is cleared by
+  the agent's interruption handling; a denied request ends the wake, which
+  interrupts and clears as before.
+- The gate verifies a streaming reply for the request it started on. Only a
+  newer *accepted* user turn holds it again and needs its own verdict; a bare
+  onset does not (a generation's content is fixed by the input before it
+  started). A generation that starts after newer activity is still bound to
+  that activity and held until its transcript is accepted and verified, so
+  late transcripts, barge-in, unknown, non-owner and timeout keep their
+  existing behaviour.
+- Jarvis's own words are recognised against the transcript the gate just
+  released (letters contiguous in the last 15 s, at least 3 letters): such a
+  turn neither re-holds an approved reply nor ends the wake (it is logged as
+  "Assistant echo recognised"). A tool follow-up that starts after only such
+  echo (the microphone picked up its "let me check") continues its chain's
+  verified request; if anyone else's words were accepted in between, it is
+  held and verified for them. Any other reply that starts on an echoed
+  activity is still verified, and denied, like any other.
+
+Why CI passed: the audio tests replaced the PortAudio device and asserted the
+teardown itself (stream aborted, player replaced); nothing modelled the echo
+canceller's render reference, real-time playback or echo and false onsets, and
+the gate tests only produced onsets together with real transcripts. The new
+tests run the pinned stock `OutputPlayer` and `AudioMixer` and assert that a
+clear leaves the same player, device stream and play task running and that
+fresh audio plays through it; and they drive bare onsets, echo transcripts and
+real newer speech through the gate and the wake guard.
+
+Not provable offline: that the restored continuous render reference brings the
+echo back below the model's voice-activity threshold on the owner's hardware.
+Checklist item 11 covers it.

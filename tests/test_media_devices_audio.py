@@ -106,11 +106,23 @@ def test_clear_buffer_removes_pcm_already_queued_in_the_render_player():
     assert output._player._buffer == bytearray()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["mixed_queue", "inflight_contribution"])
-async def test_clear_retires_stock_mixer_before_it_can_refill_render_buffer(
-    monkeypatch, location
-):
+class _QueuedTrack:
+    """Stands in for the player's track AudioStream (a class iterator, like
+    rtc.AudioStream, so a mixer timeout does not end it)."""
+
+    def __init__(self):
+        self.queue: asyncio.Queue = asyncio.Queue()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.queue.get()
+
+
+async def _stock_player(monkeypatch):
+    """The pinned livekit OutputPlayer and AudioMixer; only the PortAudio
+    device is replaced."""
     from livekit.rtc.audio_mixer import AudioMixer
     from livekit.rtc.media_devices import OutputPlayer
 
@@ -118,51 +130,104 @@ async def test_clear_retires_stock_mixer_before_it_can_refill_render_buffer(
         sys.modules, "sounddevice", SimpleNamespace(OutputStream=_SilentDevice)
     )
     player = OutputPlayer(sample_rate=48_000, num_channels=1)
-    mixer = AudioMixer(sample_rate=48_000, num_channels=1)
-    player._mixer = mixer
-    ready, resume = asyncio.Event(), asyncio.Event()
-    pcm = b"\x01\x00" * 4800
-    frame = rtc.AudioFrame(pcm, 48_000, 1, 4800)
-
-    async def old_track():
-        ready.set()
-        await resume.wait()
-        yield frame
-
-    if location == "mixed_queue":
-        mixer._queue.put_nowait(frame)
-    else:
-        mixer.add_stream(old_track())
-        await asyncio.wait_for(ready.wait(), 1)
+    player._mixer = AudioMixer(sample_rate=48_000, num_channels=1)
+    track = _QueuedTrack()
+    player._mixer.add_stream(track)
     output = MediaDevicesAudioOutput(SimpleNamespace(), output_device=None)
     output._player = player
-
-    class Source:
-        queued_duration = 0.0
-
-        def clear_queue(self):
-            pass
-
-        async def aclose(self):
-            pass
-
-    output._source = Source()
+    output._source = SimpleNamespace(queued_duration=0.0, clear_queue=lambda: None)
     await player.start()
-    # The actual stock player has not resumed its mixer consumer yet.
-    output.clear_buffer()
-    resume.set()
-    try:
-        await asyncio.sleep(0.05)
-        assert player._buffer == bytearray()
-        assert not player._stream.active
-    finally:
-        await output.aclose()
+    return output, player, track
+
+
+def _pcm_values(buffer) -> set[int]:
+    return set(np.frombuffer(bytes(buffer), dtype=np.int16).tolist())
+
+
+async def _until(condition, seconds=2.0):
+    for _ in range(int(seconds / 0.01)):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
 
 
 @pytest.mark.asyncio
-async def test_fresh_audio_reopens_real_track_and_mixer_after_privacy_clear(
-    monkeypatch,
-):
+@pytest.mark.parametrize("location", ["render_buffer", "mixed_queue"])
+async def test_clear_flushes_the_stock_player_in_place(monkeypatch, location):
+    """Live voice test, 29 Nov 2026 (05a92cf2): clearing retired the player
+    and aborted the PortAudio stream, so every interruption cut the audio,
+    restarted the device cold and dropped the echo canceller's render
+    reference. A clear empties the queues but stops nothing."""
+    output, player, track = await _stock_player(monkeypatch)
+    stream, play_task = player._stream, player._play_task
+    old = rtc.AudioFrame(b"\x01\x00" * 480, 48_000, 1, 480)
+    try:
+        if location == "mixed_queue":
+            player._mixer._queue.put_nowait(
+                rtc.AudioFrame(b"\x01\x00" * 4800, 48_000, 1, 4800)
+            )
+        else:
+            for _ in range(50):
+                track.queue.put_nowait(old)
+            await _until(lambda: len(player._buffer) >= 96_000 // 2)
+        output.clear_buffer()
+        await asyncio.sleep(0.25)
+        assert player._buffer == bytearray()
+        assert player._mixer._queue.qsize() == 0
+        # Nothing was torn down: same player, device stream and mixer loop.
+        assert output._player is player
+        assert player._stream is stream and stream.active
+        assert player._play_task is play_task and not play_task.done()
+        # Fresh audio plays through the same chain, with nothing old in it.
+        fresh = rtc.AudioFrame(b"\x02\x00" * 480, 48_000, 1, 480)
+        for _ in range(20):
+            track.queue.put_nowait(fresh)
+        await _until(lambda: len(player._buffer) >= 19_200)
+        assert _pcm_values(player._buffer) == {2}
+    finally:
+        await player.aclose()
+
+
+@pytest.mark.asyncio
+async def test_clear_leaves_at_most_one_mixer_chunk_in_flight(monkeypatch):
+    """A contribution the mixer is already assembling cannot be recalled; it
+    is bounded by one mixer chunk (100 ms at the stock blocksize)."""
+    output, player, track = await _stock_player(monkeypatch)
+    old = rtc.AudioFrame(b"\x01\x00" * 480, 48_000, 1, 480)
+    try:
+        for _ in range(3):  # 30 ms: the mixer is waiting inside a chunk
+            track.queue.put_nowait(old)
+        await asyncio.sleep(0.02)
+        output.clear_buffer()
+        await asyncio.sleep(0.3)
+        chunk_bytes = player._mixer._chunk_size * 2
+        assert len(player._buffer) <= chunk_bytes
+        assert player._stream.active
+    finally:
+        await player.aclose()
+
+
+@pytest.mark.asyncio
+async def test_clear_empties_the_track_stream_ring_without_closing_it():
+    from livekit.rtc._utils import RingQueue
+
+    output = MediaDevicesAudioOutput(SimpleNamespace(), output_device=None)
+    ring = RingQueue(10)
+    for item in range(5):
+        ring.put(item)
+    stream = SimpleNamespace(_queue=ring)
+    output._source = SimpleNamespace(queued_duration=0.0, clear_queue=lambda: None)
+    output._player = SimpleNamespace(
+        _buffer=bytearray(b"pcm"), _track_streams={"TR": (stream, object())}
+    )
+    output.clear_buffer()
+    assert len(ring._queue) == 0
+    assert output._player._track_streams["TR"][0] is stream
+
+
+@pytest.mark.asyncio
+async def test_real_output_chain_survives_a_clear(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "sounddevice", SimpleNamespace(OutputStream=_SilentDevice)
     )
@@ -171,64 +236,19 @@ async def test_fresh_audio_reopens_real_track_and_mixer_after_privacy_clear(
     devices = rtc.MediaDevices()
     output = MediaDevicesAudioOutput(devices, output_device=None)
     await output.start()
-    old_player, old_source = output._player, output._source
-    old_pcm = b"\x01\x00" * 4800
-    fresh_pcm = b"\x02\x00" * 4800
+    player, source = output._player, output._source
+    stream, play_task = player._stream, player._play_task
     try:
-        await output.capture_frame(rtc.AudioFrame(old_pcm, 48_000, 1, 4800))
-        for _ in range(100):
-            if old_player._buffer:
-                break
-            await asyncio.sleep(0.01)
-        assert old_player._buffer
+        await output.capture_frame(rtc.AudioFrame(b"\x01\x00" * 4800, 48_000, 1, 4800))
+        await _until(lambda: bool(player._buffer))
         output.clear_buffer()
-        await output.capture_frame(rtc.AudioFrame(fresh_pcm, 48_000, 1, 4800))
-        assert output._player is not old_player
-        assert output._source is not old_source
-        for _ in range(100):
-            if output._player._buffer:
-                break
-            await asyncio.sleep(0.01)
-        assert output._player._buffer
-        assert set(np.frombuffer(output._player._buffer, dtype=np.int16)) <= {0, 2}
-        assert old_player._buffer == bytearray()
-        assert old_player._play_task.done()
-        assert not old_player._stream.active
+        await asyncio.sleep(0.25)
+        player._buffer.clear()  # anything older than the clear is gone now
+        await output.capture_frame(rtc.AudioFrame(b"\x02\x00" * 4800, 48_000, 1, 4800))
+        assert output._player is player and output._source is source
+        assert player._stream is stream and stream.active
+        assert player._play_task is play_task and not play_task.done()
+        await _until(lambda: bool(player._buffer))
+        assert _pcm_values(player._buffer) <= {0, 2}
     finally:
-        await output.aclose()
-
-
-@pytest.mark.asyncio
-async def test_suspended_capture_cannot_restore_a_retired_generation(monkeypatch):
-    monkeypatch.setitem(
-        sys.modules, "sounddevice", SimpleNamespace(OutputStream=_SilentDevice)
-    )
-    output = MediaDevicesAudioOutput(rtc.MediaDevices(), output_device=None)
-    await output.start()
-    source = output._source
-    waiting, resume = asyncio.Event(), asyncio.Event()
-    original = source.capture_frame
-
-    async def delayed(frame):
-        waiting.set()
-        await resume.wait()
-        await original(frame)
-
-    monkeypatch.setattr(source, "capture_frame", delayed)
-    frame = rtc.AudioFrame(b"\x01\x00" * 4800, 48_000, 1, 4800)
-    task = asyncio.create_task(output.capture_frame(frame))
-    try:
-        await asyncio.wait_for(waiting.wait(), 1)
-        output.clear_buffer()
-        retirement = output._retired_playback
-        output.clear_buffer()  # Repeated clears retain the same cleanup task.
-        assert output._retired_playback is retirement
-        resume.set()
-        await asyncio.wait_for(task, 1)
-        assert output._player is None
-        assert output._source is None
-        assert output._current_samples == 0
-        assert output._pending_playback_count == 0
-    finally:
-        resume.set()
         await output.aclose()
