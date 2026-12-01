@@ -1008,11 +1008,12 @@ async def test_correction_without_a_stored_purchase_time_infers_no_year(learning
 
 @pytest.mark.asyncio
 async def test_correction_of_a_stored_purchase_month_infers_and_marks_the_year(
-    learning,
+    learning, monkeypatch
 ):
-    from test_slice1_pr_b import seed_d1
+    from test_slice1_pr_b import pin_owner_clock, seed_d1
 
-    owner, _ = await seed_d1(learning)  # Jimny acquired "last month"
+    pinned = pin_owner_clock(monkeypatch)
+    owner, _ = await seed_d1(learning)  # Jimny acquired "last month" (October)
     plan, _result, _ = await owner.say(
         "I misspoke, the Jimny is from September, not October.",
         [
@@ -1028,7 +1029,7 @@ async def test_correction_of_a_stored_purchase_month_infers_and_marks_the_year(
     assert [m.action for m in plan.mutations] == ["correct"], plan.outcomes
     value, _state, _ = (await _stored_items(learning))[-1]
     acquired = value["acquired"]
-    today = datetime.now().astimezone().date()
+    today = pinned.astimezone().date()
     year = today.year if today.month >= 9 else today.year - 1
     assert (acquired["precision"], acquired["earliest"]) == ("month", f"{year}-09-01")
     assert acquired["expression"] == "September"
