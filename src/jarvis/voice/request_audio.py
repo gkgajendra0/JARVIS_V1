@@ -1,0 +1,285 @@
+"""The audio of each spoken request, kept until its transcript is accepted.
+
+Gemini starts a reply as soon as it hears the end of speech, but the stock
+plugin publishes the final input transcript only with turn_complete, which
+Gemini delays until it estimates that reply has finished playing (pinned
+livekit-plugins-google 1.8.3, ``_handle_server_content``). For a long reply that
+is 20 s or more after the speech (live, 1 Dec 2026: "Explain Snowflake
+architecture in detail." accepted 20.1 s after it was said). The canonical
+capture is a rolling window (``max_utterance_seconds``, 15 s), so by then the
+request's speech has left it: the accepted turn was scored "no_speech_region"
+or "speaker_quality_rejected", i.e. unknown, and the private wake ended.
+
+This book keeps a bounded copy of each request's own audio from the moment
+Gemini starts answering it until its transcript is accepted, and hands exactly
+that audio to speaker verification at acceptance. It never scores or
+authorizes anything itself; verification still happens on the accepted turn,
+with the same threshold.
+
+Which audio belongs to which request:
+
+- A request opens when Gemini starts a reply for user speech that has no
+  accepted transcript (one per local activity epoch). Its audio starts where
+  the previous request's audio ended (or at the start of the capture since the
+  last accepted turn), so speech Gemini merged across several local VAD
+  segments stays in one request, as in the commit-time snapshot before.
+- While no newer speech has begun, the copy is extended at each end of speech
+  (Gemini may start replying on an interim transcript, mid-utterance).
+- A local VAD onset after that closes every older request at the onset (less a
+  small margin): speech that starts after Gemini began answering is a new
+  request, and is never scored as part of the older one. Its audio is kept
+  from that onset at once (provisionally), because Gemini may only answer it
+  after the older turn completes, by which time it too has left the window.
+- Transcripts arrive in the order Gemini answered, so an accepted user turn
+  settles the oldest request Gemini has started answering; provisional
+  segments are never settled until Gemini answers them.
+
+Bounds: at most MAX_REQUESTS requests and MAX_REQUEST_SECONDS of audio each,
+memory only; a request is dropped when Gemini's turn ends without words, and
+everything is dropped when the wake closes.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+
+import numpy as np
+
+from jarvis.identity.speaker_turn import SpeakerTurnAudio
+
+LOGGER = logging.getLogger(__name__)
+
+MAX_REQUESTS = 4
+MAX_REQUEST_SECONDS = 30.0
+# Local VAD reports an onset shortly after speech began.
+ONSET_MARGIN_SECONDS = 0.3
+# Speech Gemini queued behind the turn it was answering: after that turn's
+# transcript is accepted, Gemini starts answering the queued speech within
+# about a second; past this it is not expected to (noise, nothing to say).
+QUEUED_REPLY_SECONDS = 4.0
+
+
+@dataclass
+class _Request:
+    epoch: int
+    start: float | None  # monotonic floor; None = start of the capture
+    end: float | None = None  # monotonic, once a newer request began
+    audio: SpeakerTurnAudio | None = None
+    answered: bool = True  # False: kept speech Gemini has not answered yet
+    expect_until: float | None = None  # unanswered: reply expected until then
+
+
+def _trim(audio: SpeakerTurnAudio | None, start, end) -> SpeakerTurnAudio | None:
+    if audio is None or audio.start_monotonic is None:
+        return audio
+    rate = audio.sample_rate
+    first = 0
+    last = audio.samples.size
+    if start is not None:
+        first = max(0, round((start - audio.start_monotonic) * rate))
+    if end is not None:
+        last = min(last, round((end - audio.start_monotonic) * rate))
+    if last - first <= 0:
+        return None
+    if first == 0 and last == audio.samples.size:
+        return audio
+    return SpeakerTurnAudio(
+        samples=audio.samples[first:last].copy(),
+        sample_rate=rate,
+        start_monotonic=audio.start_monotonic + first / rate,
+        end_monotonic=audio.start_monotonic + last / rate,
+    )
+
+
+def _merge(kept: SpeakerTurnAudio | None, fresh: SpeakerTurnAudio | None):
+    """Earlier kept audio that has left the rolling window, then the fresh
+    window from where the kept copy ends."""
+    if kept is None or kept.start_monotonic is None:
+        return fresh
+    if fresh is None or fresh.start_monotonic is None:
+        return kept
+    if fresh.sample_rate != kept.sample_rate:
+        return fresh
+    if fresh.start_monotonic <= kept.start_monotonic:
+        return fresh  # the window still holds everything kept
+    head = _trim(kept, None, fresh.start_monotonic)
+    if head is None:
+        return fresh
+    return SpeakerTurnAudio(
+        samples=np.concatenate([head.samples, fresh.samples]),
+        sample_rate=fresh.sample_rate,
+        start_monotonic=head.start_monotonic,
+        end_monotonic=fresh.end_monotonic,
+    )
+
+
+def _cap(audio: SpeakerTurnAudio | None) -> SpeakerTurnAudio | None:
+    if audio is None:
+        return None
+    limit = int(MAX_REQUEST_SECONDS * audio.sample_rate)
+    if audio.samples.size <= limit:
+        return audio
+    end = (
+        None
+        if audio.start_monotonic is None
+        else audio.start_monotonic + limit / audio.sample_rate
+    )
+    return SpeakerTurnAudio(
+        samples=audio.samples[:limit].copy(),
+        sample_rate=audio.sample_rate,
+        start_monotonic=audio.start_monotonic,
+        end_monotonic=end,
+    )
+
+
+class RequestAudioBook:
+    """Per wake. Not thread-safe: called on the event loop; the capture it
+    reads has its own lock."""
+
+    def __init__(self, capture, *, clock=time.monotonic) -> None:
+        self._capture = capture
+        self._clock = clock
+        self._requests: OrderedDict[int, _Request] = OrderedDict()
+        self._floor: float | None = None
+        self._closed = False
+
+    # --- lifecycle ---------------------------------------------------------
+
+    def open(self, epoch: int) -> None:
+        """Gemini started answering speech of this activity (no transcript)."""
+        if self._closed:
+            return
+        kept = self._requests.get(epoch)
+        if kept is not None:
+            kept.answered = True
+            if kept.end is None:
+                self._refresh(kept)
+            return
+        request = _Request(epoch=epoch, start=self._floor)
+        self._refresh(request)
+        self._requests[epoch] = request
+        self._bound()
+
+    def speech_ended(self) -> None:
+        """Local VAD: speech ended. Extend requests no newer speech closed."""
+        for request in self._requests.values():
+            if request.end is None:
+                self._refresh(request)
+
+    def onset(self, epoch: int, at: float | None = None) -> None:
+        """Local VAD: new speech began (activity ``epoch``). Older requests
+        end here; the new speech belongs to a later request."""
+        if self._closed:
+            return
+        at = self._clock() if at is None else at
+        cut = at - ONSET_MARGIN_SECONDS
+        if not self._requests:
+            return  # nothing answered yet: speech so far stays one request
+        for request in self._requests.values():
+            if request.end is None and request.epoch < epoch:
+                self._refresh(request, until=cut)
+                request.end = cut
+                self._advance_floor(request)
+        if epoch not in self._requests:
+            self._requests[epoch] = _Request(epoch=epoch, start=cut, answered=False)
+            self._bound()
+
+    def settle(self) -> tuple[bool, SpeakerTurnAudio | None]:
+        """A user transcript was accepted. ``(True, audio)``: the audio of the
+        request it transcribes (the oldest pending; None if none was heard).
+        ``(False, None)``: no request was pending; the caller scores the
+        capture as before."""
+        epoch = next((e for e, r in self._requests.items() if r.answered), None)
+        if epoch is None:
+            return False, None
+        request = self._requests.pop(epoch)
+        if request.end is None:
+            self._refresh(request)
+            request.end = (
+                request.audio.end_monotonic
+                if request.audio is not None
+                else self._clock()
+            )
+        self._advance_floor(request)
+        if not any(r.answered for r in self._requests.values()):
+            # Nothing ahead any more: queued speech should be answered soon.
+            until = self._clock() + QUEUED_REPLY_SECONDS
+            for queued in self._requests.values():
+                if queued.expect_until is None:
+                    queued.expect_until = until
+        return True, request.audio
+
+    def drop(self, epoch: int) -> None:
+        """Gemini's turn for this activity ended without words: no transcript
+        will settle it."""
+        request = self._requests.pop(epoch, None)
+        if request is not None:
+            if request.end is None:
+                request.end = self._clock()
+            self._advance_floor(request)
+
+    def close(self) -> None:
+        self._closed = True
+        self._requests.clear()
+
+    # --- inspection --------------------------------------------------------
+
+    @property
+    def floor(self) -> float | None:
+        """Audio before this belongs to settled or older requests."""
+        return self._floor
+
+    def awaiting_reply(self) -> bool:
+        """Speech is kept that Gemini is still expected to answer: queued
+        behind a turn it is answering, or for QUEUED_REPLY_SECONDS after."""
+        now = self._clock()
+        return any(
+            not r.answered and (r.expect_until is None or now < r.expect_until)
+            for r in self._requests.values()
+        )
+
+    def next_answered(self) -> int | None:
+        """The activity the next accepted user transcript belongs to: the
+        oldest request Gemini has answered and not yet transcribed."""
+        return next((e for e, r in self._requests.items() if r.answered), None)
+
+    def unanswered(self, epoch: int) -> bool:
+        """Speech of this activity is kept but Gemini has not answered it."""
+        request = self._requests.get(epoch)
+        return request is not None and not request.answered
+
+    def pending_epochs(self) -> tuple[int, ...]:
+        return tuple(self._requests)
+
+    def _bound(self) -> None:
+        while len(self._requests) > MAX_REQUESTS:
+            epoch = next(
+                (e for e, r in self._requests.items() if not r.answered),
+                next(iter(self._requests)),
+            )
+            dropped = self._requests.pop(epoch)
+            self._advance_floor(dropped)
+            LOGGER.warning(
+                "Request audio dropped (too many pending) | epoch=%s", dropped.epoch
+            )
+
+    # --- internals ---------------------------------------------------------
+
+    def _refresh(self, request: _Request, *, until: float | None = None) -> None:
+        try:
+            fresh = self._capture.snapshot_recent_audio(clear=False)
+        except Exception:
+            LOGGER.exception("Request audio snapshot failed")
+            return
+        fresh = _trim(fresh, request.start, until)
+        request.audio = _cap(_trim(_merge(request.audio, fresh), request.start, until))
+
+    def _advance_floor(self, request: _Request) -> None:
+        end = request.end
+        if end is None and request.audio is not None:
+            end = request.audio.end_monotonic
+        if end is not None and (self._floor is None or end > self._floor):
+            self._floor = end

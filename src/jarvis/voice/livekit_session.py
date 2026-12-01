@@ -263,6 +263,9 @@ class LiveKitConversationBridge:
         self._seen_item_ids: set[str] = set()
         self._transcript_committed_user_turn_ids: set[str] = set()
         self._accepted_turn_observers: list[AcceptedTurnObserver] = []
+        # Runtime hook: the activity a final user transcript belongs to (the
+        # request Gemini answered first), or None for the latest activity.
+        self.user_turn_activity = lambda: None
         self._close_observers: list[ConversationCloseObserver] = []
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("conversation_item_added", self._on_conversation_item_added)
@@ -359,11 +362,18 @@ class LiveKitConversationBridge:
         interrupted: bool = False,
         external_item_id: str | None = None,
     ) -> ConversationTurn:
+        activity_epoch = None
+        if role is ConversationRole.USER:
+            try:
+                activity_epoch = self.user_turn_activity()
+            except Exception:
+                LOGGER.exception("User turn activity lookup failed")
         turn = self.conversation.accept_turn(
             role,
             text,
             interrupted=interrupted,
             external_item_id=external_item_id,
+            activity_epoch=activity_epoch,
         )
         if not self.live_context.observe_turn(turn):
             raise RuntimeError(

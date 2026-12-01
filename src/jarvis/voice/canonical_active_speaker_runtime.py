@@ -55,11 +55,13 @@ LOGGER = logging.getLogger(__name__)
 # A reply Gemini started for user speech whose transcript is not accepted yet.
 # Gemini sends the final input transcript only with turn_complete, which it
 # delays until it estimates client playback of that reply has finished (pinned
-# livekit-plugins-google 1.8.3, _handle_server_content), so a reply Jarvis is
-# holding (project repair, private verification) can wait several seconds for
-# it. Inactivity never ends the wake during that wait, for at most this long
-# from the reply's start; then it ends normally and nothing held is released.
-FINAL_INPUT_WAIT_SECONDS = 20.0
+# livekit-plugins-google 1.8.3, _handle_server_content): seconds for a short
+# reply, 20 s or more for a long one (live, 1 Dec 2026: 20.1 s). A reply Jarvis
+# is holding (project repair, private verification) waits for it. The wait ends
+# when Gemini's turn ends (with or without words, input_speech_stopped); this is
+# only the cap for a provider turn that never completes (a stalled connection).
+# Then the wake ends normally and nothing held is released.
+FINAL_INPUT_WAIT_SECONDS = 120.0
 # After held reply work clears, give the released audio this long to start
 # before inactivity may end the wake.
 PENDING_SETTLE_SECONDS = 1.0
@@ -374,6 +376,14 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             self._outside_window_epochs = set()
             self._pending_cleared_at = None
 
+            def transcribed_activity():
+                # A late transcript belongs to the request Gemini answered
+                # first, not to speech that began while it was delayed.
+                book = getattr(self, "_request_audio", None)
+                return book.next_answered() if book is not None else None
+
+            bridge.user_turn_activity = transcribed_activity
+
             def final_input_arrived(turn):
                 if turn.role is not ConversationRole.USER:
                     return
@@ -427,8 +437,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     return
 
                 def expire():
+                    book = getattr(self, "_request_audio", None)
                     for epoch in waiting:
-                        awaiting_input.pop(epoch, None)
+                        if awaiting_input.pop(epoch, None) is not None and book:
+                            book.drop(epoch)  # no transcript will settle it
 
                 loop.call_later(PENDING_SETTLE_SECONDS, expire)
 
@@ -745,6 +757,11 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 if event.new_state == "speaking":
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
+                        book = getattr(self, "_request_audio", None)
+                        if book is not None:
+                            # Speech after Gemini began answering is a new
+                            # request: it ends the kept audio of older ones.
+                            book.onset(bridge.conversation.user_activity_epoch)
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
@@ -772,6 +789,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
                 self._user_is_speaking = False
                 sync_interactive_brain_gate()
+                book = getattr(self, "_request_audio", None)
+                if book is not None:
+                    book.speech_ended()
                 if config.follow_up_window_bounded and self._window_speech:
                     # Speech that began inside the window may end after it:
                     # leave time for its final transcript to arrive.
@@ -1328,12 +1348,24 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         still coming (with turn_complete): record a bounded wait.
         """
         epoch = conversation.user_activity_epoch
-        if not epoch or settlement.current_request(epoch) is not None:
+        if not epoch:
+            return
+        book = getattr(self, "_request_audio", None)
+        # A late transcript of an earlier request is stamped with the activity
+        # current when it was accepted, so speech kept as not yet answered
+        # (it began after Gemini answered the earlier request) is still a new
+        # request even when this epoch already has an accepted turn.
+        unanswered = book is not None and book.unanswered(epoch)
+        if settlement.current_request(epoch) is not None and not unanswered:
             return
         try:
             now = asyncio.get_running_loop().time()
         except RuntimeError:
             return
+        if book is not None:
+            # Keep this request's own audio until its transcript is accepted;
+            # verification then scores exactly it (nothing is scored now).
+            book.open(epoch)
         if epoch in self._outside_window_epochs:
             return  # speech after the bounded window closed never holds it open
         self._awaiting_input.setdefault(epoch, now + FINAL_INPUT_WAIT_SECONDS)
@@ -1358,6 +1390,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             for e in list(getattr(self, "_awaiting_input", None) or {})
         ):
             return True
+        book = getattr(self, "_request_audio", None)
+        if book is not None and book.awaiting_reply():
+            return True  # speech Gemini queued behind the turn it answered
         project = getattr(self, "_project_turns", None)
         pending = getattr(project, "reply_pending", None)
         if callable(pending) and pending():

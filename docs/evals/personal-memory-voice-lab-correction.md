@@ -583,3 +583,50 @@ Remaining limits:
 - Speaker evidence scores all audio captured since the previous accepted
   turn; speech from two people with no pause between them is scored together
   (unchanged by this correction).
+
+## Late transcripts beyond the capture window (e88bf78a, 2026-12-01)
+
+Live run, lab `memory-v1-voice-gate-e88bf78a-d19e6076a9624f8f83b387df6d5bafc7`.
+"Explain Snowflake architecture in detail." was said at about 16:56:41.
+Gemini began a (held-back) reply at 16:56:42.85 and sent the final transcript
+with turn_complete at 16:57:02.97: its estimate of a long reply's playback.
+
+- The repair had stopped waiting at the 20 s bound 0.1 s earlier ("speaking
+  fallback without project context").
+- The accepted turn was scored from the rolling capture (15 s,
+  `max_utterance_seconds`) at commit, which no longer held the speech:
+  "no_speech_region" (second wake: "speaker_quality_rejected"), so unknown;
+  the private wake ended.
+- Testing the fix exposed a third, older defect: a user turn was stamped with
+  the activity current when its transcript was accepted. A late owner
+  transcript accepted after another person had spoken was stamped with that
+  person's activity, and the private gate then released the other person's
+  reply on the owner's verified turn.
+
+Correction (thresholds and verification unchanged; nothing is scored early):
+
+- **The request's own audio is kept until its transcript is accepted**
+  (`jarvis.voice.request_audio.RequestAudioBook`). It opens when Gemini starts
+  answering speech that has no transcript, is extended at each end of speech,
+  and is closed by the next local onset: speech that began after Gemini
+  started answering is a separate request, kept from that onset at once.
+  At acceptance the oldest answered request's audio is scored as that turn's
+  evidence (same scorer, same threshold); the capture keeps later audio for
+  later requests. Bounds: 4 requests, 30 s each, memory only; dropped when
+  Gemini's turn ends without words, and at wake close.
+- **A late transcript belongs to the request it transcribes**: the turn is
+  stamped with that request's activity, never a later one, so binding,
+  the private gate and project repair use the right request.
+- **The wait for a final transcript ends with Gemini's turn**, not after
+  20 s; 120 s remains only as a cap for a provider turn that never completes.
+  Speech Gemini queued behind the turn it was answering keeps the wake open
+  until up to 4 s after that turn's transcript.
+
+`tests/learning/test_voice_request_audio.py` feeds the real rolling capture in
+real time: a transcript 22 s after the speech (beyond the window and the old
+bound) is verified as the owner on its kept audio and answered; another
+person speaking during that delay is scored as their own request
+(non-owner) and their reply is never heard; closing the wake mid-delay drops
+the kept audio; a provider turn that never completes is capped. At e88bf78a
+the wake ends during the delay, and with the bound lifted the same transcript
+is scored unknown.

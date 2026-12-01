@@ -59,6 +59,7 @@ from jarvis.voice.livekit_session import (
 from jarvis.voice.local_status_speech import LocalStatusSpeech
 from jarvis.voice.observed_audio import ObservedSessionAudioInput
 from jarvis.voice.paired_audio import PairedAudioRuntime
+from jarvis.voice.request_audio import RequestAudioBook
 from jarvis.voice.scripted_speech import ScriptedSpeech
 from jarvis.voice.standby_tools import StandbyAgentTools
 from jarvis.voice.startup_greeting import select_startup_greeting
@@ -194,6 +195,7 @@ class VoiceRuntimeController:
         self._active_speaker_visual_buffer = active_speaker_visual_buffer
         self._active_speaker_provider = active_speaker_provider
         self._active_speaker_audio_capture = active_speaker_audio_capture
+        self._request_audio = None
         self._active_speaker_av_source = active_speaker_av_source
         self._speech_region_detector = speech_region_detector
         self._vision_tools = (
@@ -1023,6 +1025,10 @@ class VoiceRuntimeController:
             if self.config.speaker_shadow_enabled
             else None
         )
+        request_audio = (
+            RequestAudioBook(turn_capture) if turn_capture is not None else None
+        )
+        self._request_audio = request_audio
         paired_turn_capture = self._active_speaker_audio_capture
         if paired_turn_capture is not None:
             paired_turn_capture.clear()
@@ -1072,7 +1078,16 @@ class VoiceRuntimeController:
         def submit_shadow_turn(conversation_turn_id: str | None = None) -> None:
             if turn_capture is None:
                 return
-            turn = turn_capture.snapshot_recent_audio()
+            # The transcript of a request Gemini already answered arrives only
+            # with turn_complete, possibly after its speech left the rolling
+            # capture: score that request's own kept audio.
+            settled, turn = (
+                request_audio.settle() if request_audio is not None else (False, None)
+            )
+            if settled:
+                turn_capture.discard_before(request_audio.floor)
+            else:
+                turn = turn_capture.snapshot_recent_audio()
             if turn is None:
                 self._speaker_evidence_unavailable(conversation_turn_id, "no_audio")
                 return
@@ -1486,6 +1501,9 @@ class VoiceRuntimeController:
                 session_output.detach()
             if epoch_output is not None:
                 epoch_output.detach()
+            self._request_audio = None
+            if request_audio is not None:
+                request_audio.close()
             if shadow_tasks:
                 await asyncio.gather(*tuple(shadow_tasks), return_exceptions=True)
             if turn_capture is not None:

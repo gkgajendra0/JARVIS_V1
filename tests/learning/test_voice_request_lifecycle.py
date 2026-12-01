@@ -149,10 +149,48 @@ class Voices:
         )
 
 
+OWNER, OTHER = 900, 300  # PCM levels that stand for two voices
+_RATE = 16_000
+_FRAME = 320  # 20 ms
+
+
+class HeardVoices:
+    """Scores the audio it is actually given (real rolling capture): the
+    owner when most speech samples are the owner's level."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def score(self, samples, sample_rate):
+        del sample_rate
+        self.calls += 1
+        speech = samples[samples != 0]
+        owner = np.count_nonzero(speech == OWNER) / max(1, speech.size)
+        return SimpleNamespace(
+            max_reference_cosine=0.72 if owner >= 0.5 else 0.2,
+            state="scored",
+            embedding_ms=1.0,
+            reason_codes=(),
+        )
+
+
+def _heard_quality(samples, sample_rate):
+    """Like the production segment gate: at least 1.5 s of speech."""
+    speech = np.count_nonzero(samples)
+    return SimpleNamespace(
+        accepted=speech >= 1.5 * sample_rate,
+        rms_dbfs=-20.0,
+        reason_codes=() if speech >= 1.5 * sample_rate else ("too_short",),
+    )
+
+
 class Harness:
-    def __init__(self, voice_memory, monkeypatch, memory_service):
+    def __init__(self, voice_memory, monkeypatch, memory_service, real_capture=False):
         self.audio = Audio()
-        self.voices = Voices()
+        self.real_capture = real_capture
+        self.voices = HeardVoices() if real_capture else Voices()
+        self.mic_level = 0
+        self._mic = None
         self.model = None
         self.session = None
         self.bridge = None
@@ -167,7 +205,9 @@ class Harness:
         monkeypatch.setattr(
             canonical,
             "assess_speaker_segment",
-            lambda samples, sample_rate: SimpleNamespace(
+            _heard_quality
+            if real_capture
+            else lambda samples, sample_rate: SimpleNamespace(
                 accepted=True, rms_dbfs=-20.0, reason_codes=()
             ),
         )
@@ -182,11 +222,24 @@ class Harness:
                 end_monotonic=now,
             )
 
-        monkeypatch.setattr(
-            speaker_turn.InMemorySpeakerTurnCapture,
-            "snapshot_recent_audio",
-            snapshot,
-        )
+        if not real_capture:
+            monkeypatch.setattr(
+                speaker_turn.InMemorySpeakerTurnCapture,
+                "snapshot_recent_audio",
+                snapshot,
+            )
+        else:
+            original_init = speaker_turn.InMemorySpeakerTurnCapture.__init__
+            harness = self
+
+            def remember(capture, *args, **kwargs):
+                original_init(capture, *args, **kwargs)
+                harness.capture = capture  # the wake's real rolling capture
+
+            monkeypatch.setattr(
+                speaker_turn.InMemorySpeakerTurnCapture, "__init__", remember
+            )
+        self.capture = None
         config = replace(
             JarvisConfig(),
             speaker_evidence_enforcement=True,
@@ -232,9 +285,33 @@ class Harness:
                 and self.runtime._agent_state == "listening"
             ):
                 await asyncio.sleep(0.3)  # wake setup (project catalog) settles
+                if self.real_capture:
+                    self._mic = asyncio.create_task(self._microphone())
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("session did not start")
+
+    async def _microphone(self):
+        """Real-time 16 kHz mono frames into the runtime's real rolling
+        capture, at the level of whoever is speaking (0 = silence)."""
+        capture = self.capture
+        while True:
+            capture.push_frame(
+                np.full(_FRAME, self.mic_level, dtype=np.int16).tobytes(),
+                sample_rate=_RATE,
+                num_channels=1,
+                samples_per_channel=_FRAME,
+                observed_at_monotonic=time.monotonic(),
+            )
+            await asyncio.sleep(_FRAME / _RATE)
+
+    async def say(self, voice, seconds):
+        """Someone speaks: local VAD onset, audio, end of speech."""
+        self.session._update_user_state("speaking")
+        self.mic_level = voice
+        await asyncio.sleep(seconds)
+        self.mic_level = 0
+        self.session._update_user_state("listening")
 
     @property
     def rt(self):
@@ -289,6 +366,8 @@ class Harness:
         return sum(1 for at, _ in self.audio.output.heard if at >= moment)
 
     async def stop(self):
+        if self._mic is not None:
+            self._mic.cancel()
         if self.task is None:
             return
         if not self.task.done():
