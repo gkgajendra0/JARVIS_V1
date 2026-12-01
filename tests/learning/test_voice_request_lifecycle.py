@@ -526,9 +526,26 @@ async def test_a_reply_finishing_keeps_a_newer_request_awaited():
     """Barge-in over the tail of a reply: Gemini starts the newer reply (its
     final input still coming) before the old one stops playing. The old
     reply finishing must not drop the newer request's pending wait."""
-    from test_long_utterance_activity import _session_pair
 
-    session, bridge = _session_pair()
+    class _Events:
+        def __init__(self):
+            self.handlers = {}
+
+        def on(self, event, callback):
+            self.handlers.setdefault(event, []).append(callback)
+            return callback
+
+        def emit(self, event, value):
+            for callback in tuple(self.handlers.get(event, ())):
+                callback(value)
+
+    session = _Events()
+    bridge = LiveKitConversationBridge(
+        session,
+        ConversationSession(),
+        LiveContext(max_recent_turns=8),
+        show_transcript=False,
+    )
     runtime = CanonicalActiveSpeakerRuntimeController(
         JarvisConfig(), SimpleNamespace(), session_factory=lambda _c: (session, bridge)
     )
