@@ -70,9 +70,6 @@ class SpeakerTurnEvidenceBook:
         self._opening: dict[str, bool] = {}
         self._futures: dict[str, asyncio.Future] = {}
         self._user_turns = 0
-        # User activity epoch -> evidence for the audio of that activity,
-        # scored when a reply to it starts (before its transcript exists).
-        self._activities: dict[int, asyncio.Future] = {}
 
     # Accepted-turn observer: registered before project history and learning.
     def observe_turn(self, turn) -> None:
@@ -207,57 +204,8 @@ class SpeakerTurnEvidenceBook:
             return False  # not an accepted turn of this wake
         return self.authorizes_owner(await self.wait(turn_id), turn_id)
 
-    # --- request audio before its transcript --------------------------------
-
-    def activity_requested(self, epoch: int) -> bool:
-        """Open the evidence entry for an activity once; False if already open."""
-        if epoch in self._activities:
-            return False
-        self._activities[epoch] = asyncio.get_running_loop().create_future()
-        return True
-
-    def resolve_activity(self, epoch: int, *, score: float | None, reason: str) -> None:
-        future = self._activities.get(epoch)
-        if future is None or future.done():
-            return
-        if score is None:
-            status = SpeakerTurnStatus.UNKNOWN
-        elif score >= self.threshold:
-            status = SpeakerTurnStatus.OWNER
-        else:
-            status = SpeakerTurnStatus.NON_OWNER
-        future.set_result(status)
-        LOGGER.info(
-            "Speaker evidence | activity=%s | status=%s | score=%s | threshold=%.2f "
-            "| reason=%s | effect=%s",
-            epoch,
-            status.value,
-            f"{score:.4f}" if score is not None else "n/a",
-            self.threshold,
-            reason,
-            "may release a held reply" if status is SpeakerTurnStatus.OWNER else "none",
-        )
-
-    def activity_owner(self, epoch) -> bool | None:
-        """True: the audio of this activity scored as the owner; False: it
-        scored otherwise or could not be scored; None: not (yet) known."""
-        future = self._activities.get(epoch)
-        if future is None or not future.done() or future.cancelled():
-            return None
-        return future.result() is SpeakerTurnStatus.OWNER
-
-    async def wait_activity(self, epoch) -> None:
-        future = self._activities.get(epoch)
-        if future is None or future.done():
-            return
-        try:
-            await asyncio.shield(future)
-        except asyncio.CancelledError:
-            if not future.cancelled():
-                raise  # the waiting task itself was cancelled
-
     def close(self) -> None:
-        for future in (*self._futures.values(), *self._activities.values()):
+        for future in self._futures.values():
             if not future.done():
                 future.cancel()
 
@@ -291,9 +239,3 @@ class UnavailableSpeakerEvidence:
 
     async def owner_verified(self, turn_id) -> bool:
         return False
-
-    def activity_requested(self, epoch) -> bool:
-        return False
-
-    def activity_owner(self, epoch) -> None:
-        return None

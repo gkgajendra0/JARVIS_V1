@@ -2042,6 +2042,8 @@ class VoiceProjectTurns:
                 )
                 if self._fast_ready or self._catalog is not None:
                     return  # a full preload already made the fast path ready
+                if self._forget_epochs:
+                    return  # the live context still holds forgotten words
                 if entry is not None and sources:
                     return  # history exists: it is given only after verification
                 selection = entry.selection if entry else None

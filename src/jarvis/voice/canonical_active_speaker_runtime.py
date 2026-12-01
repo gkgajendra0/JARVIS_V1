@@ -63,8 +63,6 @@ FINAL_INPUT_WAIT_SECONDS = 20.0
 # before inactivity may end the wake.
 PENDING_SETTLE_SECONDS = 1.0
 _PENDING_POLL_SECONDS = 0.25
-# Activity audio is trimmed to start this long before the local VAD onset.
-ACTIVITY_ONSET_MARGIN_SECONDS = 0.5
 
 # Bounded follow-up window: time allowed after in-window speech ends for its
 # final transcript (observed 0.9-1.2 s) before the wake may close.
@@ -372,7 +370,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             bridge.add_close_observer(settlement.close)
             awaiting_input: dict[int, float] = {}
             self._awaiting_input = awaiting_input
-            self._activity_onsets = {}
+            self._outside_window_epochs = set()
             self._pending_cleared_at = None
 
             def final_input_arrived(turn):
@@ -402,11 +400,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     if self._reply_pending():
                         loop.call_later(_PENDING_POLL_SECONDS, check)
                         return
-                    if (
-                        self._agent_state == "listening"
-                        and not self._user_is_speaking
-                        and self._timeout_handle is None
-                    ):
+                    if self._agent_state == "listening" and not self._user_is_speaking:
                         self._arm_timeout(config.follow_up_timeout_seconds)
 
                 loop.call_later(PENDING_SETTLE_SECONDS, check)
@@ -698,10 +692,6 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 if event.new_state == "speaking":
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
-                        onsets = self._activity_onsets
-                        onsets[bridge.conversation.user_activity_epoch] = monotonic()
-                        while len(onsets) > 32:
-                            onsets.pop(next(iter(onsets)))
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
@@ -716,6 +706,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                             "Speech began after the follow-up window closed; "
                             "it does not hold the wake open"
                         )
+                        outside = self._outside_window_epochs
+                        outside.add(bridge.conversation.user_activity_epoch)
+                        while len(outside) > 64:
+                            outside.discard(min(outside))
                         return
                     self._window_speech = True
                     self._cancel_timeout()
@@ -795,7 +789,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self._speaker_evidence: SpeakerTurnEvidenceBook | None = None
         self._owner_evidence = None
         self._awaiting_input: dict[int, float] = {}
-        self._activity_onsets: dict[int, float] = {}
+        self._outside_window_epochs: set[int] = set()
         self._pending_seen = False
         self._pending_cleared_at: float | None = None
         self._reply_settlement = None
@@ -1277,9 +1271,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         """Gemini started a reply on its own (to user speech, or after a tool).
 
         If its activity has no accepted transcript yet, the final input is
-        still coming (with turn_complete): record a bounded wait, and score
-        the activity's own audio so a held private reply need not wait for
-        that transcript.
+        still coming (with turn_complete): record a bounded wait.
         """
         epoch = conversation.user_activity_epoch
         if not epoch or settlement.current_request(epoch) is not None:
@@ -1288,15 +1280,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             now = asyncio.get_running_loop().time()
         except RuntimeError:
             return
+        if epoch in self._outside_window_epochs:
+            return  # speech after the bounded window closed never holds it open
         self._awaiting_input.setdefault(epoch, now + FINAL_INPUT_WAIT_SECONDS)
-        book = self._speaker_evidence
-        if book is None or not book.enforcing or not book.activity_requested(epoch):
-            return
-        submit = getattr(self, "_submit_activity_shadow", None)
-        if not callable(submit):
-            book.resolve_activity(epoch, score=None, reason="no_audio_capture")
-            return
-        submit(epoch, self._activity_onsets.get(epoch))
 
     def _final_input_deadline(self, epoch) -> float | None:
         deadline = self._awaiting_input.get(epoch)
@@ -1939,78 +1925,6 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self, conversation_turn_id: str | None, reason: str
     ) -> None:
         self._resolve_speaker_evidence(conversation_turn_id, None, reason)
-
-    async def _inspect_activity_audio(
-        self,
-        turn: SpeakerTurnAudio | None,
-        *,
-        epoch: int,
-        onset_monotonic: float | None,
-    ) -> None:
-        """Score the audio of one user activity (the request a reply answers).
-
-        Only speech from this activity's local VAD onset (less a small margin)
-        is scored, so an earlier speaker in the capture window cannot verify a
-        later one. The result may only RELEASE a held reply for this activity
-        (owner); anything else leaves the reply waiting for its accepted
-        transcript's own evidence, which the wake guard also checks.
-        """
-        book = self._speaker_evidence
-        if book is None:
-            return
-        try:
-            if turn is None or onset_monotonic is None:
-                book.resolve_activity(epoch, score=None, reason="no_activity_audio")
-                return
-            if turn.start_monotonic is not None:
-                skip = (
-                    onset_monotonic
-                    - ACTIVITY_ONSET_MARGIN_SECONDS
-                    - (turn.start_monotonic)
-                )
-                start = max(0, int(skip * turn.sample_rate))
-                if start >= turn.samples.size:
-                    book.resolve_activity(epoch, score=None, reason="no_activity_audio")
-                    return
-                if start:
-                    turn = SpeakerTurnAudio(
-                        samples=turn.samples[start:],
-                        sample_rate=turn.sample_rate,
-                        start_monotonic=turn.start_monotonic + start / turn.sample_rate,
-                        end_monotonic=turn.end_monotonic,
-                    )
-            analysis = turn
-            detector = self._speech_region_detector
-            if detector is not None:
-                region = await detector.extract(turn)
-                if region.turn is None:
-                    book.resolve_activity(epoch, score=None, reason="no_speech_region")
-                    return
-                analysis = region.turn
-            quality = await asyncio.to_thread(
-                assess_speaker_segment,
-                analysis.samples,
-                sample_rate=analysis.sample_rate,
-            )
-            observer = self._speaker_shadow_observer
-            if not quality.accepted or observer is None:
-                book.resolve_activity(
-                    epoch, score=None, reason="speaker_quality_rejected"
-                )
-                return
-            result = await asyncio.to_thread(
-                observer.score, analysis.samples, sample_rate=analysis.sample_rate
-            )
-            book.resolve_activity(
-                epoch,
-                score=result.max_reference_cosine,
-                reason="scored"
-                if result.max_reference_cosine is not None
-                else str(result.state),
-            )
-        except Exception:
-            LOGGER.exception("Speaker activity scoring failed; the reply keeps waiting")
-            book.resolve_activity(epoch, score=None, reason="scoring_failed")
 
     async def _inspect_shadow_turn(
         self,

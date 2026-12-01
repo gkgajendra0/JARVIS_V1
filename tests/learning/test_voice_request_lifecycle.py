@@ -398,23 +398,21 @@ async def _private_wake(wake, lab):
 
 
 @pytest.mark.asyncio
-async def test_owner_follow_up_is_released_from_its_own_audio_before_the_transcript(
-    wake, lab
-):
+async def test_owner_follow_up_held_for_its_late_transcript_is_then_heard(wake, lab):
     """13:16:52: the follow-up was held "pending_transcript" and the wake
-    timed out before Gemini's final transcript. The audio of that request is
-    the owner's: the reply is released at once, the transcript is committed
-    when it comes, and its own evidence agrees."""
+    timed out before Gemini's final transcript. Nothing private is heard
+    before that request is verified, the wake stays open while its transcript
+    is still coming, and the reply plays once the owner is verified."""
     await _private_wake(wake, lab)
     await wake.speak()
     started = time.monotonic()
     wake.gemini_answers("Sagar, Madhya Pradesh", "It is sunny in Sagar.")
-    assert await _until(lambda: wake.heard_since(started) > 0, 1.5)
-    await asyncio.sleep(WINDOW + 0.5)
+    await asyncio.sleep(WINDOW + 0.6)  # Gemini's estimate of playback
+    assert wake.heard_since(started) == 0  # not verified yet: held
     assert not wake.ended
     wake.gemini_turn_complete()
     assert await _until(lambda: "Sagar, Madhya Pradesh" in wake.user_turns(), 2.0)
-    await asyncio.sleep(0.5)
+    assert await _until(lambda: wake.heard_since(started) > 0, 3.0)
     assert not wake.ended
 
 
@@ -469,51 +467,22 @@ async def test_shutdown_while_a_private_reply_is_held_releases_nothing(wake, lab
 
 
 @pytest.mark.asyncio
-async def test_activity_audio_is_scored_from_its_own_onset_only():
-    """The capture window can still hold the owner's earlier speech; the
-    activity that a reply answers is scored from its own VAD onset, so
-    another person speaking after the owner is never verified as the owner."""
-    from jarvis.voice.speaker_turn_evidence import SpeakerTurnEvidenceBook
-
-    class OwnerOnlyInFirstHalf:
-        def score(self, samples, sample_rate):
-            del sample_rate
-            owner = samples.size > 16_000 * 3  # includes the earlier speech
-            return SimpleNamespace(
-                max_reference_cosine=0.72 if owner else 0.2,
-                state="scored",
-                embedding_ms=1.0,
-                reason_codes=(),
-            )
-
-    runtime = CanonicalActiveSpeakerRuntimeController(
-        JarvisConfig(),
-        SimpleNamespace(),
-        speaker_shadow_observer=OwnerOnlyInFirstHalf(),
-        session_factory=lambda _c: (None, None),
-    )
-    book = SpeakerTurnEvidenceBook(threshold=0.45, enforce=True, follow_up=False)
-    runtime._speaker_evidence = book
-    runtime._speech_region_detector = None
-    now = time.monotonic()
-    window = SpeakerTurnAudio(
-        samples=np.full(16_000 * 6, 900, dtype=np.int16),  # 6 s since last commit
-        sample_rate=16_000,
-        start_monotonic=now - 6.0,
-        end_monotonic=now,
-    )
-    original = canonical.assess_speaker_segment
-    canonical.assess_speaker_segment = lambda samples, sample_rate: SimpleNamespace(
-        accepted=True, rms_dbfs=-20.0, reason_codes=()
+async def test_speech_after_the_bounded_window_never_holds_the_wake_open(
+    lab, learning, monkeypatch
+):
+    """Background speech that starts after the follow-up window closed does
+    not hold the wake open, even when Gemini answers it."""
+    voice = await lab.runtime()
+    harness = Harness(voice, monkeypatch, learning.service)
+    harness.runtime.config = replace(
+        harness.runtime.config, follow_up_window_bounded=True
     )
     try:
-        assert book.activity_requested(7)
-        await runtime._inspect_activity_audio(
-            window, epoch=7, onset_monotonic=now - 2.0
-        )
-        assert book.activity_owner(7) is False
-        assert book.activity_requested(8)
-        await runtime._inspect_activity_audio(window, epoch=8, onset_monotonic=None)
-        assert book.activity_owner(8) is False  # no onset: nothing to verify
+        await harness.start()
+        await asyncio.sleep(WINDOW + 0.2)  # the window closes (wake ends)
+        if not harness.ended:
+            await harness.speak()
+            harness.gemini_answers("on the television", "Hmm.")
+        assert await _until(lambda: harness.ended, WINDOW + 2.0)
     finally:
-        canonical.assess_speaker_segment = original
+        await harness.stop()
