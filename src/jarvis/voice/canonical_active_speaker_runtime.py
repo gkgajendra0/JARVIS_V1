@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Callable
 from time import monotonic
 from typing import Any
@@ -409,7 +410,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             bridge.add_accepted_turn_observer(final_input_arrived)
             bridge.add_accepted_turn_observer(rearm_after_held_reply)
 
-            attached_turn_end: set[int] = set()
+            attached_turn_end = weakref.WeakSet()
 
             def provider_turn_complete(_event=None):
                 # Gemini's turn is over (the pinned plugin emits
@@ -438,9 +439,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     rt = session.current_agent.realtime_llm_session
                 except Exception:  # noqa: BLE001 - not running yet
                     return
-                if rt is None or id(rt) in attached_turn_end:
+                if rt is None or rt in attached_turn_end:
                     return
-                attached_turn_end.add(id(rt))
+                attached_turn_end.add(rt)
                 rt.on("input_speech_stopped", provider_turn_complete)
 
             session.on("agent_state_changed", attach_turn_end)
@@ -693,16 +694,25 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 )
                 if self._standby_requested:
                     return
+                if event.new_state == "speaking":
+                    self._speaking_epoch = bridge.conversation.user_activity_epoch
                 if event.new_state in {"thinking", "speaking"}:
                     self._cancel_timeout()
                     return
                 if event.new_state != "listening":
                     return
                 if event.old_state == "speaking":
-                    # A reply was heard: nothing is held for its transcript, so
-                    # a final input that never comes (Gemini answered noise
-                    # without input text) does not keep the wake open.
-                    self._awaiting_input.clear()
+                    # A reply was heard: nothing is held for the transcript of
+                    # the speech it answered, so a final input that never comes
+                    # does not keep the wake open. A newer request (speech that
+                    # began while it played) is still awaited.
+                    heard = getattr(self, "_speaking_epoch", None)
+                    for epoch in [
+                        e
+                        for e in self._awaiting_input
+                        if heard is not None and e <= heard
+                    ]:
+                        self._awaiting_input.pop(epoch, None)
 
                 self._session_ready_for_inactivity = True
                 has_user_turn = any(
@@ -835,6 +845,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self._outside_window_epochs: set[int] = set()
         self._pending_seen = False
         self._pending_cleared_at: float | None = None
+        self._speaking_epoch: int | None = None
         self._reply_settlement = None
         self.private_wakes_ended = 0
         self._private_output_gate = None

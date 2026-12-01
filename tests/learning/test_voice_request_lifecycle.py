@@ -518,3 +518,31 @@ async def test_noise_answered_without_words_is_not_awaited_after_its_turn_ends(
     assert await _until(lambda: wake.heard_since(heard) > 0, 3.0)
     assert await _until(lambda: wake.ended, WINDOW + 3.0)
     assert wake.user_turns() == []
+
+
+@pytest.mark.asyncio
+async def test_a_reply_finishing_keeps_a_newer_request_awaited():
+    """Barge-in over the tail of a reply: Gemini starts the newer reply (its
+    final input still coming) before the old one stops playing. The old
+    reply finishing must not drop the newer request's pending wait."""
+    from test_long_utterance_activity import _session_pair
+
+    session, bridge = _session_pair()
+    runtime = CanonicalActiveSpeakerRuntimeController(
+        JarvisConfig(), SimpleNamespace(), session_factory=lambda _c: (session, bridge)
+    )
+    runtime._session_factory(runtime.config)
+    bridge.conversation.start()
+    runtime._active_end = asyncio.Event()
+    state = lambda old, new: session.emit(
+        "agent_state_changed", SimpleNamespace(old_state=old, new_state=new)
+    )
+    state("initializing", "listening")
+    bridge.conversation.begin_user_activity()  # the owner's request (epoch 1)
+    loop = asyncio.get_running_loop()
+    runtime._awaiting_input[1] = loop.time() + 20
+    state("listening", "speaking")  # its reply plays
+    bridge.conversation.begin_user_activity()  # barge-in (epoch 2)
+    runtime._awaiting_input[2] = loop.time() + 20  # Gemini's newer reply started
+    state("speaking", "listening")  # the old reply's playout ends
+    assert list(runtime._awaiting_input) == [2]
