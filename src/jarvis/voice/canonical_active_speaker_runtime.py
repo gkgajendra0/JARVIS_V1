@@ -398,6 +398,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     if self._live_session is not session or self._standby_requested:
                         return
                     if self._reply_pending():
+                        self._pending_seen = True  # settle before expiry
                         loop.call_later(_PENDING_POLL_SECONDS, check)
                         return
                     if self._agent_state == "listening" and not self._user_is_speaking:
@@ -407,6 +408,43 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
             bridge.add_accepted_turn_observer(final_input_arrived)
             bridge.add_accepted_turn_observer(rearm_after_held_reply)
+
+            attached_turn_end: set[int] = set()
+
+            def provider_turn_complete(_event=None):
+                # Gemini's turn is over (the pinned plugin emits
+                # input_speech_stopped from _mark_current_generation_done, on
+                # turn_complete); the final transcript, if Gemini heard words,
+                # follows at once. With none (noise answered), nothing more
+                # will come: stop waiting for it after a short grace.
+                waiting = list(awaiting_input)
+                if not waiting:
+                    return
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+
+                def expire():
+                    for epoch in waiting:
+                        awaiting_input.pop(epoch, None)
+
+                loop.call_later(PENDING_SETTLE_SECONDS, expire)
+
+            def attach_turn_end(_event=None):
+                # The realtime session exists once the agent runs, and a model
+                # handoff replaces it mid-wake: attach to each one once.
+                try:
+                    rt = session.current_agent.realtime_llm_session
+                except Exception:  # noqa: BLE001 - not running yet
+                    return
+                if rt is None or id(rt) in attached_turn_end:
+                    return
+                attached_turn_end.add(id(rt))
+                rt.on("input_speech_stopped", provider_turn_complete)
+
+            session.on("agent_state_changed", attach_turn_end)
+            session.on("speech_created", attach_turn_end)
             bridge.add_close_observer(awaiting_input.clear)
             self._window_deadline = None
             self._window_grace_until = 0.0
@@ -660,6 +698,11 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     return
                 if event.new_state != "listening":
                     return
+                if event.old_state == "speaking":
+                    # A reply was heard: nothing is held for its transcript, so
+                    # a final input that never comes (Gemini answered noise
+                    # without input text) does not keep the wake open.
+                    self._awaiting_input.clear()
 
                 self._session_ready_for_inactivity = True
                 has_user_turn = any(

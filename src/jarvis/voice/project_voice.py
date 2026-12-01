@@ -1624,13 +1624,7 @@ class VoiceProjectTurns:
                     await asyncio.wait_for(asyncio.shield(handle.wait_for_playout()), 5)
                 except Exception:  # noqa: BLE001 - only a pacing wait
                     LOGGER.debug("Blocked response did not finish within 5 s")
-            source = None
-            try:
-                source = await asyncio.wait_for(
-                    self._wait_source(epoch), timeout=self._source_wait_seconds(epoch)
-                )
-            except TimeoutError:
-                source = None
+            source = await self._wait_source_while_expected(epoch)
             if not self._still(epoch):
                 return
             if source is not None:
@@ -1673,24 +1667,32 @@ class VoiceProjectTurns:
         finally:
             self._repairing.discard(blocked_key)
 
-    def _source_wait_seconds(self, epoch) -> float:
-        """How long a repair waits for the held request's transcript.
-
-        Gemini publishes the final input transcript only with turn_complete,
-        which it delays until it estimates the (here unheard) early answer has
-        finished playing (pinned livekit-plugins-google 1.8.3,
-        _handle_server_content). So while the provider's final input for this
-        activity is still awaited, wait for it (bounded by the runtime's
-        deadline); otherwise the short fixed wait applies.
-        """
+    async def _wait_source_while_expected(self, epoch):
+        """The held request's accepted turn, or None once it is no longer
+        expected: after the short fixed wait, and after the provider's final
+        input for this activity stopped being awaited (it arrived, Gemini's
+        turn ended without one, or its bound passed)."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        task = asyncio.ensure_future(self._wait_source(epoch))
         try:
-            deadline = self.final_input_deadline(epoch)
-        except Exception:  # noqa: BLE001 - hook unavailable: fixed wait
-            deadline = None
-        if deadline is None:
-            return _SOURCE_WAIT_SECONDS
-        remaining = deadline - asyncio.get_running_loop().time()
-        return max(_SOURCE_WAIT_SECONDS, remaining)
+            while True:
+                limit = started + _SOURCE_WAIT_SECONDS
+                try:
+                    deadline = self.final_input_deadline(epoch)
+                except Exception:  # noqa: BLE001 - hook unavailable: fixed wait
+                    deadline = None
+                if deadline is not None:
+                    limit = max(limit, deadline)
+                remaining = limit - loop.time()
+                if remaining <= 0:
+                    return None
+                done, _ = await asyncio.wait({task}, timeout=min(remaining, 0.25))
+                if task in done:
+                    return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
 
     def reply_pending(self) -> bool:
         """A held-back answer is being repaired or its re-requested answer is

@@ -73,6 +73,9 @@ class Speaker(AudioOutput):
 
     async def capture_frame(self, frame):
         await super().capture_frame(frame)
+        if not self._pending:
+            # Like the device output: the first frame of a segment is playing.
+            self.on_playback_started(created_at=time.time())
         self.heard.append((time.monotonic(), bytes(frame.data)))
         self._pending += frame.duration
 
@@ -227,6 +230,7 @@ class Harness:
                 and self.model._sessions
                 and self.runtime._agent_state == "listening"
             ):
+                await asyncio.sleep(0.3)  # wake setup (project catalog) settles
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("session did not start")
@@ -466,23 +470,51 @@ async def test_shutdown_while_a_private_reply_is_held_releases_nothing(wake, lab
     assert wake.heard_since(started) == 0
 
 
+def test_replies_to_speech_after_the_bounded_window_register_no_pending_input():
+    """Background speech that began after the follow-up window closed does not
+    hold the wake open, even when Gemini answers it."""
+
+    async def check():
+        runtime = CanonicalActiveSpeakerRuntimeController(
+            JarvisConfig(), SimpleNamespace(), session_factory=lambda _c: (None, None)
+        )
+        conversation = ConversationSession()
+        conversation.start()
+        conversation.begin_user_activity()
+        settlement = SimpleNamespace(current_request=lambda _epoch: None)
+        runtime._outside_window_epochs.add(conversation.user_activity_epoch)
+        runtime._provider_reply_started(conversation, settlement)
+        assert runtime._awaiting_input == {}
+        conversation.begin_user_activity()  # speech inside the window
+        runtime._provider_reply_started(conversation, settlement)
+        assert list(runtime._awaiting_input) == [conversation.user_activity_epoch]
+
+    asyncio.run(check())
+
+
 @pytest.mark.asyncio
-async def test_speech_after_the_bounded_window_never_holds_the_wake_open(
-    lab, learning, monkeypatch
+async def test_noise_answered_without_words_is_not_awaited_after_its_turn_ends(
+    wake, lab
 ):
-    """Background speech that starts after the follow-up window closed does
-    not hold the wake open, even when Gemini answers it."""
-    voice = await lab.runtime()
-    harness = Harness(voice, monkeypatch, learning.service)
-    harness.runtime.config = replace(
-        harness.runtime.config, follow_up_window_bounded=True
-    )
-    try:
-        await harness.start()
-        await asyncio.sleep(WINDOW + 0.2)  # the window closes (wake ends)
-        if not harness.ended:
-            await harness.speak()
-            harness.gemini_answers("on the television", "Hmm.")
-        assert await _until(lambda: harness.ended, WINDOW + 2.0)
-    finally:
-        await harness.stop()
+    """Gemini answered a noise: its turn ends with no input words, so no final
+    transcript will ever come. The repair stops waiting at turn_complete (not
+    after the 20 s bound), says it did not catch that, and the wake ends on
+    its normal window."""
+    seed = Wake(wake.runtime._project_memory)
+    await seed.ask("create project called Nepal trip", "Done.")
+    seed.close()
+    await settle(wake.runtime._project_memory)
+    await wake.start()
+    await wake.speak(0.1)
+    wake.gemini_answers("", "Hmm?")  # held back: nothing to route
+    project = wake.runtime._project_turns
+    assert await _until(lambda: project.metrics.unprepared_responses_blocked == 1, 2)
+    wake.gemini_turn_complete()  # no input words: no final transcript
+    # Within the fixed 3 s wait after turn_complete, far below the 20 s bound.
+    assert await _until(lambda: project.metrics.fallbacks == 1, 6.0)
+    heard = time.monotonic()
+    wake.gemini_answers("", "Sorry, I didn't catch that.")
+    wake.gemini_turn_complete()
+    assert await _until(lambda: wake.heard_since(heard) > 0, 3.0)
+    assert await _until(lambda: wake.ended, WINDOW + 3.0)
+    assert wake.user_turns() == []
