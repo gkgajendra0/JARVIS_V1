@@ -1104,6 +1104,25 @@ class VoiceRuntimeController:
             shadow_tasks.add(task)
             task.add_done_callback(shadow_tasks.discard)
 
+        def submit_activity_shadow(epoch: int, onset_monotonic: float | None) -> None:
+            """Score the audio of the user activity a reply has just started
+            for, before its transcript exists (the canonical capture is read,
+            not cleared, so the accepted turn is still scored on its own)."""
+            inspect = getattr(self, "_inspect_activity_audio", None)
+            if turn_capture is None or not callable(inspect):
+                return
+            turn = turn_capture.snapshot_recent_audio(clear=False)
+            task = asyncio.create_task(
+                inspect(turn, epoch=epoch, onset_monotonic=onset_monotonic),
+                name=f"jarvis-speaker-activity-{epoch}",
+            )
+            shadow_tasks.add(task)
+            task.add_done_callback(shadow_tasks.discard)
+
+        self._submit_activity_shadow = (
+            submit_activity_shadow if turn_capture is not None else None
+        )
+
         standby_ack_observed = False
         standby_playback_finished = False
         owner_activity = asyncio.Event()
@@ -1486,6 +1505,7 @@ class VoiceRuntimeController:
                 session_output.detach()
             if epoch_output is not None:
                 epoch_output.detach()
+            self._submit_activity_shadow = None
             if shadow_tasks:
                 await asyncio.gather(*tuple(shadow_tasks), return_exceptions=True)
             if turn_capture is not None:

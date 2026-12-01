@@ -114,6 +114,7 @@ class PrivateOutputGate:
         # One verdict per generation (its user-activity epoch), shared by its
         # audio and transcript streams.
         self._verdicts: dict[object, asyncio.Task] = {}
+        self._waiting: set[object] = set()
         self.held_frames = 0
         self.dropped_frames = 0
 
@@ -195,11 +196,32 @@ class PrivateOutputGate:
             if self._closing():
                 return False, None
             request = self._settlement.current_request(epoch)
+            activity = self._activity_owner(epoch)
             if request is not None:
+                current = getattr(self._evidence, "current", lambda _t: None)(request)
+                if current is None and activity is True:
+                    # The accepted turn is still being scored; its activity's
+                    # audio already scored as the owner. The turn's own
+                    # evidence is still checked by the wake guard.
+                    return True, request
                 return await self._evidence.owner_verified(request), request
+            if activity is True:
+                # The audio of this exact request scored as the owner before
+                # Gemini sent its transcript (that arrives only with
+                # turn_complete, after its estimated playback).
+                return True, None
             if loop.time() >= deadline:
                 return False, None
             await asyncio.sleep(_POLL)
+
+    def _activity_owner(self, epoch):
+        check = getattr(self._evidence, "activity_owner", None)
+        return check(epoch) if callable(check) and epoch is not None else None
+
+    def verdict_pending(self) -> bool:
+        """A held reply is waiting for an accepted request's verdict (bounded
+        by the evidence wait): the wake is not idle."""
+        return bool(self._waiting)
 
     def _shared_verdict(self, epoch, request=None) -> asyncio.Task:
         key = (epoch, request)
@@ -247,6 +269,7 @@ class PrivateOutputGate:
         end_deadline = None
         request = None
         announced = False
+        token = object()
         upcoming = asyncio.ensure_future(iterator.__anext__())
         try:
             while True:
@@ -280,6 +303,15 @@ class PrivateOutputGate:
                             self.dropped_frames += len(held)
                             return
                         approved = key
+                if (
+                    required
+                    and held
+                    and approved is None
+                    and any(k[1] is not None for k in key)
+                ):
+                    self._waiting.add(token)
+                else:
+                    self._waiting.discard(token)
                 if held and (not required or approved == key):
                     item, size = held.popleft()
                     held_bytes -= size
@@ -342,6 +374,7 @@ class PrivateOutputGate:
                         self._on_denied(request)
                     return
         finally:
+            self._waiting.discard(token)
             if upcoming is not None and not upcoming.done():
                 upcoming.cancel()
                 with contextlib.suppress(BaseException):
@@ -366,7 +399,7 @@ class PrivateOutputGate:
                 "Private output released after owner verification | kind=%s | "
                 "turn_id=%s",
                 kind,
-                request,
+                request if request is not None else "pending_transcript:activity_audio",
             )
             return True
         if self.is_echo(request):

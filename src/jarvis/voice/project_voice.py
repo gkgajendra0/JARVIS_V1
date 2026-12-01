@@ -805,6 +805,12 @@ class VoiceProjectTurns:
         self._fallback_key: tuple | None = None
         self._repair_attempts: dict[tuple, int] = {}
         self._repairing: set[tuple] = set()
+        # (audible segments when armed, loop deadline): a re-requested answer
+        # is expected until it is heard or the watchdog falls back.
+        self._repair_watch: tuple[int, float] | None = None
+        # Runtime hook: loop deadline for the provider's final transcript of
+        # an activity whose reply has already started (None when not awaited).
+        self.final_input_deadline = lambda _epoch: None
         self._speech = None
         self._corrected: set[str] = set()
         self._correction_watch = None  # (speech handle, owner epoch)
@@ -1621,7 +1627,7 @@ class VoiceProjectTurns:
             source = None
             try:
                 source = await asyncio.wait_for(
-                    self._wait_source(epoch), timeout=_SOURCE_WAIT_SECONDS
+                    self._wait_source(epoch), timeout=self._source_wait_seconds(epoch)
                 )
             except TimeoutError:
                 source = None
@@ -1666,6 +1672,42 @@ class VoiceProjectTurns:
                 self._fallback(key, FALLBACK_INSTRUCTIONS)
         finally:
             self._repairing.discard(blocked_key)
+
+    def _source_wait_seconds(self, epoch) -> float:
+        """How long a repair waits for the held request's transcript.
+
+        Gemini publishes the final input transcript only with turn_complete,
+        which it delays until it estimates the (here unheard) early answer has
+        finished playing (pinned livekit-plugins-google 1.8.3,
+        _handle_server_content). So while the provider's final input for this
+        activity is still awaited, wait for it (bounded by the runtime's
+        deadline); otherwise the short fixed wait applies.
+        """
+        try:
+            deadline = self.final_input_deadline(epoch)
+        except Exception:  # noqa: BLE001 - hook unavailable: fixed wait
+            deadline = None
+        if deadline is None:
+            return _SOURCE_WAIT_SECONDS
+        remaining = deadline - asyncio.get_running_loop().time()
+        return max(_SOURCE_WAIT_SECONDS, remaining)
+
+    def reply_pending(self) -> bool:
+        """A held-back answer is being repaired or its re-requested answer is
+        still expected (bounded by the repair waits and the repair watchdog):
+        the wake is not idle."""
+        if self._closed:
+            return False
+        if self._repairing:
+            return True
+        watch = self._repair_watch
+        if watch is None:
+            return False
+        played, deadline = watch
+        if self._played != played or asyncio.get_running_loop().time() >= deadline:
+            self._repair_watch = None
+            return False
+        return True
 
     @staticmethod
     def _repair_answer_request(source, result) -> str:
@@ -1753,6 +1795,7 @@ class VoiceProjectTurns:
         except RuntimeError:
             return
         played = self._played
+        self._repair_watch = (played, loop.time() + REPAIR_RESPONSE_SECONDS)
         loop.call_later(REPAIR_RESPONSE_SECONDS, self._repair_watchdog, key, played)
 
     def _repair_watchdog(self, key, played) -> None:
@@ -1962,6 +2005,11 @@ class VoiceProjectTurns:
                         self._preload_after_owner_speech(),
                         name="jarvis-project-preload-wait",
                     )
+                    # With no history to preload, a first answer plays at once
+                    # (as before Memory V1); see _prepare_fast_path.
+                    self._owner.spawn(
+                        self._prepare_fast_path(), name="jarvis-project-fast-path"
+                    )
                 else:
                     self._preload_task = self._owner.spawn(
                         self._preload_when_agent_ready(),
@@ -1969,6 +2017,47 @@ class VoiceProjectTurns:
                     )
             except RuntimeError:  # no running loop: the tool path still works
                 LOGGER.warning("Project voice preload not started")
+
+    async def _prepare_fast_path(self) -> None:
+        """Speaker enforcement: answer at once when there is nothing to preload.
+
+        Before Memory V1 the session preload made the fast path ready at wake,
+        so a first answer played at once. With enforcement the history preload
+        waits for verified owner speech, which needs the final transcript, and
+        Gemini sends that only after its (unheard) early answer would have
+        finished. When the current project has no history to preload (no
+        project yet, or an empty one), the preload would add nothing, so the
+        fast path is made ready now: only the catalog and selection are kept,
+        nothing reaches the model and private_released is unchanged. With
+        history, a first answer still waits for verification and the preload
+        (the repair path), so a question about the current project is never
+        answered without its history.
+        """
+        try:
+            if not await self._ready() or not self._active():
+                return
+            async with self._owner.prepare_lock:
+                catalog, entry, sources = await self._owner.coordinator.session_context(
+                    limit=1
+                )
+                if self._fast_ready or self._catalog is not None:
+                    return  # a full preload already made the fast path ready
+                if entry is not None and sources:
+                    return  # history exists: it is given only after verification
+                selection = entry.selection if entry else None
+                self._committed_selection = selection
+            self._catalog = catalog
+            self._fast_selection = selection
+            self._fast_enabled = True
+            self._fast_ready = self._active()
+            self._diag(
+                "fast_path_ready_without_history",
+                epoch=self._conversation.user_activity_epoch,
+            )
+        except Exception as exc:  # noqa: BLE001 - the repair/tool path still works
+            LOGGER.warning(
+                "Project voice fast path not prepared | error=%s", type(exc).__name__
+            )
 
     async def _preload_after_owner_speech(self) -> None:
         try:

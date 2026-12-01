@@ -493,3 +493,84 @@ Open items for that run, found in review and not changed here:
   claim correction, learning follow-up) that starts right after a noise onset
   with no transcript is held until the transcript wait expires; Gemini's next
   speech event interrupts it.
+
+## Request lifecycle at ef19ef95: silent wakes and held follow-ups (2026-12-01)
+
+Live run, lab `memory-v1-voice-gate-ef19ef95-c5df6e9a6c1a401fbb5d4448584bd481`
+(reply diagnostics on): three of four wakes ended without a committed user
+turn; in the fourth a private follow-up was held and the wake timed out.
+
+### Facts (log and pinned source)
+
+- Gemini answers as soon as it hears the end of speech (generation_created
+  0.8 s after local VAD end), but the stock plugin publishes the FINAL input
+  transcript only with turn_complete, which Gemini delays until it estimates
+  client playback of that reply has ended (livekit-plugins-google 1.8.3,
+  `_handle_server_content`). Wake 1: generation 13:16:07.878, final input with
+  turn_complete at 14.471.
+- With speaker enforcement the project-history preload waits for an
+  owner-verified accepted turn (this PR). Without history in the model and
+  without the fast path, project voice held back every first answer
+  (`early_answer_held_back`, an interrupt) and waited for that transcript.
+- The inactivity timer treated only agent thinking/speaking and user speech
+  as activity. A held reply leaves the agent "listening": wake 1 timed out at
+  14.459, 13 ms before turn_complete; the follow-up held "pending_transcript"
+  at 13:16:52 timed out at 13:17:00.
+- The interrupted early answer keeps its speech handle until turn_complete
+  or livekit's 5 s INTERRUPTION_TIMEOUT ("speech not done in time after
+  interruption"); the project repair then waited only 3 s more for the
+  transcript.
+- The private output gate verified a reply only from its accepted
+  transcript, so a held follow-up waited for Gemini's estimated playback of
+  the reply it was holding (13:16:33 → released 13:16:39).
+
+### Established causes
+
+1. Inactivity classified pending reply work as idle (existed before this
+   PR for held-back project answers; the baseline lab aeb987b2 has the same
+   signature in 4 of 16 wakes).
+2. This PR made that path the norm: deferred preload held back every first
+   answer, and the private gate held every follow-up until a transcript that
+   arrives only after the reply's estimated playback.
+
+### Correction
+
+- **Pending work is not inactivity.** The runtime tracks a reply Gemini
+  started for an activity without an accepted transcript (bounded: 20 s from
+  the reply's start), a project repair or re-requested answer (bounded by its
+  waits and watchdog), and a private verdict for an accepted request (bounded
+  by the evidence wait). Inactivity is deferred only while one of these is
+  pending, then ends the wake as before; if a held reply is dropped without
+  playback the timer is re-armed.
+- **Verification from the request's own audio.** When Gemini starts a reply
+  for an activity with no accepted transcript, the activity's audio (from its
+  VAD onset) is scored. Owner evidence releases the held reply at once;
+  anything else never releases and falls back to the accepted turn's own
+  evidence. The wake guard still checks every accepted turn and ends the wake
+  if it is not the owner's.
+- **First answers.** With no current-project history to preload, the fast
+  path is ready at wake (nothing is given to the model), so a first answer
+  plays at once. With history, a first answer still waits for verification and
+  the preload (repair), so it is never given without its history; it is now
+  bounded by the provider's final input instead of timing out.
+- **Repair waits for the real transcript** while the provider's final input
+  is still awaited, instead of a fixed 3 s.
+- Audio output unchanged (aeb987b2 implementation).
+
+What happens when: the final input never arrives → after 20 s the wake ends,
+nothing held is played; a replacement produces no reply → the existing
+watchdog speaks the fallback; the speaker changes → the newer accepted turn
+needs its own verdict, a non-owner's reply is never released and the wake
+ends; echo of Jarvis's words → never releases anything.
+
+`tests/learning/test_voice_request_lifecycle.py` reproduces the live order
+of events through the real runtime session loop, a real LiveKit
+AgentSession, the stock Google plugin (synthetic server content), the bridge,
+speaker evidence, private gate and real project voice memory. Four of its
+scenarios fail at ef19ef95 exactly as live (first answer not heard; wake ended
+while the request was pending; follow-up not released before the transcript)
+and pass now; the three safety scenarios pass at both.
+
+Remaining limit: when the current project has history, a first answer is
+heard only after Gemini's final transcript (its estimate of the unheard early
+answer's playback, typically 2-5 s) plus about 1 s.

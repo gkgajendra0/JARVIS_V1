@@ -1,0 +1,519 @@
+"""One voice request through the real runtime, session and Gemini plugin.
+
+Live voice test at ef19ef95 (1 Dec 2026, lab memory-v1-voice-gate-ef19ef95-
+c5df6e9a6c1a401fbb5d4448584bd481): three of four wakes ended without a
+committed user turn and a private follow-up timed out while held. The order
+of events that caused it is reproduced here with synthetic network events
+only; everything else is the production path:
+
+- the runtime's real session loop (``_run_one_session_owned``) with its
+  inactivity timer, wake guard, private output gate and reply settlement;
+- a real LiveKit ``AgentSession`` running ``JarvisVoiceAgent`` and the stock
+  ``livekit.plugins.google`` realtime session (only its network task is
+  replaced; server content is fed to the plugin's own handler);
+- the canonical conversation bridge and the speaker evidence book;
+- real project voice memory over a real archive (encrypted store not needed).
+
+Gemini behaviour reproduced (pinned plugin 1.8.3, _handle_server_content):
+it creates a reply generation as soon as it hears the end of user speech,
+streams its audio, closes the output on generation_complete, and publishes
+the FINAL input transcript only with turn_complete, which it delays until it
+estimates the reply has finished playing. Interim input transcripts arrive
+with the audio.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from google.genai import types
+from livekit.agents import AgentSession
+from livekit.agents import vad as lk_vad
+from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
+from livekit.plugins.google.realtime import realtime_api
+from test_project_voice import Wake, settle
+from test_project_voice import lab as project_lab
+
+from jarvis.config import JarvisConfig
+from jarvis.conversation import ConversationRole, ConversationSession
+from jarvis.identity import speaker_turn
+from jarvis.identity.speaker_turn import SpeakerTurnAudio
+from jarvis.memory.live_context import LiveContext
+from jarvis.voice import canonical_active_speaker_runtime as canonical
+from jarvis.voice.canonical_active_speaker_runtime import (
+    CanonicalActiveSpeakerRuntimeController,
+)
+from jarvis.voice.livekit_session import LiveKitConversationBridge
+
+lab = project_lab
+
+# Short wake windows make the race deterministic and fast; the provider's
+# final input deliberately arrives after them, as it did live.
+WINDOW = 1.2
+PCM = b"\x10\x00" * 2400  # 0.1 s of 24 kHz mono audio per chunk
+
+
+class Speaker(AudioOutput):
+    """The device sink: records what would be heard, plays in real time."""
+
+    def __init__(self):
+        super().__init__(
+            label="lifecycle-speaker",
+            sample_rate=None,
+            capabilities=AudioOutputCapabilities(pause=False),
+        )
+        self.heard: list[tuple[float, bytes]] = []
+        self._pending = 0.0
+        self._finish = None
+
+    async def capture_frame(self, frame):
+        await super().capture_frame(frame)
+        self.heard.append((time.monotonic(), bytes(frame.data)))
+        self._pending += frame.duration
+
+    def flush(self):
+        super().flush()
+        duration, self._pending = self._pending, 0.0
+        if not duration:
+            return
+        loop = asyncio.get_running_loop()
+        self._finish = loop.call_later(
+            min(duration, 0.3),
+            lambda: self.on_playback_finished(
+                playback_position=duration, interrupted=False
+            ),
+        )
+
+    def clear_buffer(self):
+        duration, self._pending = self._pending, 0.0
+        if self._finish is not None:
+            self._finish.cancel()
+            self._finish = None
+        self.on_playback_finished(playback_position=duration, interrupted=True)
+
+
+class LocalVAD(lk_vad.VAD):
+    """Production runs an explicit local VAD (create_voice_session), so the
+    provider's own speech events do not drive the user state; the test drives
+    it the way local VAD does. No audio input exists, so this one is silent."""
+
+    def __init__(self):
+        super().__init__(capabilities=lk_vad.VADCapabilities(update_interval=0.032))
+
+    def stream(self):
+        return _SilentStream(self)
+
+
+class _SilentStream(lk_vad.VADStream):
+    async def _main_task(self):
+        async for _ in self._input_ch:
+            pass
+
+
+class Audio:
+    def __init__(self):
+        self.output = Speaker()
+
+    def activate_session(self, *_args, **_kwargs):
+        return None
+
+    def deactivate_session(self):
+        return None
+
+
+class Voices:
+    """The enrolled-speaker scorer. Scores whatever the test says the most
+    recent speech was (activity audio and accepted turns alike)."""
+
+    def __init__(self):
+        self.current = 0.72  # owner
+        self.calls = 0
+
+    def score(self, samples, sample_rate):
+        del samples, sample_rate
+        self.calls += 1
+        return SimpleNamespace(
+            max_reference_cosine=self.current,
+            state="scored",
+            embedding_ms=1.0,
+            reason_codes=(),
+        )
+
+
+class Harness:
+    def __init__(self, voice_memory, monkeypatch, memory_service):
+        self.audio = Audio()
+        self.voices = Voices()
+        self.model = None
+        self.session = None
+        self.bridge = None
+        self.task = None
+        monkeypatch.setattr(realtime_api.RealtimeSession, "_main_task", _offline)
+        # Local desktop reads need a real capability runtime; not under test.
+        monkeypatch.setattr(
+            canonical,
+            "LocalReadAgentTools",
+            lambda *_a, **_k: SimpleNamespace(tools=[]),
+        )
+        monkeypatch.setattr(
+            canonical,
+            "assess_speaker_segment",
+            lambda samples, sample_rate: SimpleNamespace(
+                accepted=True, rms_dbfs=-20.0, reason_codes=()
+            ),
+        )
+
+        def snapshot(capture, *, clear=True):
+            del capture, clear
+            now = time.monotonic()
+            return SpeakerTurnAudio(
+                samples=np.full(16_000 * 3, 900, dtype=np.int16),
+                sample_rate=16_000,
+                start_monotonic=now - 3.0,
+                end_monotonic=now,
+            )
+
+        monkeypatch.setattr(
+            speaker_turn.InMemorySpeakerTurnCapture,
+            "snapshot_recent_audio",
+            snapshot,
+        )
+        config = replace(
+            JarvisConfig(),
+            speaker_evidence_enforcement=True,
+            speaker_shadow_enabled=True,
+            initial_request_timeout_seconds=WINDOW,
+            follow_up_timeout_seconds=WINDOW,
+        )
+
+        def session_factory(_config):
+            self.model = realtime_api.RealtimeModel(
+                api_key="offline-test-only",
+                input_audio_transcription={},
+                output_audio_transcription={},
+            )
+            self.session = AgentSession(llm=self.model, vad=LocalVAD())
+            conversation = ConversationSession()
+            self.bridge = LiveKitConversationBridge(
+                self.session,
+                conversation,
+                LiveContext(max_recent_turns=8),
+                show_transcript=False,
+            )
+            return self.session, self.bridge
+
+        self.runtime = CanonicalActiveSpeakerRuntimeController(
+            config,
+            self.audio,
+            speaker_shadow_observer=self.voices,
+            memory_runtime=SimpleNamespace(service=memory_service),
+            capability_runtime=SimpleNamespace(),
+            project_memory=voice_memory,
+            session_factory=session_factory,
+        )
+
+    # --- the wake --------------------------------------------------------
+
+    async def start(self):
+        self.task = asyncio.create_task(self.runtime._run_one_session_owned())
+        for _ in range(300):
+            if (
+                self.model is not None
+                and self.model._sessions
+                and self.runtime._agent_state == "listening"
+            ):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("session did not start")
+
+    @property
+    def rt(self):
+        return next(iter(self.model._sessions))
+
+    @property
+    def ended(self) -> bool:
+        return self.task.done() or self.runtime._active_end.is_set()
+
+    @property
+    def conversation(self):
+        return self.bridge.conversation
+
+    def user_turns(self):
+        return [
+            t.text for t in self.conversation.turns if t.role is ConversationRole.USER
+        ]
+
+    async def speak(self, seconds=0.3):
+        """Local VAD: speech starts and ends."""
+        self.session._update_user_state("speaking")
+        await asyncio.sleep(seconds)
+        self.session._update_user_state("listening")
+
+    def gemini_answers(self, heard: str, answer: str, *, chunks=3):
+        """Gemini's reply to that speech: interim input, audio, output text,
+        generation_complete. No final input yet."""
+        rt = self.rt
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text=heard),
+                output_transcription=types.Transcription(text=answer),
+                model_turn=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            inline_data=types.Blob(data=PCM, mime_type="audio/pcm")
+                        )
+                        for _ in range(chunks)
+                    ],
+                ),
+                generation_complete=True,
+            )
+        )
+
+    def gemini_turn_complete(self):
+        """Gemini's estimate of playback is over: final input transcript."""
+        self.rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+
+    def heard_since(self, moment: float) -> int:
+        return sum(1 for at, _ in self.audio.output.heard if at >= moment)
+
+    async def stop(self):
+        if self.task is None:
+            return
+        if not self.task.done():
+            self.runtime._active_end.set()
+            try:
+                await asyncio.wait_for(self.task, 15)
+            except Exception:  # noqa: BLE001 - teardown only
+                self.task.cancel()
+
+
+async def _offline(_self):
+    await asyncio.Event().wait()
+
+
+async def _until(condition, seconds):
+    for _ in range(int(seconds / 0.02)):
+        if condition():
+            return True
+        await asyncio.sleep(0.02)
+    return condition()
+
+
+@pytest.fixture
+async def wake(lab, learning, monkeypatch):
+    voice = await lab.runtime()
+    harness = Harness(voice, monkeypatch, learning.service)
+    try:
+        yield harness
+    finally:
+        await harness.stop()
+
+
+# --- first turn -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_first_ordinary_answer_is_heard_before_its_final_transcript(wake):
+    """Wake 1 at 13:16:07: Gemini answered at once, the first answer was held
+    back for project context that, under speaker enforcement, could only be
+    given after the final transcript, and the wake timed out 13 ms before
+    turn_complete delivered it. An ordinary first answer plays at once (as
+    before Memory V1) and the late final transcript is still committed."""
+    await wake.start()
+    await wake.speak()
+    started = time.monotonic()
+    wake.gemini_answers("What is the capital of Nepal?", "Kathmandu.")
+    assert await _until(lambda: wake.heard_since(started) > 0, 1.0)
+    await asyncio.sleep(WINDOW + 0.6)  # Gemini's estimate of playback
+    assert not wake.ended
+    wake.gemini_turn_complete()
+    assert await _until(
+        lambda: wake.user_turns() == ["What is the capital of Nepal?"], 2.0
+    )
+    project = wake.runtime._project_turns
+    assert project.metrics.unprepared_responses_blocked == 0
+    assert project.metrics.repairs == 0
+
+
+@pytest.mark.asyncio
+async def test_held_project_request_waits_for_the_late_final_input_and_answers_once(
+    wake, lab
+):
+    """A request that needs project context is held back and repaired. The
+    wake stays open while Gemini's final transcript is still coming (here
+    after both the wake window and the old fixed 5 s + 3 s repair wait), then
+    exactly one answer is requested and heard; no "didn't catch that"."""
+    seed = Wake(wake.runtime._project_memory)
+    await seed.ask("create project called Nepal trip", "Done.")
+    await seed.ask("We will take the Jimny.", "Noted.")
+    seed.close()
+    await settle(wake.runtime._project_memory)
+    await wake.start()
+    await wake.speak()
+    wake.gemini_answers("Which vehicle did we choose for the Nepal trip?", "Hmm.")
+    project = wake.runtime._project_turns
+    assert await _until(lambda: project.metrics.unprepared_responses_blocked == 1, 2)
+    await asyncio.sleep(8.6)  # longer than INTERRUPTION_TIMEOUT 5 s + 3 s
+    assert not wake.ended
+    wake.gemini_turn_complete()
+    assert await _until(lambda: project.metrics.repairs == 1, 3.0)
+    assert project.metrics.fallbacks == 0
+    replacement_at = time.monotonic()
+    wake.gemini_answers("", "You chose the Jimny.")
+    assert await _until(lambda: wake.heard_since(replacement_at) > 0, 3.0)
+    assert not wake.ended
+
+
+# --- private follow-up --------------------------------------------------------
+
+
+async def _private_wake(wake, lab):
+    """Owner's first turn, verified; history preloaded (private context in
+    the model from here on)."""
+    seed = Wake(wake.runtime._project_memory)
+    await seed.ask("create project called Nepal trip", "Done.")
+    await seed.ask("We will take the Jimny.", "Noted.")
+    seed.close()
+    await settle(wake.runtime._project_memory)
+    await wake.start()
+    await wake.speak()
+    wake.gemini_answers("How is the weather?", "Hmm.")  # held back: no context
+    wake.gemini_turn_complete()
+    project = wake.runtime._project_turns
+    assert await _until(lambda: project.metrics.repairs == 1, 3.0)
+    assert await _until(lambda: project.private_released, 3.0)
+    heard = time.monotonic()
+    wake.gemini_answers("", "Where are you?")  # the re-requested answer
+    wake.gemini_turn_complete()
+    assert await _until(lambda: wake.heard_since(heard) > 0, 3.0)
+    assert await _until(lambda: wake.runtime._agent_state == "listening", 3.0)
+    return project
+
+
+@pytest.mark.asyncio
+async def test_owner_follow_up_is_released_from_its_own_audio_before_the_transcript(
+    wake, lab
+):
+    """13:16:52: the follow-up was held "pending_transcript" and the wake
+    timed out before Gemini's final transcript. The audio of that request is
+    the owner's: the reply is released at once, the transcript is committed
+    when it comes, and its own evidence agrees."""
+    await _private_wake(wake, lab)
+    await wake.speak()
+    started = time.monotonic()
+    wake.gemini_answers("Sagar, Madhya Pradesh", "It is sunny in Sagar.")
+    assert await _until(lambda: wake.heard_since(started) > 0, 1.5)
+    await asyncio.sleep(WINDOW + 0.5)
+    assert not wake.ended
+    wake.gemini_turn_complete()
+    assert await _until(lambda: "Sagar, Madhya Pradesh" in wake.user_turns(), 2.0)
+    await asyncio.sleep(0.5)
+    assert not wake.ended
+
+
+@pytest.mark.asyncio
+async def test_another_speakers_follow_up_is_never_heard_and_ends_the_wake(wake, lab):
+    await _private_wake(wake, lab)
+    wake.voices.current = 0.21  # someone else
+    await wake.speak()
+    started = time.monotonic()
+    wake.gemini_answers("Which hotel did we book?", "The private hotel.")
+    await asyncio.sleep(WINDOW + 0.5)
+    assert wake.heard_since(started) == 0
+    assert not wake.ended  # still waiting for that request's transcript
+    wake.gemini_turn_complete()
+    assert await _until(lambda: wake.ended, 4.0)
+    assert wake.heard_since(started) == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_final_input_ends_the_wake_without_disclosure(
+    wake, lab, monkeypatch
+):
+    monkeypatch.setattr(canonical, "FINAL_INPUT_WAIT_SECONDS", 2.0, raising=False)
+    await _private_wake(wake, lab)
+    wake.voices.current = None  # too short to score: unknown
+    await wake.speak()
+    started = time.monotonic()
+    wake.gemini_answers("Mm.", "The private hotel.")
+    assert await _until(lambda: wake.ended, 6.0)  # bounded, no turn_complete
+    assert wake.heard_since(started) == 0
+    assert "Mm." not in wake.user_turns()
+
+
+@pytest.mark.asyncio
+async def test_a_noise_onset_with_no_reply_does_not_hold_the_wake_open(wake):
+    await wake.start()
+    await wake.speak(0.1)  # a cough; Gemini does not answer
+    assert await _until(lambda: wake.ended, WINDOW + 1.5)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_while_a_private_reply_is_held_releases_nothing(wake, lab):
+    await _private_wake(wake, lab)
+    wake.voices.current = None
+    await wake.speak()
+    started = time.monotonic()
+    wake.gemini_answers("Mm.", "The private hotel.")
+    await asyncio.sleep(0.3)
+    wake.runtime._active_end.set()
+    await asyncio.wait_for(wake.task, 15)
+    assert wake.heard_since(started) == 0
+
+
+@pytest.mark.asyncio
+async def test_activity_audio_is_scored_from_its_own_onset_only():
+    """The capture window can still hold the owner's earlier speech; the
+    activity that a reply answers is scored from its own VAD onset, so
+    another person speaking after the owner is never verified as the owner."""
+    from jarvis.voice.speaker_turn_evidence import SpeakerTurnEvidenceBook
+
+    class OwnerOnlyInFirstHalf:
+        def score(self, samples, sample_rate):
+            del sample_rate
+            owner = samples.size > 16_000 * 3  # includes the earlier speech
+            return SimpleNamespace(
+                max_reference_cosine=0.72 if owner else 0.2,
+                state="scored",
+                embedding_ms=1.0,
+                reason_codes=(),
+            )
+
+    runtime = CanonicalActiveSpeakerRuntimeController(
+        JarvisConfig(),
+        SimpleNamespace(),
+        speaker_shadow_observer=OwnerOnlyInFirstHalf(),
+        session_factory=lambda _c: (None, None),
+    )
+    book = SpeakerTurnEvidenceBook(threshold=0.45, enforce=True, follow_up=False)
+    runtime._speaker_evidence = book
+    runtime._speech_region_detector = None
+    now = time.monotonic()
+    window = SpeakerTurnAudio(
+        samples=np.full(16_000 * 6, 900, dtype=np.int16),  # 6 s since last commit
+        sample_rate=16_000,
+        start_monotonic=now - 6.0,
+        end_monotonic=now,
+    )
+    original = canonical.assess_speaker_segment
+    canonical.assess_speaker_segment = lambda samples, sample_rate: SimpleNamespace(
+        accepted=True, rms_dbfs=-20.0, reason_codes=()
+    )
+    try:
+        assert book.activity_requested(7)
+        await runtime._inspect_activity_audio(
+            window, epoch=7, onset_monotonic=now - 2.0
+        )
+        assert book.activity_owner(7) is False
+        assert book.activity_requested(8)
+        await runtime._inspect_activity_audio(window, epoch=8, onset_monotonic=None)
+        assert book.activity_owner(8) is False  # no onset: nothing to verify
+    finally:
+        canonical.assess_speaker_segment = original

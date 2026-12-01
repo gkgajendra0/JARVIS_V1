@@ -51,6 +51,21 @@ from jarvis.work.runtime import WorkRuntime
 
 LOGGER = logging.getLogger(__name__)
 
+# A reply Gemini started for user speech whose transcript is not accepted yet.
+# Gemini sends the final input transcript only with turn_complete, which it
+# delays until it estimates client playback of that reply has finished (pinned
+# livekit-plugins-google 1.8.3, _handle_server_content), so a reply Jarvis is
+# holding (project repair, private verification) can wait several seconds for
+# it. Inactivity never ends the wake during that wait, for at most this long
+# from the reply's start; then it ends normally and nothing held is released.
+FINAL_INPUT_WAIT_SECONDS = 20.0
+# After held reply work clears, give the released audio this long to start
+# before inactivity may end the wake.
+PENDING_SETTLE_SECONDS = 1.0
+_PENDING_POLL_SECONDS = 0.25
+# Activity audio is trimmed to start this long before the local VAD onset.
+ACTIVITY_ONSET_MARGIN_SECONDS = 0.5
+
 # Bounded follow-up window: time allowed after in-window speech ends for its
 # final transcript (observed 0.9-1.2 s) before the wake may close.
 FOLLOW_UP_TRANSCRIPT_GRACE = 2.5
@@ -355,6 +370,50 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             self._reply_settlement = settlement
             bridge.add_accepted_turn_observer(settlement.observe)
             bridge.add_close_observer(settlement.close)
+            awaiting_input: dict[int, float] = {}
+            self._awaiting_input = awaiting_input
+            self._activity_onsets = {}
+            self._pending_cleared_at = None
+
+            def final_input_arrived(turn):
+                if turn.role is not ConversationRole.USER:
+                    return
+                epoch = getattr(turn, "user_activity_epoch", None)
+                for waiting in [
+                    e for e in awaiting_input if epoch is None or e <= epoch
+                ]:
+                    awaiting_input.pop(waiting, None)
+
+            def rearm_after_held_reply(turn):
+                # The final transcript is in. The base runtime stops the timer
+                # for an accepted user item; if the reply to it is not heard
+                # (withheld, or it played before the transcript arrived), the
+                # wake must still end on inactivity once held work is over.
+                if turn.role is not ConversationRole.USER:
+                    return
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+
+                def check():
+                    if self._live_session is not session or self._standby_requested:
+                        return
+                    if self._reply_pending():
+                        loop.call_later(_PENDING_POLL_SECONDS, check)
+                        return
+                    if (
+                        self._agent_state == "listening"
+                        and not self._user_is_speaking
+                        and self._timeout_handle is None
+                    ):
+                        self._arm_timeout(config.follow_up_timeout_seconds)
+
+                loop.call_later(PENDING_SETTLE_SECONDS, check)
+
+            bridge.add_accepted_turn_observer(final_input_arrived)
+            bridge.add_accepted_turn_observer(rearm_after_held_reply)
+            bridge.add_close_observer(awaiting_input.clear)
             self._window_deadline = None
             self._window_grace_until = 0.0
             self._window_speech = False
@@ -415,6 +474,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         project_turns.observe_transport_switch,
                     )
                 self._project_turns = project_turns
+                project_turns.final_input_deadline = self._final_input_deadline
                 bridge.add_accepted_turn_observer(project_turns.observe_turn)
                 bridge.add_close_observer(project_turns.close)
                 # Current project's recent history, once per wake session.
@@ -638,6 +698,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 if event.new_state == "speaking":
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
+                        onsets = self._activity_onsets
+                        onsets[bridge.conversation.user_activity_epoch] = monotonic()
+                        while len(onsets) > 32:
+                            onsets.pop(next(iter(onsets)))
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
@@ -698,6 +762,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
             def track_speech(event):
                 settlement.speech_started()
+                if not getattr(event, "user_initiated", True):
+                    self._provider_reply_started(bridge.conversation, settlement)
 
                 def finished(handle):
                     settlement.speech_finished(
@@ -728,6 +794,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self._speaker_shadow_observer = speaker_shadow_observer
         self._speaker_evidence: SpeakerTurnEvidenceBook | None = None
         self._owner_evidence = None
+        self._awaiting_input: dict[int, float] = {}
+        self._activity_onsets: dict[int, float] = {}
+        self._pending_seen = False
+        self._pending_cleared_at: float | None = None
         self._reply_settlement = None
         self.private_wakes_ended = 0
         self._private_output_gate = None
@@ -1201,6 +1271,75 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             return False
         return True
 
+    # --- reply work that is not inactivity ----------------------------------
+
+    def _provider_reply_started(self, conversation, settlement) -> None:
+        """Gemini started a reply on its own (to user speech, or after a tool).
+
+        If its activity has no accepted transcript yet, the final input is
+        still coming (with turn_complete): record a bounded wait, and score
+        the activity's own audio so a held private reply need not wait for
+        that transcript.
+        """
+        epoch = conversation.user_activity_epoch
+        if not epoch or settlement.current_request(epoch) is not None:
+            return
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            return
+        self._awaiting_input.setdefault(epoch, now + FINAL_INPUT_WAIT_SECONDS)
+        book = self._speaker_evidence
+        if book is None or not book.enforcing or not book.activity_requested(epoch):
+            return
+        submit = getattr(self, "_submit_activity_shadow", None)
+        if not callable(submit):
+            book.resolve_activity(epoch, score=None, reason="no_audio_capture")
+            return
+        submit(epoch, self._activity_onsets.get(epoch))
+
+    def _final_input_deadline(self, epoch) -> float | None:
+        deadline = self._awaiting_input.get(epoch)
+        if deadline is None:
+            return None
+        if asyncio.get_running_loop().time() >= deadline:
+            self._awaiting_input.pop(epoch, None)
+            return None
+        return deadline
+
+    def _reply_pending(self) -> bool:
+        """Jarvis is holding legitimate reply work, each part bounded by its
+        own deadline: the provider's final transcript of a started reply
+        (FINAL_INPUT_WAIT_SECONDS), a project repair (its waits and watchdog),
+        or a private verdict for an accepted request (the evidence wait)."""
+        if any(
+            self._final_input_deadline(e) is not None
+            for e in list(self._awaiting_input)
+        ):
+            return True
+        project = getattr(self, "_project_turns", None)
+        pending = getattr(project, "reply_pending", None)
+        if callable(pending) and pending():
+            return True
+        gate = getattr(self, "_private_output_gate", None)
+        session = getattr(self, "_live_session", None)
+        gate = getattr(session, "_jarvis_private_output_gate", None) or gate
+        verdict = getattr(gate, "verdict_pending", None)
+        return bool(callable(verdict) and verdict())
+
+    def _pending_defers_expiry(self) -> bool:
+        """True while reply work is pending or has only just cleared."""
+        loop = asyncio.get_running_loop()
+        if self._reply_pending():
+            self._pending_cleared_at = None
+            self._pending_seen = True
+            return True
+        if getattr(self, "_pending_seen", False):
+            self._pending_seen = False
+            self._pending_cleared_at = loop.time()
+        cleared = getattr(self, "_pending_cleared_at", None)
+        return cleared is not None and loop.time() - cleared < PENDING_SETTLE_SECONDS
+
     def _arm_timeout(self, seconds: float) -> None:
         """Arm inactivity shutdown only after startup and only while user is silent."""
 
@@ -1243,6 +1382,13 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 or self._agent_state in {"thinking", "speaking"}
                 or (self._personal_context is not None and self._personal_context.busy)
             ):
+                return
+            if self._pending_defers_expiry():
+                # A reply is being held, repaired or verified: not inactivity.
+                # Each part has its own bound, after which this expires.
+                self._timeout_handle = asyncio.get_running_loop().call_later(
+                    _PENDING_POLL_SECONDS, expire_inactivity
+                )
                 return
             pending = getattr(self._project_turns, "approval_pending_seconds", None)
             remaining = pending() if callable(pending) else 0.0
@@ -1793,6 +1939,78 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self, conversation_turn_id: str | None, reason: str
     ) -> None:
         self._resolve_speaker_evidence(conversation_turn_id, None, reason)
+
+    async def _inspect_activity_audio(
+        self,
+        turn: SpeakerTurnAudio | None,
+        *,
+        epoch: int,
+        onset_monotonic: float | None,
+    ) -> None:
+        """Score the audio of one user activity (the request a reply answers).
+
+        Only speech from this activity's local VAD onset (less a small margin)
+        is scored, so an earlier speaker in the capture window cannot verify a
+        later one. The result may only RELEASE a held reply for this activity
+        (owner); anything else leaves the reply waiting for its accepted
+        transcript's own evidence, which the wake guard also checks.
+        """
+        book = self._speaker_evidence
+        if book is None:
+            return
+        try:
+            if turn is None or onset_monotonic is None:
+                book.resolve_activity(epoch, score=None, reason="no_activity_audio")
+                return
+            if turn.start_monotonic is not None:
+                skip = (
+                    onset_monotonic
+                    - ACTIVITY_ONSET_MARGIN_SECONDS
+                    - (turn.start_monotonic)
+                )
+                start = max(0, int(skip * turn.sample_rate))
+                if start >= turn.samples.size:
+                    book.resolve_activity(epoch, score=None, reason="no_activity_audio")
+                    return
+                if start:
+                    turn = SpeakerTurnAudio(
+                        samples=turn.samples[start:],
+                        sample_rate=turn.sample_rate,
+                        start_monotonic=turn.start_monotonic + start / turn.sample_rate,
+                        end_monotonic=turn.end_monotonic,
+                    )
+            analysis = turn
+            detector = self._speech_region_detector
+            if detector is not None:
+                region = await detector.extract(turn)
+                if region.turn is None:
+                    book.resolve_activity(epoch, score=None, reason="no_speech_region")
+                    return
+                analysis = region.turn
+            quality = await asyncio.to_thread(
+                assess_speaker_segment,
+                analysis.samples,
+                sample_rate=analysis.sample_rate,
+            )
+            observer = self._speaker_shadow_observer
+            if not quality.accepted or observer is None:
+                book.resolve_activity(
+                    epoch, score=None, reason="speaker_quality_rejected"
+                )
+                return
+            result = await asyncio.to_thread(
+                observer.score, analysis.samples, sample_rate=analysis.sample_rate
+            )
+            book.resolve_activity(
+                epoch,
+                score=result.max_reference_cosine,
+                reason="scored"
+                if result.max_reference_cosine is not None
+                else str(result.state),
+            )
+        except Exception:
+            LOGGER.exception("Speaker activity scoring failed; the reply keeps waiting")
+            book.resolve_activity(epoch, score=None, reason="scoring_failed")
 
     async def _inspect_shadow_turn(
         self,
