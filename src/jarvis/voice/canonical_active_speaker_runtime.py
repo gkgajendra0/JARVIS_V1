@@ -1339,11 +1339,12 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self._awaiting_input.setdefault(epoch, now + FINAL_INPUT_WAIT_SECONDS)
 
     def _final_input_deadline(self, epoch) -> float | None:
-        deadline = self._awaiting_input.get(epoch)
+        awaiting = getattr(self, "_awaiting_input", None) or {}
+        deadline = awaiting.get(epoch)
         if deadline is None:
             return None
         if asyncio.get_running_loop().time() >= deadline:
-            self._awaiting_input.pop(epoch, None)
+            awaiting.pop(epoch, None)
             return None
         return deadline
 
@@ -1354,7 +1355,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         or a private verdict for an accepted request (the evidence wait)."""
         if any(
             self._final_input_deadline(e) is not None
-            for e in list(self._awaiting_input)
+            for e in list(getattr(self, "_awaiting_input", None) or {})
         ):
             return True
         project = getattr(self, "_project_turns", None)
