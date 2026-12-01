@@ -31,6 +31,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import pytest_asyncio
 from google.genai import types
 from livekit.agents import AgentSession
 from livekit.agents import vad as lk_vad
@@ -310,7 +311,7 @@ async def _until(condition, seconds):
     return condition()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def wake(lab, learning, monkeypatch):
     voice = await lab.runtime()
     harness = Harness(voice, monkeypatch, learning.service)
