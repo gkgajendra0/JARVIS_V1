@@ -630,3 +630,38 @@ person speaking during that delay is scored as their own request
 the kept audio; a provider turn that never completes is capped. At e88bf78a
 the wake ends during the delay, and with the bound lifted the same transcript
 is scored unknown.
+
+## Independent request-audio review (2026-12-02)
+
+The long-delay implementation at `0b151744` was reviewed against the real
+pinned session/plugin path. A wordless owner generation followed by a queued
+non-owner generation completing within the cleanup grace reproduced an
+authorization error: the newer transcript consumed the older owner PCM and
+activity. This is an offline confirmed binding defect, not a claimed live
+disclosure from the retained labs.
+
+Turn-end now marks only its originating request. Final input emitted in that
+same provider call can still settle it; if no input follows, the next provider
+generation retires that wordless request before opening another. Delayed
+cleanup holds the original request token and per-wake book, so it cannot drop
+a newer request using the same activity or touch a later wake. Queued speech
+after a wordless turn expires under the existing four-second bound. If an
+answered request identity must be evicted, later transcripts receive no
+speaker audio rather than being shifted to a newer owner snapshot.
+
+The runtime and private-output gate now share the 120-second final-input
+limit. Previously the gate silently discarded unresolved output at 60 seconds
+despite the runtime still waiting; both the verdict and output-EOF hold now
+honor the configured limit. The frame/byte memory limits remain unchanged and
+can terminate a reply earlier if exceeded.
+
+New regressions cover the cross-speaker sequence, queued expiry, fail-closed
+identity eviction and the configured gate deadline. The synthetic microphone
+now schedules fixed 20 ms PCM timestamps with catch-up: Windows sleep timer
+granularity previously labelled 20 ms frames as roughly 31 ms apart, causing
+the fixture itself to lose speaker samples during wall-time trimming.
+
+No renderer, speaker threshold, Hello policy, lab exposure or retained evidence
+is changed. Manual long-answer quality/latency, immediate wake speech, owner
+barge-in, and all memory/privacy acceptance outcomes still need live evidence
+on the final published SHA.

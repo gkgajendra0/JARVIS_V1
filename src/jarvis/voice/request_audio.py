@@ -70,6 +70,7 @@ class _Request:
     audio: SpeakerTurnAudio | None = None
     answered: bool = True  # False: kept speech Gemini has not answered yet
     expect_until: float | None = None  # unanswered: reply expected until then
+    completed: bool = False  # provider turn ended; final input follows synchronously
 
 
 def _trim(audio: SpeakerTurnAudio | None, start, end) -> SpeakerTurnAudio | None:
@@ -145,13 +146,19 @@ class RequestAudioBook:
         self._requests: OrderedDict[int, _Request] = OrderedDict()
         self._floor: float | None = None
         self._closed = False
+        self._binding_lost = False
 
     # --- lifecycle ---------------------------------------------------------
 
     def open(self, epoch: int) -> None:
         """Gemini started answering speech of this activity (no transcript)."""
-        if self._closed:
+        if self._closed or self._binding_lost:
             return
+        # The pinned provider emits final input in the same call as turn end.
+        # A completed entry still present at the NEXT generation had no words.
+        # Retire it before any later transcript can consume its speaker audio.
+        for old_epoch in [e for e, r in self._requests.items() if r.completed]:
+            self.drop(old_epoch)
         kept = self._requests.get(epoch)
         if kept is not None:
             kept.answered = True
@@ -192,6 +199,8 @@ class RequestAudioBook:
         request it transcribes (the oldest pending; None if none was heard).
         ``(False, None)``: no request was pending; the caller scores the
         capture as before."""
+        if self._binding_lost:
+            return True, None  # never fall back to a newer rolling snapshot
         epoch = next((e for e, r in self._requests.items() if r.answered), None)
         if epoch is None:
             return False, None
@@ -204,13 +213,38 @@ class RequestAudioBook:
                 else self._clock()
             )
         self._advance_floor(request)
-        if not any(r.answered for r in self._requests.values()):
-            # Nothing ahead any more: queued speech should be answered soon.
-            until = self._clock() + QUEUED_REPLY_SECONDS
-            for queued in self._requests.values():
-                if queued.expect_until is None:
-                    queued.expect_until = until
+        self._expect_queued_reply()
         return True, request.audio
+
+    def turn_complete(self) -> tuple[int, object] | None:
+        """Mark only the request of the ending provider turn.
+
+        Its final transcript may settle it synchronously just after this event.
+        If none follows, the next generation retires it before opening a request.
+        """
+        for epoch, request in self._requests.items():
+            if request.answered and not request.completed:
+                request.completed = True
+                self._expect_queued_reply()
+                return epoch, request
+        return None
+
+    def drop_completed(self, epoch: int, token: object) -> bool:
+        """Retire this completed generation, never another using its epoch."""
+        current = self._requests.get(epoch)
+        if current is not None and current is not token:
+            return False
+        if current is not None:
+            self.drop(epoch)
+        return True
+
+    def _expect_queued_reply(self) -> None:
+        if any(r.answered and not r.completed for r in self._requests.values()):
+            return
+        until = self._clock() + QUEUED_REPLY_SECONDS
+        for request in self._requests.values():
+            if not request.answered and request.expect_until is None:
+                request.expect_until = until
 
     def drop(self, epoch: int) -> None:
         """Gemini's turn for this activity ended without words: no transcript
@@ -220,6 +254,7 @@ class RequestAudioBook:
             if request.end is None:
                 request.end = self._clock()
             self._advance_floor(request)
+        self._expect_queued_reply()
 
     def close(self) -> None:
         self._closed = True
@@ -244,6 +279,8 @@ class RequestAudioBook:
     def next_answered(self) -> int | None:
         """The activity the next accepted user transcript belongs to: the
         oldest request Gemini has answered and not yet transcribed."""
+        if self._binding_lost:
+            return None
         return next((e for e, r in self._requests.items() if r.answered), None)
 
     def unanswered(self, epoch: int) -> bool:
@@ -261,6 +298,10 @@ class RequestAudioBook:
                 next(iter(self._requests)),
             )
             dropped = self._requests.pop(epoch)
+            if dropped.answered:
+                # With an unanswered transcript missing from the queue, later
+                # PCM cannot safely be assigned to incoming words in this wake.
+                self._binding_lost = True
             self._advance_floor(dropped)
             LOGGER.warning(
                 "Request audio dropped (too many pending) | epoch=%s", dropped.epoch

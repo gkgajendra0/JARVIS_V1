@@ -428,19 +428,30 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 # turn_complete); the final transcript, if Gemini heard words,
                 # follows at once. With none (noise answered), nothing more
                 # will come: stop waiting for it after a short grace.
-                waiting = list(awaiting_input)
-                if not waiting:
+                book = getattr(self, "_request_audio", None)
+                completed = (
+                    book.turn_complete()
+                    if book is not None
+                    else (
+                        (next(iter(awaiting_input)), None) if awaiting_input else None
+                    )
+                )
+                if completed is None:
                     return
+                epoch, token = completed
                 try:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:
                     return
 
                 def expire():
-                    book = getattr(self, "_request_audio", None)
-                    for epoch in waiting:
-                        if awaiting_input.pop(epoch, None) is not None and book:
-                            book.drop(epoch)  # no transcript will settle it
+                    # The final input, if any, was delivered synchronously by
+                    # the pinned provider after its turn-end event. Never let
+                    # this delayed cleanup touch a later request or wake.
+                    if self._live_session is not session:
+                        return
+                    if book is None or book.drop_completed(epoch, token):
+                        awaiting_input.pop(epoch, None)
 
                 loop.call_later(PENDING_SETTLE_SECONDS, expire)
 
@@ -1628,6 +1639,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         gate = PrivateOutputGate(
             evidence=evidence,
             settlement=settlement,
+            transcript_wait=FINAL_INPUT_WAIT_SECONDS,
             released=lambda: self._private_context_released(session_id),
             on_denied=lambda turn_id: self._end_private_wake(
                 session, "speaker_not_verified", turn_id

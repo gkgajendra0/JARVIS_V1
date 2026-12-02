@@ -85,6 +85,28 @@ class World:
         self.settlement.speech_finished(tool_call=False, interrupted=False)
 
 
+@pytest.mark.asyncio
+async def test_configured_final_input_wait_covers_verdict_and_output_eof(monkeypatch):
+    import jarvis.voice.private_output_gate as module
+
+    # Scale the former independent verdict cap: the runtime's longer configured
+    # final-input wait must preserve all held frames until that input arrives.
+    monkeypatch.setattr(module, "MAX_TRANSCRIPT_SECONDS", 0.1, raising=False)
+    world = World(transcript_wait=0.8)
+    world.c.begin_user_activity()
+    task = asyncio.create_task(world.model_speaks(PRIVATE))
+    await asyncio.sleep(0.3)
+    assert not task.done()
+    assert world.played == []
+    turn = world.c.accept_turn(ConversationRole.USER, "Which hotel did we book?")
+    world.book.observe_turn(turn)
+    world.settlement.observe(turn)
+    world.book.resolve(turn.turn_id, score=0.72, reason="scored")
+    await asyncio.wait_for(task, 2)
+    assert world.played == PRIVATE
+    assert world.denied == []
+
+
 async def _while(world, task, seconds=0.3):
     await asyncio.sleep(seconds)
     assert not task.done() or world.played == []

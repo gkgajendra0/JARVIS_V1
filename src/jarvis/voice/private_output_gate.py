@@ -52,7 +52,6 @@ from collections.abc import AsyncIterable, Callable
 LOGGER = logging.getLogger(__name__)
 
 TRANSCRIPT_WAIT_SECONDS = 60.0
-MAX_TRANSCRIPT_SECONDS = 60.0
 _POLL = 0.05
 MAX_HELD_ITEMS = 4096
 MAX_HELD_BYTES = 8 * 1024 * 1024
@@ -191,7 +190,7 @@ class PrivateOutputGate:
         """(verified, request). request None: the generation's transcript was
         never accepted (or the wake is closing)."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + MAX_TRANSCRIPT_SECONDS
+        deadline = loop.time() + self._transcript_wait
         while True:
             if self._closing():
                 return False, None

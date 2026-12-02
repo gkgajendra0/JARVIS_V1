@@ -295,15 +295,22 @@ class Harness:
         """Real-time 16 kHz mono frames into the runtime's real rolling
         capture, at the level of whoever is speaking (0 = silence)."""
         capture = self.capture
+        next_frame = time.monotonic()
         while True:
+            delay = next_frame - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
             capture.push_frame(
                 np.full(_FRAME, self.mic_level, dtype=np.int16).tobytes(),
                 sample_rate=_RATE,
                 num_channels=1,
                 samples_per_channel=_FRAME,
-                observed_at_monotonic=time.monotonic(),
+                observed_at_monotonic=next_frame,
             )
-            await asyncio.sleep(_FRAME / _RATE)
+            next_frame += _FRAME / _RATE
+            # Windows timer granularity can make sleep(.02) take ~.031 s.
+            # Catch up instead of labelling 20 ms of PCM as 31 ms of speech.
+            await asyncio.sleep(0)
 
     async def say(self, voice, seconds):
         """Someone speaks: local VAD onset, audio, end of speech."""

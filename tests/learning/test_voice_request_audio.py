@@ -279,3 +279,33 @@ def test_capture_keeps_audio_after_a_settled_request():
     capture.discard_before(cut)
     kept = capture.snapshot_recent_audio(clear=False)
     assert set(_who(kept)) == {OTHER}
+
+
+def test_evicted_answered_request_cannot_shift_transcripts_to_newer_audio():
+    from jarvis.voice import request_audio
+
+    clock = _Clock()
+    capture = InMemorySpeakerTurnCapture(max_turn_seconds=15.0)
+    book = _book(capture, clock)
+    for epoch in range(1, request_audio.MAX_REQUESTS + 2):
+        book.onset(epoch)
+        _feed(capture, clock, OWNER, 2.0)
+        book.open(epoch)
+    # The first transcript may still arrive. Losing its identity must not
+    # silently assign it to any later request's speaker evidence.
+    assert book.next_answered() is None
+    assert book.settle() == (True, None)
+
+
+def test_wordless_turn_bounds_queued_speech_even_without_another_generation():
+    clock = _Clock()
+    capture = InMemorySpeakerTurnCapture(max_turn_seconds=15.0)
+    book = _book(capture, clock)
+    _feed(capture, clock, OWNER, 2.0)
+    book.open(1)
+    book.onset(2)
+    _feed(capture, clock, OTHER, 2.0)
+    book.speech_ended()
+    book.drop(1)  # no transcript: settle() is never called
+    clock.now += 5.0
+    assert not book.awaiting_reply()
