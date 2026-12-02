@@ -511,6 +511,42 @@ async def test_in_window_follow_up_keeps_eligibility_when_final_input_is_late(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [True, False])
+async def test_owner_barge_in_during_reply_is_not_late_listening_window_speech(
+    wake, lab, owner
+):
+    wake.runtime.config = replace(wake.runtime.config, follow_up_window_bounded=True)
+    await _private_wake(wake, lab)
+    await wake.speak()
+    wake.gemini_answers("Explain Snowflake.", "A long explanation.", chunks=30)
+    wake.gemini_turn_complete()
+    assert await _until(lambda: wake.runtime._agent_state == "speaking", 2.0)
+    # The old listening deadline can expire while the owner answer is playing.
+    # This is an intentional barge-in, not speech after Jarvis went idle.
+    wake.runtime._window_deadline = asyncio.get_running_loop().time() - 0.01
+    wake.voices.current = 0.72 if owner else 0.2
+    await wake.speak(seconds=0.1)
+    request = "What is the capital of Japan instead?"
+    started = time.monotonic()
+    wake.gemini_answers(request, "Tokyo.")
+    wake.gemini_turn_complete()
+    assert await _until(lambda: request in wake.user_turns(), 2.0)
+    assert wake.runtime._last_user_in_window
+    if owner:
+        assert await _until(lambda: wake.heard_since(started) > 0, 3.0)
+        assert await _until(
+            lambda: any(
+                turn.role is ConversationRole.ASSISTANT and turn.text == "Tokyo."
+                for turn in wake.conversation.turns
+            ),
+            3.0,
+        )
+    else:
+        assert await _until(lambda: wake.ended, 4.0)
+        assert wake.heard_since(started) == 0
+
+
+@pytest.mark.asyncio
 async def test_owner_follow_up_held_for_its_late_transcript_is_then_heard(wake, lab):
     """13:16:52: the follow-up was held "pending_transcript" and the wake
     timed out before Gemini's final transcript. Nothing private is heard

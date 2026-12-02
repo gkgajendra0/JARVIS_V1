@@ -686,13 +686,19 @@ Eligibility now records the local onset's admission against its activity and
 uses that record when the delayed transcript is accepted. Each onset admits
 one canonical request; another unrelated transcript without a new onset cannot
 reuse it. Late input cannot erase an eligible onset or make a rejected onset
-eligible. Records are bounded per wake. Speaker authorization, outside-window speech restrictions and the
-listening-window durations are unchanged. An integrated test explicitly runs
+eligible. Records are bounded per wake. An onset during an eligible answer's
+playback is a barge-in, even if the earlier listening deadline has passed;
+the new request still needs its own owner verification before private output.
+Speech after Jarvis is idle outside the window remains excluded. Speaker
+authorization and listening-window durations are unchanged. Integrated tests explicitly run
 the production bounded-window mode, delays final input beyond the grace, then
-requires the owner reply and a fresh listening window.
+require the owner reply, a fresh listening window and an eligible owner
+barge-in during playback.
 
-Local verification: 53 affected speaker/window, lifecycle, retained-audio and
-wordless-turn tests passed; the new integrated case failed before the fix.
+Local verification: the new integrated cases failed before their fixes.
+The owner/non-owner barge-in pair passes: the owner's replacement answer is
+committed, while the non-owner receives no private playback. Existing late
+outside-window and withheld-speaker exclusions also pass.
 Lint, formatting and whitespace checks pass. Independent review also checked
 outside-window and reused-epoch rejection, missing/evicted activity records,
 and legacy no-onset handling. Live continuation after a delayed reply remains

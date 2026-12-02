@@ -767,7 +767,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     event.new_state,
                 )
                 if event.new_state == "speaking":
-                    admitted = not self._window_closed()
+                    admitted = not self._window_closed() or (
+                        self._agent_state == "speaking" and self._window_reopens()
+                    )
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
                         epoch = bridge.conversation.user_activity_epoch
