@@ -471,6 +471,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             session.on("speech_created", attach_turn_end)
             bridge.add_close_observer(awaiting_input.clear)
             self._window_deadline = None
+            self._window_activity_admission = {}
             self._window_grace_until = 0.0
             self._window_speech = False
             self._last_user_in_window = True
@@ -766,8 +767,15 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     event.new_state,
                 )
                 if event.new_state == "speaking":
+                    admitted = not self._window_closed()
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
+                        epoch = bridge.conversation.user_activity_epoch
+                        self._window_activity_admission[epoch] = admitted
+                        while len(self._window_activity_admission) > 256:
+                            self._window_activity_admission.pop(
+                                next(iter(self._window_activity_admission))
+                            )
                         book = getattr(self, "_request_audio", None)
                         if book is not None:
                             # Speech after Gemini began answering is a new
@@ -779,7 +787,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                             project_turns.observe_activity()
                     self._user_is_speaking = True
                     sync_interactive_brain_gate()
-                    if config.follow_up_window_bounded and self._window_closed():
+                    if config.follow_up_window_bounded and not admitted:
                         # Started after the window closed: it does not hold the
                         # wake open (TV/background, or speech the owner can
                         # repeat after the wake word).
@@ -881,6 +889,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self.private_wakes_ended = 0
         self._private_output_gate = None
         self._window_deadline: float | None = None
+        self._window_activity_admission: dict[int, bool] = {}
         self._window_grace_until = 0.0
         self._window_speech = False
         self._last_user_in_window = True
@@ -1313,7 +1322,17 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         if turn.role is not ConversationRole.USER:
             return
         self._last_user_turn_id = turn.turn_id
-        self._last_user_in_window = self._transcript_in_window()
+        admission = getattr(self, "_window_activity_admission", None) or {}
+        epoch = getattr(turn, "user_activity_epoch", None)
+        self._last_user_in_window = (
+            admission.get(epoch, False)
+            if admission and epoch is not None
+            else self._transcript_in_window()
+        )
+        if epoch in admission:
+            # One onset admits its canonical request, never a later unrelated
+            # transcript for which local VAD supplied no new activity.
+            admission[epoch] = False
         if self.config.follow_up_window_bounded and not self._last_user_in_window:
             # The runtime cancels the timer when a user item arrives; for
             # speech begun after the window closed, re-arm it right after so

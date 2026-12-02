@@ -665,3 +665,35 @@ No renderer, speaker threshold, Hello policy, lab exposure or retained evidence
 is changed. Manual long-answer quality/latency, immediate wake speech, owner
 barge-in, and all memory/privacy acceptance outcomes still need live evidence
 on the final published SHA.
+
+## Bounded follow-up eligibility after late input (2026-12-02)
+
+Live run `memory-v1-voice-gate-94dc5e38-25fe84892c5e441290acfb6a57fde07c`
+retained owner speech across a long delay: the Snowflake request was accepted
+after about 27 seconds, scored owner (0.7303), and its Hindi answer played.
+The owner confirmed intentionally interrupting that answer, so its interrupted
+status does not establish a spontaneous audio cutoff. The vehicle retrieval
+also returned the seeded Thar and Ather correctly. This is partial live
+evidence, not acceptance of memory mutations or non-owner privacy.
+
+The Nepal follow-up exposed an eligibility error: speech began at 12:25:31Z,
+inside the window following the 12:25:28Z answer. Its final transcript arrived
+at 12:25:50Z, after both the window and transcript grace, and was incorrectly
+marked outside the window. When its answer ended at 12:26:05Z, the wake closed
+immediately (`seconds=0.00`) instead of offering a fresh follow-up window.
+
+Eligibility now records the local onset's admission against its activity and
+uses that record when the delayed transcript is accepted. Each onset admits
+one canonical request; another unrelated transcript without a new onset cannot
+reuse it. Late input cannot erase an eligible onset or make a rejected onset
+eligible. Records are bounded per wake. Speaker authorization, outside-window speech restrictions and the
+listening-window durations are unchanged. An integrated test explicitly runs
+the production bounded-window mode, delays final input beyond the grace, then
+requires the owner reply and a fresh listening window.
+
+Local verification: 53 affected speaker/window, lifecycle, retained-audio and
+wordless-turn tests passed; the new integrated case failed before the fix.
+Lint, formatting and whitespace checks pass. Independent review also checked
+outside-window and reused-epoch rejection, missing/evicted activity records,
+and legacy no-onset handling. Live continuation after a delayed reply remains
+to be accepted on the new commit.

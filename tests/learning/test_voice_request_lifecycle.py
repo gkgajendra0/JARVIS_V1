@@ -489,6 +489,28 @@ async def _private_wake(wake, lab):
 
 
 @pytest.mark.asyncio
+async def test_in_window_follow_up_keeps_eligibility_when_final_input_is_late(
+    wake, lab
+):
+    wake.runtime.config = replace(wake.runtime.config, follow_up_window_bounded=True)
+    await _private_wake(wake, lab)
+    await wake.speak()
+    wake.gemini_answers("Which places can I visit?", "Kathmandu and Pokhara.")
+    # Production uses a bounded window: final input can arrive after both its
+    # deadline and transcript grace even though speech began inside it.
+    await asyncio.sleep(4.0)
+    assert not wake.ended
+    started = time.monotonic()
+    wake.gemini_turn_complete()
+    assert await _until(lambda: "Which places can I visit?" in wake.user_turns(), 2.0)
+    assert wake.runtime._last_user_in_window
+    assert await _until(lambda: wake.heard_since(started) > 0, 3.0)
+    assert await _until(lambda: wake.runtime._agent_state == "listening", 3.0)
+    await asyncio.sleep(0.2)
+    assert not wake.ended
+
+
+@pytest.mark.asyncio
 async def test_owner_follow_up_held_for_its_late_transcript_is_then_heard(wake, lab):
     """13:16:52: the follow-up was held "pending_transcript" and the wake
     timed out before Gemini's final transcript. Nothing private is heard
