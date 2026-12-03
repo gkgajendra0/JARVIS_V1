@@ -1415,6 +1415,13 @@ class VoiceRuntimeController:
                     tools=tools,
                     default_media_target=self.config.default_media_target,
                     personal_learning_mode=self.config.personal_learning_mode,
+                    project_request_first=bool(
+                        getattr(
+                            getattr(self, "_project_turns", None),
+                            "request_first",
+                            False,
+                        )
+                    ),
                 )
                 if handoff is not None:
                     handoff.guard = lambda: self._validate_gemini_handoff(bridge)

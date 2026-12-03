@@ -1486,6 +1486,7 @@ class VoiceProjectTurns:
 
     async def prepare(self) -> dict:
         activity = self._conversation.user_activity_epoch
+        reply_diagnostics.note("request_preparation_started", self._speech)
         self._tool_epochs.add(activity)
         self._diag("tool_called", epoch=activity)
         try:
@@ -1495,14 +1496,23 @@ class VoiceProjectTurns:
         except TimeoutError:
             source = None
         if source is None:
+            reply_diagnostics.note("request_preparation_no_input", self._speech)
             self._mark_delivered(activity, None)
             return {"status": "unavailable", "reason": "no_current_request"}
+        if self._latest_user() is not source:
+            reply_diagnostics.note("request_preparation_superseded", self._speech)
+            return {"status": "unavailable", "reason": "request_changed"}
         delivered = self._delivered
         if delivered is not None and delivered.turn is source:
             self.metrics.duplicate_calls += 1
             return delivered.result
         outcome = await asyncio.shield(self._outcome_future(source))
-        if not self._active() or self._conversation.user_activity_epoch != activity:
+        if (
+            not self._active()
+            or self._conversation.user_activity_epoch != activity
+            or self._latest_user() is not source
+        ):
+            reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         result, new_ids = model_view(outcome, self._delivered_ids)
         self._remember_delivered(new_ids, result.get("history", ()))
@@ -1527,6 +1537,7 @@ class VoiceProjectTurns:
             ],
         )
         self.metrics.delivered += 1
+        reply_diagnostics.note("request_preparation_delivered", self._speech)
         self.metrics.delivered_bytes.append(
             len(json.dumps(result, ensure_ascii=False).encode())
         )
@@ -1994,7 +2005,7 @@ class VoiceProjectTurns:
 
     def start_preload(self) -> None:
         """Begin the one-time session preload (runs once the agent is attached)."""
-        if not self._owner.fast_path:
+        if not self._owner.fast_path or self.request_first:
             return  # tool-only mode: every request goes through the tool
         if self._preload_task is None and self._session is not None:
             try:
@@ -2035,6 +2046,8 @@ class VoiceProjectTurns:
         (the repair path), so a question about the current project is never
         answered without its history.
         """
+        if self.request_first:
+            return
         try:
             if not await self._ready() or not self._active():
                 return
@@ -2132,6 +2145,8 @@ class VoiceProjectTurns:
 
     async def preload(self, agent) -> None:
         """Give Gemini the current project's bounded recent history once."""
+        if self.request_first:
+            return
         self._fast_enabled = True
         self._fast_ready = False
         started = monotonic()
@@ -2261,6 +2276,8 @@ class VoiceProjectTurns:
         return self._partials.get(epoch)
 
     def _fast_path_allows(self, epoch) -> bool:
+        if self.request_first:
+            return False
         if (
             not self._fast_ready
             or self._catalog is None
@@ -2406,6 +2423,19 @@ class VoiceProjectTurns:
     def bind_speaker_evidence(self, evidence) -> None:
         """Speaker evidence for this wake's accepted turns (or None)."""
         self._speaker_evidence = evidence
+
+    @property
+    def request_first(self) -> bool:
+        """Finalize and verify each request through the existing blocking tool.
+
+        The native Google plugin finalizes input at a tool call; waiting for
+        a spoken generation's turn-complete instead adds its entire duration
+        before private playback. This policy changes ordering, not authority.
+        """
+        book = self._speaker_evidence
+        return bool(
+            book is not None and book.enforcing and self._owner._provider == "gemini"
+        )
 
     def _pending_forget_confirmation(self) -> int | None:
         """The forget epoch whose confirmation is due, if no newer request has
@@ -2806,8 +2836,23 @@ class VoiceProjectTools:
 
     @property
     def tools(self) -> list:
+        prepare = self.prepare_project_turn
+        if getattr(self._turns, "request_first", False):
+            prepare = function_tool(
+                prepare,
+                raw_schema={
+                    **prepare.info.raw_schema,
+                    "description": (
+                        "Call FIRST before every substantive answer to a NEW user "
+                        "request, including general questions and follow-ups, even "
+                        "when project history is already supplied. No arguments. "
+                        "Returns exact-request verification and current project "
+                        "context. Do not speak before its result."
+                    ),
+                },
+            )
         return [
-            self.prepare_project_turn,
+            prepare,
             self.search_project_history,
             self.forget_saved_history,
         ]

@@ -725,11 +725,18 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     return
                 if event.new_state != "listening":
                     return
-                if event.old_state == "speaking":
+                project = getattr(self, "_project_turns", None)
+                pending_repair = getattr(project, "reply_pending", None)
+                if event.old_state == "speaking" and not (
+                    callable(pending_repair) and pending_repair()
+                ):
                     # A reply was heard: nothing is held for the transcript of
                     # the speech it answered, so a final input that never comes
                     # does not keep the wake open. A newer request (speech that
                     # began while it played) is still awaited.
+                    # A context-withheld reply can also reach this state when
+                    # LiveKit cancels its interrupted handle. Its unfinished
+                    # request still belongs to the bounded repair wait.
                     heard = getattr(self, "_speaking_epoch", None)
                     for epoch in [
                         e

@@ -1,5 +1,44 @@
 # Personal memory voice lab correction (2026-11-27)
 
+## Verified streaming follow-up (2026-12-03)
+
+In owner-enforced Gemini project sessions, the existing blocking
+`prepare_project_turn` now precedes every substantive new-request answer,
+including general questions and same-wake follow-ups. Eager history preload
+is suppressed in that mode. The accepted request is verified and its context
+delivered before answer audio streams; the answer need not wait for its own
+`turn_complete`. Existing private-output and mutation-consent gates remain.
+If Gemini skips preparation, the protected repair path still applies. A
+cancelled withheld handle must not prematurely clear its pending input wait.
+
+Use the fresh-root commands below with the exact published correction SHA.
+Add `-RecordDiagnostics` to the voice launcher and set
+`$env:JARVIS_VOICE_REPLY_DIAGNOSTICS = '1'` in that PowerShell process. This
+keeps recordings sealed in the new isolated lab and adds IDs-only console
+timing. Keep previous labs unchanged.
+
+First repeat the latest latency sequence: capital of Nepal, places to visit,
+which place to recommend, and a long Hindi Snowflake explanation. During that
+explanation intentionally interrupt with “What is the capital of Japan
+instead?” Also ask the seeded vehicle question and one same-wake private
+follow-up. Record speech-end to first audible response separately for each.
+Check that each substantive request calls preparation before answer audio;
+successful preparation should not discard and regenerate the spoken answer.
+Long answers should begin before their `turn_complete`, rather than waiting
+for the full explanation to finish generating. Grade natural timing by the
+actual audio, not synthetic-test duration or a single aggregate number.
+
+Repeat the consent, restart, non-owner/unknown-speaker and private barge-in
+checks below. These are separate from latency. A correct memory answer with
+an unacceptable pause is not a latency pass; a quick private disclosure to
+an unverified speaker is never a pass.
+
+Known capture limit: the pinned plugin can finalize a sentence prefix at a
+tool call and receive its tail later. Preparation success does not prove
+complete capture. Compare spoken facts with accepted/stored transcripts and
+retain capture FAIL/REVIEW results. This change neither bypasses that check
+nor claims to repair provider transcription completeness.
+
 Base: `eaed348f3ec5b50f506afe9265bfa715afba803c`, branch
 `claude/slice1-review-20261127` (PR #338). The initial change covered lab tool
 exposure; the consolidated repair below also covers consent, retrieval and

@@ -369,6 +369,24 @@ class Harness:
         """Gemini's estimate of playback is over: final input transcript."""
         self.rt._handle_server_content(types.LiveServerContent(turn_complete=True))
 
+    def gemini_prepare(self, question: str, identity="prepare"):
+        """Native blocking tool boundary: input finalizes before execution."""
+        self.rt._start_new_generation()
+        self.rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text=question)
+            )
+        )
+        self.rt._handle_tool_calls(
+            types.LiveServerToolCall(
+                function_calls=[
+                    types.FunctionCall(
+                        id=identity, name="prepare_project_turn", args={}
+                    )
+                ]
+            )
+        )
+
     def heard_since(self, moment: float) -> int:
         return sum(1 for at, _ in self.audio.output.heard if at >= moment)
 
@@ -397,6 +415,13 @@ async def _until(condition, seconds):
     return condition()
 
 
+async def _prepared(wake, question):
+    turns = wake.runtime._project_turns
+    previous = turns.metrics.tool_path_turns
+    wake.gemini_prepare(question)
+    assert await _until(lambda: turns.metrics.tool_path_turns > previous, 3)
+
+
 @pytest_asyncio.fixture
 async def wake(lab, learning, monkeypatch):
     voice = await lab.runtime()
@@ -411,16 +436,14 @@ async def wake(lab, learning, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_first_ordinary_answer_is_heard_before_its_final_transcript(wake):
-    """Wake 1 at 13:16:07: Gemini answered at once, the first answer was held
-    back for project context that, under speaker enforcement, could only be
-    given after the final transcript, and the wake timed out 13 ms before
-    turn_complete delivered it. An ordinary first answer plays at once (as
-    before Memory V1) and the late final transcript is still committed."""
+async def test_first_prepared_ordinary_answer_streams_before_answer_turn_complete(wake):
+    """Canonical input is verified at the blocking tool boundary; ordinary
+    answer audio no longer waits for its own turn-complete to be audible."""
     await wake.start()
     await wake.speak()
+    await _prepared(wake, "What is the capital of Nepal?")
     started = time.monotonic()
-    wake.gemini_answers("What is the capital of Nepal?", "Kathmandu.")
+    wake.gemini_answers("", "Kathmandu.")
     assert await _until(lambda: wake.heard_since(started) > 0, 1.0)
     await asyncio.sleep(WINDOW + 0.6)  # Gemini's estimate of playback
     assert not wake.ended
@@ -454,7 +477,11 @@ async def test_held_project_request_waits_for_the_late_final_input_and_answers_o
     await asyncio.sleep(8.6)  # longer than INTERRUPTION_TIMEOUT 5 s + 3 s
     assert not wake.ended
     wake.gemini_turn_complete()
-    assert await _until(lambda: project.metrics.repairs == 1, 3.0)
+    assert await _until(lambda: project.metrics.repairs == 1, 3.0), (
+        project.metrics.snapshot(),
+        wake.user_turns(),
+        dict(wake.runtime._awaiting_input),
+    )
     assert project.metrics.fallbacks == 0
     replacement_at = time.monotonic()
     wake.gemini_answers("", "You chose the Jimny.")
@@ -466,8 +493,7 @@ async def test_held_project_request_waits_for_the_late_final_input_and_answers_o
 
 
 async def _private_wake(wake, lab):
-    """Owner's first turn, verified; history preloaded (private context in
-    the model from here on)."""
+    """Owner's first prepared turn; private context is in the live model."""
     seed = Wake(wake.runtime._project_memory)
     await seed.ask("create project called Nepal trip", "Done.")
     await seed.ask("We will take the Jimny.", "Noted.")
@@ -475,13 +501,12 @@ async def _private_wake(wake, lab):
     await settle(wake.runtime._project_memory)
     await wake.start()
     await wake.speak()
-    wake.gemini_answers("How is the weather?", "Hmm.")  # held back: no context
-    wake.gemini_turn_complete()
+    await _prepared(wake, "How is the weather?")
     project = wake.runtime._project_turns
-    assert await _until(lambda: project.metrics.repairs == 1, 3.0)
+    assert project.metrics.repairs == 0
     assert await _until(lambda: project.private_released, 3.0)
     heard = time.monotonic()
-    wake.gemini_answers("", "Where are you?")  # the re-requested answer
+    wake.gemini_answers("", "Where are you?")
     wake.gemini_turn_complete()
     assert await _until(lambda: wake.heard_since(heard) > 0, 3.0)
     assert await _until(lambda: wake.runtime._agent_state == "listening", 3.0)
@@ -495,12 +520,33 @@ async def test_in_window_follow_up_keeps_eligibility_when_final_input_is_late(
     wake.runtime.config = replace(wake.runtime.config, follow_up_window_bounded=True)
     await _private_wake(wake, lab)
     await wake.speak()
-    wake.gemini_answers("Which places can I visit?", "Kathmandu and Pokhara.")
+    # Provider begins the pending request promptly but its canonical input
+    # arrives only at the later tool boundary.
+    wake.rt._start_new_generation()
+    wake.rt._handle_server_content(
+        types.LiveServerContent(
+            input_transcription=types.Transcription(text="Which places can I visit?")
+        )
+    )
     # Production uses a bounded window: final input can arrive after both its
     # deadline and transcript grace even though speech began inside it.
     await asyncio.sleep(4.0)
     assert not wake.ended
     started = time.monotonic()
+    previous = wake.runtime._project_turns.metrics.tool_path_turns
+    wake.rt._handle_tool_calls(
+        types.LiveServerToolCall(
+            function_calls=[
+                types.FunctionCall(
+                    id="late-prepare", name="prepare_project_turn", args={}
+                )
+            ]
+        )
+    )
+    assert await _until(
+        lambda: wake.runtime._project_turns.metrics.tool_path_turns > previous, 3
+    )
+    wake.gemini_answers("", "Kathmandu and Pokhara.")
     wake.gemini_turn_complete()
     assert await _until(lambda: "Which places can I visit?" in wake.user_turns(), 2.0)
     assert wake.runtime._last_user_in_window
@@ -518,7 +564,8 @@ async def test_owner_barge_in_during_reply_is_not_late_listening_window_speech(
     wake.runtime.config = replace(wake.runtime.config, follow_up_window_bounded=True)
     await _private_wake(wake, lab)
     await wake.speak()
-    wake.gemini_answers("Explain Snowflake.", "A long explanation.", chunks=30)
+    await _prepared(wake, "Explain Snowflake.")
+    wake.gemini_answers("", "A long explanation.", chunks=30)
     wake.gemini_turn_complete()
     assert await _until(lambda: wake.runtime._agent_state == "speaking", 2.0)
     # The old listening deadline can expire while the owner answer is playing.
@@ -528,7 +575,8 @@ async def test_owner_barge_in_during_reply_is_not_late_listening_window_speech(
     await wake.speak(seconds=0.1)
     request = "What is the capital of Japan instead?"
     started = time.monotonic()
-    wake.gemini_answers(request, "Tokyo.")
+    await _prepared(wake, request)
+    wake.gemini_answers("", "Tokyo.")
     wake.gemini_turn_complete()
     assert await _until(lambda: request in wake.user_turns(), 2.0)
     assert wake.runtime._last_user_in_window
@@ -561,6 +609,11 @@ async def test_owner_follow_up_held_for_its_late_transcript_is_then_heard(wake, 
     assert not wake.ended
     wake.gemini_turn_complete()
     assert await _until(lambda: "Sagar, Madhya Pradesh" in wake.user_turns(), 2.0)
+    # Deliberately skipped preparation: the existing protected repair path
+    # must deliver current context and request exactly one replacement.
+    assert await _until(lambda: wake.runtime._project_turns.metrics.repairs == 1, 6)
+    wake.gemini_answers("", "It is sunny in Sagar.")
+    wake.gemini_turn_complete()
     assert await _until(lambda: wake.heard_since(started) > 0, 3.0)
     assert not wake.ended
 
@@ -666,7 +719,8 @@ async def test_noise_answered_without_words_is_not_awaited_after_its_turn_ends(
 
 
 @pytest.mark.asyncio
-async def test_a_reply_finishing_keeps_a_newer_request_awaited():
+@pytest.mark.parametrize("repairing", [False, True])
+async def test_a_reply_finishing_keeps_a_newer_request_awaited(repairing):
     """Barge-in over the tail of a reply: Gemini starts the newer reply (its
     final input still coming) before the old one stops playing. The old
     reply finishing must not drop the newer request's pending wait."""
@@ -696,6 +750,7 @@ async def test_a_reply_finishing_keeps_a_newer_request_awaited():
     runtime._session_factory(runtime.config)
     bridge.conversation.start()
     runtime._active_end = asyncio.Event()
+    runtime._project_turns = SimpleNamespace(reply_pending=lambda: repairing)
     state = lambda old, new: session.emit(
         "agent_state_changed", SimpleNamespace(old_state=old, new_state=new)
     )
@@ -707,4 +762,4 @@ async def test_a_reply_finishing_keeps_a_newer_request_awaited():
     bridge.conversation.begin_user_activity()  # barge-in (epoch 2)
     runtime._awaiting_input[2] = loop.time() + 20  # Gemini's newer reply started
     state("speaking", "listening")  # the old reply's playout ends
-    assert list(runtime._awaiting_input) == [2]
+    assert list(runtime._awaiting_input) == ([1, 2] if repairing else [2])

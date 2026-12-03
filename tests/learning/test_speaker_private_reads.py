@@ -314,8 +314,12 @@ async def test_legacy_inspection_revalidates_after_database_wait(learning, monke
 
 
 @pytest.mark.asyncio
-async def test_preload_snapshot_cannot_land_after_unverified_speech(lab, monkeypatch):
+@pytest.mark.parametrize("provider", ["gemini", "openai"])
+async def test_preload_snapshot_cannot_land_after_unverified_speech(
+    lab, monkeypatch, provider
+):
     voice, wake, book = await _wake(lab)
+    voice._provider = provider
     _say(wake, book, "Which car did we pick?", 0.72)
     await settle(voice)
     waiting, resume = asyncio.Event(), asyncio.Event()
@@ -334,6 +338,13 @@ async def test_preload_snapshot_cannot_land_after_unverified_speech(lab, monkeyp
     monkeypatch.setattr(voice.coordinator, "session_context", delayed)
     monkeypatch.setattr(wake.turns, "_inject_closed_context", inject)
     task = asyncio.create_task(wake.turns.preload(object()))
+    if provider == "gemini":
+        # Request-first sessions never fetch an eager private snapshot.
+        await task
+        assert not waiting.is_set()
+        assert injected == []
+        wake.close()
+        return
     await asyncio.wait_for(waiting.wait(), 2)
     _say(wake, book, "Tell me too", 0.25)
     resume.set()

@@ -104,11 +104,11 @@ async def test_a_speaker_change_during_the_delay_is_scored_as_its_own_request(he
     assert await _until(lambda: owner_request in heard.user_turns(), 2.0)
     assert await _until(lambda: _status(heard, owner_request) is not None, 3.0)
     assert _status(heard, owner_request) is SpeakerTurnStatus.OWNER
-    # The owner's history is now in the model (verified owner turn); the
-    # newer speech supersedes the owner's held answer, as before. The wake
-    # stays open for Gemini's reply to the queued speech.
+    # Newer speech supersedes the held owner answer. Request-first mode does
+    # not eagerly preload that older request's history after the newer onset.
+    # The wake stays open for Gemini's reply to the queued speech.
     project = heard.runtime._project_turns
-    assert await _until(lambda: project.private_released, 4.0)
+    assert not project.private_released
     await asyncio.sleep(1.5)
     assert not heard.ended
     replied = time.monotonic()
