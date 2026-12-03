@@ -943,6 +943,7 @@ class VoiceRuntimeController:
     ) -> None:
         async with self._speech_ownership:
             self._follow_up_listening = False
+            short_retry_used = False
             try:
                 while not self._shutdown.is_set():
                     self._follow_up_requested_after = None
@@ -954,6 +955,13 @@ class VoiceRuntimeController:
                         completion_predicate=completion_predicate,
                         completion_label=completion_label,
                     )
+                    if (
+                        not short_retry_used
+                        and not self._standby_requested
+                        and initial_instructions is None
+                        and completion_predicate is None
+                    ):
+                        short_retry_used = await self._recover_short_voice_request()
                     requested = self._follow_up_requested_after
                     if (
                         requested is None
@@ -974,6 +982,10 @@ class VoiceRuntimeController:
 
     def _session_audio_output(self, bridge, output):
         return output
+
+    async def _recover_short_voice_request(self) -> bool:
+        """Optional fresh-context recovery after a conversation has closed."""
+        return False
 
     async def _before_conversation_session(self) -> str | None:
         """Hook before an owner conversation session; returns a notice to speak."""

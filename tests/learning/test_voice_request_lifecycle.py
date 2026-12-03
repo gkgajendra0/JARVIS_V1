@@ -180,12 +180,21 @@ def _heard_quality(samples, sample_rate):
     return SimpleNamespace(
         accepted=speech >= 1.5 * sample_rate,
         rms_dbfs=-20.0,
-        reason_codes=() if speech >= 1.5 * sample_rate else ("too_short",),
+        reason_codes=()
+        if speech >= 1.5 * sample_rate
+        else ("speaker_segment_too_short",),
     )
 
 
 class Harness:
-    def __init__(self, voice_memory, monkeypatch, memory_service, real_capture=False):
+    def __init__(
+        self,
+        voice_memory,
+        monkeypatch,
+        memory_service,
+        real_capture=False,
+        model_adapter=None,
+    ):
         self.audio = Audio()
         self.real_capture = real_capture
         self.voices = HeardVoices() if real_capture else Voices()
@@ -254,6 +263,8 @@ class Harness:
                 input_audio_transcription={},
                 output_audio_transcription={},
             )
+            if model_adapter is not None:
+                self.model = model_adapter(self.model)
             self.session = AgentSession(llm=self.model, vad=LocalVAD())
             conversation = ConversationSession()
             self.bridge = LiveKitConversationBridge(
@@ -276,8 +287,13 @@ class Harness:
 
     # --- the wake --------------------------------------------------------
 
-    async def start(self):
-        self.task = asyncio.create_task(self.runtime._run_one_session_owned())
+    async def start(self, *, loop_sessions=False):
+        run = (
+            self.runtime._run_one_session
+            if loop_sessions
+            else self.runtime._run_one_session_owned
+        )
+        self.task = asyncio.create_task(run())
         for _ in range(300):
             if (
                 self.model is not None
@@ -294,13 +310,12 @@ class Harness:
     async def _microphone(self):
         """Real-time 16 kHz mono frames into the runtime's real rolling
         capture, at the level of whoever is speaking (0 = silence)."""
-        capture = self.capture
         next_frame = time.monotonic()
         while True:
             delay = next_frame - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
-            capture.push_frame(
+            self.capture.push_frame(
                 np.full(_FRAME, self.mic_level, dtype=np.int16).tobytes(),
                 sample_rate=_RATE,
                 num_channels=1,
@@ -343,14 +358,16 @@ class Harness:
         await asyncio.sleep(seconds)
         self.session._update_user_state("listening")
 
-    def gemini_answers(self, heard: str, answer: str, *, chunks=3):
+    def gemini_answers(self, heard: str, answer: str, *, chunks=3, input_finished=None):
         """Gemini's reply to that speech: interim input, audio, output text,
         generation_complete. No final input yet."""
         rt = self.rt
         rt._start_new_generation()
         rt._handle_server_content(
             types.LiveServerContent(
-                input_transcription=types.Transcription(text=heard),
+                input_transcription=types.Transcription(
+                    text=heard, finished=input_finished
+                ),
                 output_transcription=types.Transcription(text=answer),
                 model_turn=types.Content(
                     role="model",
@@ -575,7 +592,10 @@ async def test_owner_barge_in_during_reply_is_not_late_listening_window_speech(
     await wake.speak(seconds=0.1)
     request = "What is the capital of Japan instead?"
     started = time.monotonic()
-    await _prepared(wake, request)
+    if owner:
+        await _prepared(wake, request)
+    else:
+        wake.gemini_prepare(request)
     wake.gemini_answers("", "Tokyo.")
     wake.gemini_turn_complete()
     assert await _until(lambda: request in wake.user_turns(), 2.0)
@@ -609,11 +629,9 @@ async def test_owner_follow_up_held_for_its_late_transcript_is_then_heard(wake, 
     assert not wake.ended
     wake.gemini_turn_complete()
     assert await _until(lambda: "Sagar, Madhya Pradesh" in wake.user_turns(), 2.0)
-    # Deliberately skipped preparation: the existing protected repair path
-    # must deliver current context and request exactly one replacement.
-    assert await _until(lambda: wake.runtime._project_turns.metrics.repairs == 1, 6)
-    wake.gemini_answers("", "It is sunny in Sagar.")
-    wake.gemini_turn_complete()
+    # Deliberately skipped preparation: once the exact final request is
+    # verified, already-known context permits this held answer in place.
+    assert wake.runtime._project_turns.metrics.repairs == 0
     assert await _until(lambda: wake.heard_since(started) > 0, 3.0)
     assert not wake.ended
 

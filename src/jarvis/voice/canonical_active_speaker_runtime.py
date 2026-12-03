@@ -337,6 +337,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 )
             session, bridge = original_session_factory(config)
             self._live_session = session
+            self._short_speech_recovery_pending = False
             # Speaker evidence per accepted transcript (owner/non-owner/unknown).
             # Registered before project history and learning observe the turn.
             evidence = None
@@ -1647,11 +1648,58 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         session._jarvis_private_wake_closing = True
         if already:
             return
+        book = getattr(self, "_speaker_evidence", None)
+        evidence = (
+            book.current(turn_id) if book is not None and turn_id is not None else None
+        )
+        if (
+            evidence is not None
+            and str(evidence.status) == "unknown"
+            and evidence.reason == "speaker_segment_too_short"
+            and turn_id == getattr(self, "_last_user_turn_id", None)
+        ):
+            self._short_speech_recovery_pending = True
         LOGGER.warning("Private wake ended | reason=%s | turn_id=%s", reason, turn_id)
         self._interrupt_private_audio(session)
         if self._active_end is not None:
             self.private_wakes_ended += 1
             self._active_end.set()
+
+    async def _recover_short_voice_request(self) -> bool:
+        pending = getattr(self, "_short_speech_recovery_pending", False)
+        self._short_speech_recovery_pending = False
+        if (
+            not pending
+            or self._shutdown.is_set()
+            or self._standby_requested
+            or self._live_session is not None
+        ):
+            return False
+        # Old model/context is closed. Keep only a time boundary, never the
+        # unverified question, owner verdict or an operation to replay.
+        boundary = asyncio.get_running_loop().time()
+        try:
+            await self._speak_ephemeral_realtime_message(
+                self.audio.output,
+                instructions=(
+                    "Say only this brief verification notice: 'I could not verify "
+                    "your voice from that short request. Please repeat your question "
+                    "in a full sentence.' Do not answer a question or mention facts."
+                ),
+                label="short voice verification retry",
+            )
+        except Exception as exc:  # noqa: BLE001 - no private fallback on notice failure
+            LOGGER.warning(
+                "Short voice retry unavailable | error=%s", type(exc).__name__
+            )
+            return False
+        if self._shutdown.is_set() or self._standby_requested:
+            return False
+        self._follow_up_requested_after = boundary
+        LOGGER.info(
+            "Short voice verification retry | fresh_context=True | original_request_replayed=False"
+        )
+        return True
 
     def _attach_private_output_gate(self, session, bridge, evidence, settlement):
         """Hold every reply's audio and transcript at the output boundary until
@@ -2147,6 +2195,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 audio_turn_id,
             )
             self._resolve_speaker_evidence(
-                conversation_turn_id, None, "speaker_quality_rejected"
+                conversation_turn_id,
+                None,
+                "speaker_segment_too_short"
+                if quality.reason_codes == ("speaker_segment_too_short",)
+                else "speaker_quality_rejected",
             )
         await asyncio.gather(*tasks)

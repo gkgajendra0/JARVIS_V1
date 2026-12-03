@@ -828,6 +828,8 @@ class VoiceProjectTurns:
         self._partials: dict[int, str] = {}
         self._partial_event = asyncio.Event()
         self._fast_epochs: dict[int, str] = {}
+        self._verified_fast_turns: set[str] = set()
+        self._model_live_turns: set[str] = set()
         self._preload_task = None
         self._response_epoch = None  # activity epoch of the last played response
         self._tool_epochs: set[int] = set()
@@ -902,12 +904,14 @@ class VoiceProjectTurns:
     # -- bridge observers (synchronous; they never answer) --------------------
 
     def observe_turn(self, turn) -> None:
+        if turn.role in {ConversationRole.USER, ConversationRole.ASSISTANT}:
+            self._model_live_turns.add(turn.turn_id)
         if turn.role is ConversationRole.USER:
             if turn.turn_id in self._seen_user:
                 return
             self._seen_user.add(turn.turn_id)
             self.metrics.user_turns += 1
-            if turn.user_activity_epoch in self._fast_epochs:
+            if not self.request_first and turn.user_activity_epoch in self._fast_epochs:
                 # Answered on the fast path from context Gemini already held.
                 self._delivered_turns.add(turn.turn_id)
             # Durable capture does not wait for, or depend on, the model.
@@ -953,13 +957,19 @@ class VoiceProjectTurns:
             self._after_forget_reply(epoch)
             return
         delivered = self._delivered
-        if epoch in self._fast_epochs and (
-            delivered is None or delivered.turn.user_activity_epoch != epoch
+        verified_fast = (
+            latest_user is not None and latest_user.turn_id in self._verified_fast_turns
+        )
+        if verified_fast or (
+            epoch in self._fast_epochs
+            and (delivered is None or delivered.turn is not latest_user)
         ):
             # A played fast-path answer: recorded after its question is saved.
             self._recorded_assistant.add(turn.turn_id)
             self._owner.spawn(
-                self._record_fast_reply(turn, epoch),
+                self._record_fast_reply(
+                    turn, epoch, source=latest_user if verified_fast else None
+                ),
                 name="jarvis-project-voice-fast-reply",
             )
             return
@@ -1131,6 +1141,15 @@ class VoiceProjectTurns:
         ]
 
     def observe_transport_switch(self, items) -> None:
+        if self.request_first:
+            # The new transport receives a bounded replay, not every turn
+            # heard by the old model. Require exact context delivery again
+            # for any rows not retained in _delivered_ids by the handoff.
+            self._model_live_turns.clear()
+            self._verified_fast_turns.clear()
+            self._delivered_turns.clear()
+            self._delivered = None
+            self._delivered_epoch = None
         if items:
             self.metrics.handoff_restores += 1
             self._diag("context_restored_after_handoff", rows=len(self._delivered_rows))
@@ -1697,7 +1716,19 @@ class VoiceProjectTurns:
                     limit = max(limit, deadline)
                 remaining = limit - loop.time()
                 if remaining <= 0:
-                    return None
+                    # Acceptance clears the provider deadline synchronously;
+                    # the Event waiter may not have resumed yet. Check that
+                    # exact canonical source before treating this as timeout.
+                    source = self._latest_user()
+                    return (
+                        source
+                        if (
+                            self._still(epoch)
+                            and source is not None
+                            and source.user_activity_epoch == (epoch or None)
+                        )
+                        else None
+                    )
                 done, _ = await asyncio.wait({task}, timeout=min(remaining, 0.25))
                 if task in done:
                     return task.result()
@@ -2277,7 +2308,7 @@ class VoiceProjectTurns:
 
     def _fast_path_allows(self, epoch) -> bool:
         if self.request_first:
-            return False
+            return self._verified_context_allows(epoch)
         if (
             not self._fast_ready
             or self._catalog is None
@@ -2302,12 +2333,71 @@ class VoiceProjectTurns:
                     self._delivered_turns.add(turn.turn_id)
         return True
 
+    def _verified_context_allows(self, epoch) -> bool:
+        """Reuse only context this model already holds, for this verified turn.
+
+        Never use interim text, a previous owner's verdict, unknown archive
+        rows or a newly selected/referenced project to admit an answer.
+        """
+        source = self._latest_user()
+        book = self._speaker_evidence
+        if (
+            source is None
+            or source.user_activity_epoch != epoch
+            or book is None
+            or not book.authorizes_owner(book.current(source.turn_id), source.turn_id)
+            or not self._active()
+            or not self._owner._grant_current()
+            or self._forget_epochs
+            or self._canonical_forget_epochs
+            or self._forget_incomplete_epochs
+        ):
+            return False
+        outcome = self._outcome_if_done(source)
+        if outcome is None or outcome.status != "ready":
+            return False
+        packet, decision = outcome.packet, outcome.decision
+        if (
+            self._fast_selection is None
+            or packet.selection != self._fast_selection
+            or decision.action != "continued"
+            or decision.announcement
+            or decision.references
+            or decision.ambiguous_reference_titles
+            or not self._owner.coordinator.validate_current(packet)
+        ):
+            return False
+        context = json.loads(packet.context)
+        if context.get("personal", {}).get("facts") or context.get("retrieval"):
+            return False
+        known = set(self._delivered_ids) | self._model_live_turns
+        if not set(packet.source_ids) <= known:
+            return False
+        if source.turn_id not in self._delivered_turns:
+            self.metrics.fast_path_turns += 1
+            self._diag("verified_context_reused", epoch=epoch, turn_id=source.turn_id)
+        self._verified_fast_turns.add(source.turn_id)
+        self._delivered_turns.add(source.turn_id)
+        return True
+
     async def response_audio_allowed(self) -> bool:
         """Async gate entry: lets streaming recognition catch up briefly
         before deciding, rather than withholding an ordinary answer."""
         epoch = self._conversation.user_activity_epoch
         if epoch and self._renewal_deadline is not None:
             await self._ready()  # bounded wait for the fresh Hello grant
+        if self.request_first:
+            source = self._latest_user()
+            if source is not None and source.user_activity_epoch == epoch:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(self._outcome_future(source)),
+                        _REPAIR_WAIT_SECONDS,
+                    )
+                except TimeoutError:
+                    pass  # existing protected repair, never assume readiness
+                if self._latest_user() is not source or not self._still(epoch):
+                    return False
         if (
             epoch
             and self._fast_ready
@@ -2329,10 +2419,10 @@ class VoiceProjectTurns:
                 return turn
         return None
 
-    async def _record_fast_reply(self, reply, epoch) -> None:
+    async def _record_fast_reply(self, reply, epoch, *, source=None) -> None:
         """Record a fast-path reply after its question, in conversational order."""
         deadline = monotonic() + _FAST_REPLY_WAIT_SECONDS
-        user_turn = self._user_turn_for_epoch(epoch)
+        user_turn = source if source is not None else self._user_turn_for_epoch(epoch)
         while user_turn is None and monotonic() < deadline and not self._owner._closed:
             # The final transcript can commit just after the reply.
             self._turn_ready.clear()
@@ -2428,9 +2518,8 @@ class VoiceProjectTurns:
     def request_first(self) -> bool:
         """Finalize and verify each request through the existing blocking tool.
 
-        The native Google plugin finalizes input at a tool call; waiting for
-        a spoken generation's turn-complete instead adds its entire duration
-        before private playback. This policy changes ordering, not authority.
+        Initial context needs a tool result. Later requests may reuse known
+        context only after their own final transcript and owner verdict.
         """
         book = self._speaker_evidence
         return bool(
@@ -2843,11 +2932,11 @@ class VoiceProjectTools:
                 raw_schema={
                     **prepare.info.raw_schema,
                     "description": (
-                        "Call FIRST before every substantive answer to a NEW user "
-                        "request, including general questions and follow-ups, even "
-                        "when project history is already supplied. No arguments. "
-                        "Returns exact-request verification and current project "
-                        "context. Do not speak before its result."
+                        "Call before the first answer, a project change, another "
+                        "project, or missing context. Ordinary follow-ups may use "
+                        "already-supplied context; the application verifies every "
+                        "request before playback. No arguments. Do not speak "
+                        "before a required preparation result."
                     ),
                 },
             )

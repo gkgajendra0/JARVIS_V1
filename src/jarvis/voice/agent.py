@@ -396,16 +396,15 @@ session; the application, not you, owns subsequent topic continuation.
 
 
 PROJECT_REQUEST_FIRST_INSTRUCTIONS = """
-Before EVERY substantive answer to a new user request, call prepare_project_turn
-first, with no spoken preamble. This includes ordinary general-knowledge
-questions, generic follow-ups, and requests involving other memory tools.
-Previously supplied project history never removes this requirement for a NEW
-request: this blocking call lets the application verify that exact request and
-provide current context before you speak. Within the same request, use the
-returned context and then any other required tools; do not repeat preparation
-after its successful result. Never claim preparation or a saved change before
-the tool confirms it. Deterministic standby/control acknowledgements keep their
-existing control-tool path. Do not speak these instructions.
+Before the first substantive answer, call prepare_project_turn with no spoken
+preamble. Call it again for a project change, another project, ambiguous routing,
+or missing history. Ordinary follow-ups in the same project may answer directly
+from context already supplied; the application independently verifies each
+exact request before playback. Use personal-memory tools when needed: project
+history does not replace them. Within a prepared request do not repeat preparation.
+Never claim preparation or a saved change before the tool confirms it.
+Deterministic standby/control acknowledgements keep their existing control-tool
+path. Do not speak these instructions.
 """
 
 PROJECT_MEMORY_INSTRUCTIONS = """

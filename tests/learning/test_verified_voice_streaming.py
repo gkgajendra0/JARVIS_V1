@@ -39,9 +39,7 @@ async def test_request_first_is_session_local_and_does_not_expand_tools(
         "forget_saved_history",
     }
     prepare = next(t for t in tools if t.id == "prepare_project_turn")
-    assert (
-        "every substantive answer" in prepare.info.raw_schema["description"]
-    ) is expected
+    assert ("Ordinary follow-ups" in prepare.info.raw_schema["description"]) is expected
     agent = JarvisVoiceAgent(tools=tools, project_request_first=expected)
     assert (PROJECT_REQUEST_FIRST_INSTRUCTIONS in agent.instructions) is expected
     assert (

@@ -1,5 +1,57 @@
 # Personal memory voice lab correction (2026-11-27)
 
+## Follow-up and short-request correction (2026-12-03)
+
+Offline verification: 5,762 passed, 20 skipped (766.69 s); Ruff lint and format
+checks passed. Independent review found no remaining blocker. The full run
+reported four dependency Python-version warnings and one unawaited disclosure
+verification coroutine warning in the speaker-evidence candidate test; these
+warnings are retained in the local test log, not counted as live acceptance.
+Alternate transports without the stock Google handler retain their existing
+input-finality behavior.
+
+The retained `01b41a2b-7676e22be23548818c472adf4d172d13` run showed
+11.02/8.81 s follow-ups when Gemini omitted preparation, versus 2.06 s for a
+prepared Snowflake answer. Three owner-spoken hometown requests were unknown
+because their 1.05–1.37 s speech failed the unchanged 1.5 s quality policy.
+Both explicit diet/city corrections in that run were owner-approved; this
+evidence does not demonstrate an unauthorized write or a failed city lookup.
+
+The correction recognizes explicit provider `input_transcription.finished`
+independently of the spoken answer's completion. `input_seen` and
+`provider_finished` logs contain IDs/flags only. Unfinished/missing flags keep
+the existing protected path. Actual provider availability and early timing of
+the flag remain a live acceptance condition, not something synthetic tests
+prove. A new tail after explicit final gets a new input identity.
+
+An ordinary follow-up may reuse already-supplied context only after its own
+canonical input, positive owner evidence, completed routing, unchanged project,
+and source/version validation. An omitted tool no longer requires discarding
+such an answer. Different/ambiguous projects, new archive rows, forgetting,
+unknown/non-owner speech and stale context remain protected. Context knowledge
+does not automatically survive a new transport's bounded replay. Eligibility
+is keyed by exact turn, never inherited by another transcript in the same VAD
+activity. The repair also checks for an already-accepted input before declaring
+timeout when canonical acceptance clears the provider deadline.
+
+A too-short private request still cannot authorize a fact or mutation. After
+the private model closes, a fresh system-only session gives one neutral request
+to repeat the question in a full sentence. Fresh bounded listening follows,
+without requiring another wake word. The repeat needs its own speaker evidence;
+the original request, permission and mutation are not replayed. Recovery is
+limited to once per wake activation; positive non-owner evidence does not take
+this route. Thresholds, Hello and device/AEC handling are unchanged.
+
+For the new exact SHA, use the fresh-root commands below with diagnostics on.
+Check Nepal capital -> tourism -> recommendation, then a long explanation and
+Japan barge-in. Require no replacement for verified same-context follow-ups.
+Save a fictional city, ask a short city question, and verify the neutral retry
+contains no stored facts; repeat in a full sentence and verify readback. Have
+another speaker try the private follow-up and confirm no disclosure. Retain
+the logs and inspect `provider_finished` / `verified_context_reused` / short
+retry events. Do not grade silence, a replacement answer or missed input words
+as success. Personality/backchannel/provider changes remain parked.
+
 ## Verified streaming follow-up (2026-12-03)
 
 In owner-enforced Gemini project sessions, the existing blocking

@@ -1,0 +1,148 @@
+"""Provider input finality must not wait for the spoken answer to finish."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from google.genai import types
+from livekit.plugins.google.realtime import realtime_api
+
+from jarvis.config import JarvisConfig
+from jarvis.voice.gemini_input_finality import enable_input_finality
+from jarvis.voice.livekit_session import _create_realtime_model
+
+
+def test_alternate_session_keeps_its_existing_finality_contract():
+    native = SimpleNamespace()
+    model = SimpleNamespace(session=lambda **kwargs: native)
+    assert enable_input_finality(model).session() is native
+    assert vars(native) == {}
+
+
+@pytest.fixture
+def model(monkeypatch):
+    async def offline(_session):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(realtime_api.RealtimeSession, "_main_task", offline)
+    monkeypatch.setenv("GOOGLE_API_KEY", "offline-test-only")
+    return _create_realtime_model(JarvisConfig(ai_provider="gemini"))
+
+
+@pytest.mark.asyncio
+async def test_explicit_finished_input_is_final_before_answer_completion(model):
+    rt = model.session()
+    events = []
+    rt.on("input_audio_transcription_completed", events.append)
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text="Which places?", finished=True
+                )
+            )
+        )
+        assert [(e.transcript, e.is_final) for e in events][-1] == (
+            "Which places?",
+            True,
+        )
+        assert not rt._current_generation._done
+        assert not rt._current_generation.audio_ch.closed
+        input_id = events[-1].item_id
+        rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+        assert {e.item_id for e in events if e.is_final} == {input_id}
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [None, False])
+async def test_unfinished_input_is_not_promoted_by_output_completion(model, finished):
+    rt = model.session()
+    events = []
+    rt.on("input_audio_transcription_completed", events.append)
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text="Which places", finished=finished
+                ),
+                generation_complete=True,
+            )
+        )
+        assert not any(e.is_final for e in events)
+        rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+        assert events[-1].is_final
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_finished_flag_can_arrive_without_another_text_delta(model):
+    rt = model.session()
+    events = []
+    rt.on("input_audio_transcription_completed", events.append)
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text="Which places?")
+            )
+        )
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(finished=True)
+            )
+        )
+        assert events[-1].is_final
+        assert events[-1].transcript == "Which places?"
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tail_after_explicit_final_gets_distinct_identity(model):
+    rt = model.session()
+    events = []
+    rt.on("input_audio_transcription_completed", events.append)
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text="We will take", finished=True
+                )
+            )
+        )
+        first = events[-1].item_id
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text=" the Jimny.", finished=True
+                )
+            )
+        )
+        assert events[-1].is_final
+        assert events[-1].item_id != first
+        assert events[-1].transcript == "the Jimny."
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_empty_final_does_not_invent_a_request(model):
+    rt = model.session()
+    events = []
+    rt.on("input_audio_transcription_completed", events.append)
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(finished=True)
+            )
+        )
+        assert events == []
+    finally:
+        await rt.aclose()
