@@ -11,6 +11,8 @@ param(
     [switch]$Baseline,
     # Lab only: keep DPAPI-sealed post-wake audio + per-turn records in this lab.
     [switch]$RecordDiagnostics,
+    # Opt-in restricted speaker-evidence lab: bounded Free parallel transcription.
+    [switch]$ParallelInput,
     # A/B only: no session preload; every request calls prepare_project_turn.
     [switch]$ToolOnlyMemory,
     # One focused live qualification (normal tools + project memory); implies diagnostics.
@@ -105,6 +107,7 @@ try {
     if ($ResumeLab) { $arguments += "--resume-lab" }
     if ($Baseline) { $arguments += "--baseline" }
     if ($RecordDiagnostics) { $arguments += "--record-diagnostics" }
+    if ($ParallelInput) { $arguments += "--parallel-input" }
     if ($ToolOnlyMemory) { $arguments += "--tool-only-memory" }
     if ($PersonalContext) { $arguments += "--personal-context" }
     if ($PersonalLearning) { $arguments += "--personal-learning" }

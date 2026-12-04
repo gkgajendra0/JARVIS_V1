@@ -1,17 +1,35 @@
 """Honor provider input completion independently of response playback.
 
 Compatibility boundary for the pinned Google LiveKit adapter. No silence or
-output event certifies input: only the provider's explicit finished flag does.
-The stock end-of-generation path remains the fallback for older messages.
+output event certifies input. Explicit provider finality or opt-in independently
+finalized, strictly matching lab transcription can complete a pending input.
+The stock end-of-generation path remains the protected fallback.
 """
 
 import logging
+import unicodedata
 from collections import OrderedDict
 from functools import wraps
 
 from livekit.agents import llm, utils
 
 LOGGER = logging.getLogger(__name__)
+
+
+def transcript_key(text):
+    """Normalize sentence punctuation, never merge words or change numbers."""
+    text = unicodedata.normalize("NFC", text).casefold()
+    result = []
+    for index, char in enumerate(text):
+        numeric_separator = char in ".,:" and (
+            (index > 0 and text[index - 1].isdigit())
+            or (index + 1 < len(text) and text[index + 1].isdigit())
+        )
+        if char in ".,!?;:।" and not numeric_separator:
+            result.append(" ")
+        else:
+            result.append(char)
+    return " ".join("".join(result).split())
 
 
 def enable_input_finality(model):
@@ -24,6 +42,7 @@ def enable_input_finality(model):
     def session(*args, **kwargs):
         native = original(*args, **kwargs)
         _attach(native)
+        model._jarvis_input_boundary = getattr(native, "_jarvis_input_boundary", None)
         return native
 
     session._jarvis_input_finality = True
@@ -39,6 +58,50 @@ def _attach(session):
         return
     finalized = OrderedDict()
     seen = set()
+
+    def pending():
+        generation = session._current_generation
+        if (
+            generation is None
+            or generation._done
+            or not generation.input_transcription
+            or generation.input_id in finalized
+        ):
+            return None
+        return generation, generation.input_id, generation.input_transcription
+
+    def finish(token, transcript):
+        current = pending()
+        if (
+            current is None
+            or current[0] is not token[0]
+            or current[1] != token[1]
+            or current[1] in finalized
+            or not transcript_key(transcript)
+            or transcript_key(current[2]) != transcript_key(transcript)
+            or transcript_key(token[2]) != transcript_key(transcript)
+        ):
+            return False
+        emit_final(current[0], "consensus_finished")
+        return True
+
+    def emit_final(generation, event):
+        identity = generation.input_id
+        finalized[identity] = generation.input_transcription
+        while len(finalized) > 128:
+            finalized.popitem(last=False)
+        LOGGER.info("Gemini input boundary | event=%s input=%s", event, identity)
+        session.emit(
+            "input_audio_transcription_completed",
+            llm.InputTranscriptionCompleted(
+                item_id=identity,
+                transcript=generation.input_transcription,
+                is_final=True,
+                turn_started_at=generation._created_timestamp,
+            ),
+        )
+
+    session._jarvis_input_boundary = (pending, finish)
 
     @wraps(original)
     def content(message):
@@ -81,21 +144,6 @@ def _attach(session):
             or generation.input_id in finalized
         ):
             return
-        identity = generation.input_id
-        finalized[identity] = generation.input_transcription
-        while len(finalized) > 128:
-            finalized.popitem(last=False)
-        LOGGER.info(
-            "Gemini input boundary | event=provider_finished input=%s", identity
-        )
-        session.emit(
-            "input_audio_transcription_completed",
-            llm.InputTranscriptionCompleted(
-                item_id=identity,
-                transcript=generation.input_transcription,
-                is_final=True,
-                turn_started_at=generation._created_timestamp,
-            ),
-        )
+        emit_final(generation, "provider_finished")
 
     session._handle_server_content = content

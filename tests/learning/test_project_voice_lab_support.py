@@ -1,11 +1,111 @@
 """Voice lab support: usage measurement and isolation of the lab runtime."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from jarvis.config import JarvisConfig
 from jarvis.conversation import ConversationRole, ConversationSession
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["baseline", "no_personal", "no_speaker", "no_diagnostics", "qualification"]
+)
+async def test_parallel_input_refuses_modes_without_enforced_isolation(tmp_path, mode):
+    from jarvis.voice.project_voice_lab import run_voice_lab
+
+    config = replace(
+        JarvisConfig(ai_provider="gemini"), speaker_evidence_enforcement=True
+    )
+    args = {
+        "baseline": False,
+        "personal": True,
+        "diagnostics": object(),
+        "parallel_input": True,
+    }
+    if mode == "baseline":
+        args["baseline"] = True
+    if mode == "no_personal":
+        args["personal"] = False
+    if mode == "no_speaker":
+        config = replace(config, speaker_evidence_enforcement=False)
+    if mode == "no_diagnostics":
+        args["diagnostics"] = None
+    if mode == "qualification":
+        args["qualification"] = True
+    with pytest.raises(ValueError):
+        await run_voice_lab(config, tmp_path, **args)
+
+
+@pytest.mark.asyncio
+async def test_parallel_input_is_explicitly_wired_and_closed_without_expanding_tools(
+    tmp_path, monkeypatch
+):
+    import asyncio
+
+    from livekit import rtc
+
+    from jarvis.voice.project_voice_lab import lab_tool_allowlist, run_voice_lab
+
+    created, observed, closed = [], [], []
+
+    class Transcriber:
+        async def __call__(self, wav, latin):
+            raise AssertionError("No inference without speech")
+
+        async def aclose(self):
+            closed.append(True)
+
+    def create(config, audit):
+        created.append(True)
+        return Transcriber()
+
+    monkeypatch.setattr(
+        "jarvis.voice.livekit_session.create_free_input_transcriber", create
+    )
+
+    class Diagnostics:
+        def audio_tap(self, bridge):
+            return lambda frame, at: observed.append(at)
+
+        async def aclose(self):
+            pass
+
+    def builder(config, **kwargs):
+        assert kwargs["tool_allowlist"] == lab_tool_allowlist(
+            baseline=False, personal=True
+        )
+        assert kwargs["automatic_learning"] is False
+
+        class Runtime:
+            async def run(self):
+                closers = []
+                bridge = SimpleNamespace(
+                    livekit_session=rtc.EventEmitter(),
+                    add_close_observer=closers.append,
+                    conversation=SimpleNamespace(user_activity_epoch=0),
+                )
+                tap = kwargs["session_audio_tap"](bridge)
+                tap(rtc.AudioFrame(b"\x00\x00" * 480, 48000, 1, 480), 1.0)
+                for close in closers:
+                    close()
+                await asyncio.sleep(0)
+
+        return Runtime()
+
+    await run_voice_lab(
+        replace(JarvisConfig(ai_provider="gemini"), speaker_evidence_enforcement=True),
+        tmp_path,
+        baseline=False,
+        personal=True,
+        diagnostics=Diagnostics(),
+        parallel_input=True,
+        runtime_builder=builder,
+    )
+    assert created == [True] and observed == [1.0] and closed == [True]
 
 
 class _FakeSession:

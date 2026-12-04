@@ -201,6 +201,7 @@ async def run_voice_lab(
     qualification: bool = False,
     personal: bool = False,
     learning: bool = False,
+    parallel_input: bool = False,
 ):
     """``learning`` (only with ``personal``) keeps production's automatic
     personal learning on, writing to this lab's memory only.
@@ -227,6 +228,61 @@ async def run_voice_lab(
         raise ValueError("qualification needs project memory and diagnostics")
     if learning and not personal:
         raise ValueError("automatic learning needs saved personal context")
+    if parallel_input and (
+        baseline
+        or not personal
+        or diagnostics is None
+        or qualification
+        or config.ai_provider != "gemini"
+        or not config.speaker_evidence_enforcement
+        or config.gemini_fallback.enabled
+    ):
+        raise ValueError(
+            "Parallel input needs the restricted diagnostic Gemini speaker-evidence lab"
+        )
+    transcriber = None
+    input_finalizers = set()
+    input_cleanup = set()
+    if parallel_input:
+        import json
+
+        from jarvis.voice.livekit_session import create_free_input_transcriber
+
+        def record_input_usage(record):
+            with (lab / "voice-input-usage.jsonl").open(
+                "a", encoding="utf-8"
+            ) as stream:
+                stream.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def audio_tap(bridge):
+        nonlocal transcriber
+        tap = diagnostics.audio_tap(bridge) if diagnostics is not None else None
+        if not parallel_input:
+            return tap
+        if transcriber is None:
+            transcriber = create_free_input_transcriber(config, record_input_usage)
+        import asyncio
+
+        from jarvis.voice.parallel_input_finalizer import ParallelInputFinalizer
+
+        finalizer = ParallelInputFinalizer(bridge, transcriber)
+        input_finalizers.add(finalizer)
+
+        def close_input():
+            input_finalizers.discard(finalizer)
+            task = asyncio.create_task(finalizer.aclose())
+            input_cleanup.add(task)
+            task.add_done_callback(input_cleanup.discard)
+
+        bridge.add_close_observer(close_input)
+
+        def observe(frame, observed_at):
+            if tap is not None:
+                tap(frame, observed_at)
+            finalizer.observe_frame(frame, observed_at)
+
+        return observe
+
     # Qualification exposes the normal tool set (Hands, research, canonical
     # memory), as the production flag would; the isolated profile is kept.
     allowlist = (
@@ -267,14 +323,25 @@ async def run_voice_lab(
         **({} if allowlist is None else {"tool_allowlist": allowlist}),
         **({} if baseline else {"project_memory_factory": memory_factory}),
         **(
-            {"session_audio_tap": diagnostics.audio_tap}
-            if diagnostics is not None
+            {
+                "session_audio_tap": audio_tap
+                if parallel_input
+                else diagnostics.audio_tap
+            }
+            if diagnostics is not None or parallel_input
             else {}
         ),
     )
     try:
         await runtime.run()
     finally:
+        if transcriber is not None:
+            import asyncio
+
+            await asyncio.gather(*(f.aclose() for f in tuple(input_finalizers)))
+            if input_cleanup:
+                await asyncio.gather(*tuple(input_cleanup), return_exceptions=True)
+            await transcriber.aclose()
         if diagnostics is not None:
             await diagnostics.aclose()
     return runtime
@@ -321,6 +388,12 @@ def main():
         action="store_true",
         help="Lab only: keep DPAPI-sealed utterance audio and per-turn records "
         "in this lab (7-day / 5-run retention).",
+    )
+    parser.add_argument(
+        "--parallel-input",
+        action="store_true",
+        help="Opt-in restricted speaker-evidence lab: one bounded Free Flash-Lite "
+        "transcription per question for exact pending-transcript consensus. No Paid fallback.",
     )
     parser.add_argument(
         "--personal-context",
@@ -512,6 +585,7 @@ def main():
                     qualification=args.qualification,
                     personal=args.personal_context,
                     learning=args.personal_learning,
+                    parallel_input=args.parallel_input,
                 )
             )
             if diagnostics is not None:

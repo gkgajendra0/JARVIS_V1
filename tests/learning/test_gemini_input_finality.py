@@ -8,7 +8,7 @@ from google.genai import types
 from livekit.plugins.google.realtime import realtime_api
 
 from jarvis.config import JarvisConfig
-from jarvis.voice.gemini_input_finality import enable_input_finality
+from jarvis.voice.gemini_input_finality import enable_input_finality, transcript_key
 from jarvis.voice.livekit_session import _create_realtime_model
 
 
@@ -17,6 +17,20 @@ def test_alternate_session_keeps_its_existing_finality_contract():
     model = SimpleNamespace(session=lambda **kwargs: native)
     assert enable_input_finality(model).session() is native
     assert vars(native) == {}
+
+
+def test_consensus_preserves_numbers_negation_word_boundaries_and_hindi_marks():
+    for first, second in (
+        ("save 1.5", "save 15"),
+        ("save .5 mg", "save 5 mg"),
+        ("save ,5 mg", "save 5 mg"),
+        ("save -5", "save 5"),
+        ("no save", "nosave"),
+        ("करना", "करन"),
+        ("don't save", "do save"),
+    ):
+        assert transcript_key(first) != transcript_key(second)
+    assert transcript_key("Which city?") == transcript_key("which city.")
 
 
 @pytest.fixture
@@ -144,5 +158,80 @@ async def test_empty_final_does_not_invent_a_request(model):
             )
         )
         assert events == []
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_complete_matching_parallel_transcript_can_finalize_pending_input(model):
+    rt = model.session()
+    events = []
+    rt.on("input_audio_transcription_completed", events.append)
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text="वहां कौन सी जगह अच्छी है?")
+            )
+        )
+        pending, finish = model._jarvis_input_boundary
+        token = pending()
+        assert finish(token, "वहां कौन सी जगह अच्छी है।")
+        assert events[-1].is_final
+        assert not rt._current_generation._done
+        assert not rt._current_generation.audio_ch.closed
+        assert not finish(token, token[2])
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text=" लेकिन होटल नहीं", finished=True
+                )
+            )
+        )
+        assert events[-1].item_id != token[1]
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_parallel_completion_rejects_changed_request_or_negation(model):
+    rt = model.session()
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text="Save my city")
+            )
+        )
+        pending, finish = model._jarvis_input_boundary
+        token = pending()
+        assert not finish(token, "Do not save my city")
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text=" tomorrow")
+            )
+        )
+        assert not finish(token, "Save my city")
+        rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+        assert not finish(token, "Save my city tomorrow")
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_native_final_is_not_pending_for_parallel_request(model):
+    rt = model.session()
+    try:
+        rt._start_new_generation()
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text="Which places?", finished=True
+                )
+            )
+        )
+        pending, _ = model._jarvis_input_boundary
+        assert not rt._current_generation._done
+        assert pending() is None
     finally:
         await rt.aclose()

@@ -16,6 +16,62 @@ from jarvis.voice.speaker_turn_evidence import SpeakerTurnEvidenceBook
 lab = project_lab
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speaker", [OWNER, OTHER])
+async def test_parallel_final_transcript_runs_through_real_owner_and_output_gates(
+    follow_up, speaker
+):
+    from livekit import rtc
+
+    from jarvis.voice.parallel_input_finalizer import ParallelInputFinalizer
+
+    wake = follow_up
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def transcribe(wav, latin):
+        assert wav.startswith(b"RIFF")
+        started.set()
+        await release.wait()
+        return "Which places can I visit?"
+
+    finalizer = ParallelInputFinalizer(wake.bridge, transcribe, quiet_seconds=0.03)
+
+    async def frames():
+        while True:
+            finalizer.observe_frame(
+                rtc.AudioFrame(b"\x01\x00" * 480, 48000, 1, 480), time.monotonic()
+            )
+            await asyncio.sleep(0.01)
+
+    pump = asyncio.create_task(frames())
+    try:
+        await wake.say(speaker, 2)
+        before = time.monotonic()
+        wake.gemini_answers("Which places can I visit?", "Kathmandu and Pokhara.")
+        assert await _until(started.is_set, 2), {
+            "group": finalizer._group,
+            "epoch": wake.conversation.user_activity_epoch,
+            "binding": wake.bridge.user_turn_activity(),
+            "closed": finalizer._closed,
+            "frames": len(finalizer._frames),
+            "boundary": finalizer._boundary(),
+            "closing": getattr(wake.session, "_jarvis_private_wake_closing", False),
+        }
+        assert wake.heard_since(before) == 0
+        release.set()
+        if speaker == OWNER:
+            assert await _until(lambda: wake.heard_since(before) > 0, 3)
+            assert wake.runtime._project_turns.metrics.repairs == 0
+            assert not wake.rt._current_generation._done
+        else:
+            assert await _until(lambda: wake.ended, 3)
+            assert wake.heard_since(before) == 0
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+        await finalizer.aclose()
+
+
 @pytest_asyncio.fixture
 async def follow_up(lab, learning, monkeypatch, request):
     voice = await lab.runtime()

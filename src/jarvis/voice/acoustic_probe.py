@@ -1,0 +1,293 @@
+"""User-operated, offline acoustic evidence collection; never a voice policy.
+
+Observe the existing native APM and actual render callbacks without filtering
+or reclassifying audio. No cloud client, memory database or wake runtime opens.
+Raw/processed microphone and render PCM are bounded and DPAPI sealed locally.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import io
+import json
+import os
+import time
+import wave
+from pathlib import Path
+
+import numpy as np
+from livekit import rtc
+
+from jarvis.voice.audio import LocalAudioRuntime
+from jarvis.voice.media_devices_audio import MediaDevicesAudioOutput
+
+PURPOSE = "jarvis-acoustic-probe-v1"
+RATE = 48000
+
+
+class ApmTrace:
+    """Observe successes AND exceptions normally swallowed by MediaDevices.
+
+    Callback work is bounded to copying one 10 ms frame; no logging, disk I/O
+    or DSP runs on the PortAudio threads. Read results after both devices close.
+    """
+
+    def __init__(self, *, max_frames=2000):
+        if not 1 <= max_frames <= 3000:
+            raise ValueError("max_frames must be between 1 and 3000")
+        self.max_frames = max_frames
+        self.frames = {name: [] for name in ("raw", "processed", "render")}
+        self.calls = dict.fromkeys(("capture", "render", "delay"), 0)
+        self.errors = dict.fromkeys(self.calls, 0)
+        self.delays = []
+        self.truncated = False
+        self._apm = None
+        self._originals = {}
+
+    def _record(self, kind, frame, observed_at):
+        entries = self.frames[kind]
+        if len(entries) >= self.max_frames:
+            self.truncated = True
+            return
+        if frame.sample_rate != RATE or frame.num_channels != 1:
+            raise ValueError("Probe requires mono 48 kHz PCM")
+        entries.append((observed_at, bytes(frame.data)))
+
+    def install(self, apm):
+        if self._apm is not None:
+            raise RuntimeError("APM trace already installed")
+        self._originals = {
+            name: getattr(apm, name)
+            for name in (
+                "process_stream",
+                "process_reverse_stream",
+                "set_stream_delay_ms",
+            )
+        }
+        self._apm = apm
+
+        def capture(frame):
+            observed_at = time.monotonic()
+            self.calls["capture"] += 1
+            self._record("raw", frame, observed_at)
+            try:
+                result = self._originals["process_stream"](frame)
+            except Exception:
+                self.errors["capture"] += 1
+                raise
+            self._record("processed", frame, observed_at)
+            return result
+
+        def render(frame):
+            self.calls["render"] += 1
+            self._record("render", frame, time.monotonic())
+            try:
+                return self._originals["process_reverse_stream"](frame)
+            except Exception:
+                self.errors["render"] += 1
+                raise
+
+        def delay(value):
+            self.calls["delay"] += 1
+            if len(self.delays) < self.max_frames:
+                self.delays.append(value)
+            try:
+                return self._originals["set_stream_delay_ms"](value)
+            except Exception:
+                self.errors["delay"] += 1
+                raise
+
+        try:
+            apm.process_stream = capture
+            apm.process_reverse_stream = render
+            apm.set_stream_delay_ms = delay
+        except Exception:
+            self.restore()
+            raise
+
+    def restore(self):
+        if self._apm is not None:
+            for name, original in self._originals.items():
+                setattr(self._apm, name, original)
+            self._apm = None
+
+    def summary(self):
+        levels = {}
+        for name, entries in self.frames.items():
+            pcm = np.frombuffer(b"".join(data for _, data in entries), np.int16)
+            energy = float(np.mean(pcm.astype(np.float64) ** 2)) if pcm.size else 0
+            levels[name] = {
+                "frames": len(entries),
+                "seconds": pcm.size / RATE,
+                "rms_dbfs": 10 * np.log10(energy / 32768**2) if energy else None,
+            }
+        return {
+            "calls": dict(self.calls),
+            "errors": dict(self.errors),
+            "delay_ms": {
+                "min": min(self.delays, default=None),
+                "max": max(self.delays, default=None),
+            },
+            "truncated": self.truncated,
+            "levels": levels,
+            "render_match": render_match(self.frames),
+            "verdict": "measurements_only_not_acceptance",
+        }
+
+
+def render_match(frames):
+    """Report acoustic similarity, never use it as an identity or mute policy."""
+    result = {}
+    far = frames["render"]
+    if not far:
+        return result
+    reference = np.frombuffer(b"".join(data for _, data in far), np.int16)[::6]
+    reference = reference.astype(np.float64)
+    reference -= reference.mean()
+    for kind in ("raw", "processed"):
+        entries = frames[kind]
+        if not entries:
+            continue
+        capture = np.frombuffer(b"".join(data for _, data in entries), np.int16)[::6]
+        capture = capture.astype(np.float64)
+        capture -= capture.mean()
+        energy = np.linalg.norm(capture) * np.linalg.norm(reference)
+        if energy == 0:
+            continue
+        size = 1 << (capture.size + reference.size - 1).bit_length()
+        correlation = np.fft.irfft(
+            np.fft.rfft(capture, size) * np.conj(np.fft.rfft(reference, size)),
+            size,
+        )
+        offsets = np.arange(-8000, 8001)
+        elapsed_offset = entries[0][0] - far[0][0]
+        allowed = np.abs(offsets / 8000 + elapsed_offset) <= 1
+        offsets = offsets[allowed]
+        if not offsets.size:
+            continue
+        values = np.abs(correlation[offsets % size])
+        index = int(np.argmax(values))
+        result[kind] = {
+            "normalized_peak": float(values[index] / energy),
+            "lag_ms": float((offsets[index] / 8000 + elapsed_offset) * 1000),
+        }
+    return result
+
+
+def probe_signal():
+    """A quiet, reproducible, speech-band signal with two-second silent edges."""
+    t = np.arange(10 * RATE, dtype=np.float64) / RATE
+    phase = 2 * np.pi * (180 * t + 0.5 * 270 * t**2)
+    signal = sum(np.sin(k * phase + k / 7) / k for k in range(1, 5))
+    envelope = (0.5 + 0.5 * np.sin(2 * np.pi * 3.7 * t)) ** 2
+    signal *= envelope
+    signal *= np.minimum(t / 0.15, 1) * np.minimum((10 - t) / 0.15, 1)
+    signal *= 2500 / max(1, np.max(np.abs(signal)))
+    return np.concatenate((np.zeros(2 * RATE), signal, np.zeros(2 * RATE))).astype(
+        np.int16
+    )
+
+
+def seal_trace(directory, trace, protector):
+    for name, entries in trace.frames.items():
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(RATE)
+            for _, pcm in entries:
+                wav.writeframes(pcm)
+        (directory / (name + ".wav.sealed")).write_bytes(
+            protector.seal(buffer.getvalue(), purpose=PURPOSE)
+        )
+    timing = {
+        "frames": {k: [t for t, _ in v] for k, v in trace.frames.items()},
+        "delay_ms": trace.delays,
+    }
+    (directory / "timing.json.sealed").write_bytes(
+        protector.seal(json.dumps(timing).encode(), purpose=PURPOSE)
+    )
+
+
+async def collect(input_device, output_device, directory, protector):
+    devices = rtc.MediaDevices(
+        input_sample_rate=RATE,
+        output_sample_rate=RATE,
+        num_channels=1,
+        blocksize=480,
+    )
+    inputs = LocalAudioRuntime._attach_host_api_names(devices.list_input_devices())
+    outputs = LocalAudioRuntime._attach_host_api_names(devices.list_output_devices())
+    near = LocalAudioRuntime._resolve_device(inputs, input_device, kind="input")
+    far = LocalAudioRuntime._resolve_device(outputs, output_device, kind="output")
+    from jarvis.voice.media_devices_audio import MediaDevicesConversationRuntime
+
+    MediaDevicesConversationRuntime._require_48k_output(far)
+    # Same flags, sample rate and callback size as the production audio loop.
+    capture = devices.open_input(
+        input_device=near,
+        queue_capacity=500,
+        enable_aec=True,
+        noise_suppression=True,
+        high_pass_filter=True,
+        auto_gain_control=True,
+    )
+    trace = ApmTrace()
+    output = MediaDevicesAudioOutput(devices, output_device=far)
+    try:
+        if capture.apm is None:
+            raise RuntimeError("AEC processor unavailable")
+        trace.install(capture.apm)
+        await output.start()
+        samples = probe_signal()
+        deadline = asyncio.get_running_loop().time()
+        for start in range(0, samples.size, 480):
+            await output.capture_frame(
+                rtc.AudioFrame(samples[start : start + 480].tobytes(), RATE, 1, 480)
+            )
+            # Real-time pacing avoids stuffing the hidden OutputPlayer buffer.
+            deadline += 0.01
+            await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+        output.flush()
+        await asyncio.sleep(2)
+    finally:
+        try:
+            await output.aclose()
+        finally:
+            try:
+                await capture.aclose()
+                await capture.source.aclose()
+            finally:
+                trace.restore()
+                seal_trace(directory, trace, protector)
+                (directory / "summary.json").write_text(
+                    json.dumps(trace.summary(), indent=2), encoding="utf-8"
+                )
+    print(json.dumps(trace.summary(), indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-device", required=True)
+    parser.add_argument("--output-device", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("Windows DPAPI is required")
+    from jarvis.security.dpapi import WindowsDpapiKeyProtector
+
+    directory = args.output_dir.resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    print("Offline acoustic probe. No cloud calls. Stay silent for about 20 seconds.")
+    print("A quiet test signal will play through the selected conversation output.")
+    print(f"Locally sealed evidence: {directory}")
+    asyncio.run(
+        collect(
+            args.input_device, args.output_device, directory, WindowsDpapiKeyProtector()
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
