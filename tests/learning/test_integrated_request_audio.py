@@ -75,3 +75,50 @@ def test_late_native_input_cannot_rebind_a_retired_identity():
     book.open(2)
     assert not book.bind_input(2, "old")
     assert book.epoch_for_input("old") is None
+
+
+@pytest.mark.parametrize("identity", [None, "", " ", 0])
+def test_missing_native_identity_never_matches_unbound_audio(identity):
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    assert book.epoch_for_input(identity) is None
+    assert book.settle(input_id=identity) == (True, None)
+    assert not book.bind_input(1, identity)
+
+
+def test_provider_generation_cannot_create_request_without_onset():
+    clock, capture, book = environment()
+    feed(capture, clock, 1000, 2)
+    book.open(1)
+    assert not book.bind_input(1, "unsolicited")
+    assert book.pending_epochs() == ()
+    book.onset(2, at=clock[0] + .3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    assert book.bind_input(2, "real")
+    assert book.settle(input_id="real")[1] is not None
+    book.open(2)
+    assert not book.bind_input(2, "continuation")
+
+
+def test_unbound_multi_segment_request_is_not_authorized_by_last_speaker():
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 9000, 2)
+    book.speech_ended()
+    book.onset(2, at=clock[0]+.3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    book.open(2)
+    assert not book.bind_input(2, "combined")
+    assert book.settle(input_id="combined") == (True, None)
+
+
+def test_rolled_out_prefix_is_not_certified():
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 1000, 16)
+    book.speech_ended()
+    assert not book.bind_input(1, "truncated")

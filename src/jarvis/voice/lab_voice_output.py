@@ -10,7 +10,7 @@ import asyncio
 
 from livekit import rtc
 
-from jarvis.voice.audio import DEVICE_SAMPLE_RATE, FRAME_SAMPLES, LocalAudioOutput
+from jarvis.voice.audio import LocalAudioOutput
 
 
 class LabVoiceOutput(LocalAudioOutput):
@@ -18,12 +18,14 @@ class LabVoiceOutput(LocalAudioOutput):
         if not .01 <= max_buffer_seconds <= 30:
             raise ValueError("lab output buffer must be between .01 and 30 seconds")
         super().__init__(**kwargs)
-        self._limit = round(max_buffer_seconds * DEVICE_SAMPLE_RATE) * 2
+        self._limit = round(max_buffer_seconds * self.physical_sample_rate) * 2
         self._drained = asyncio.Event()
         self._generation = 0
         self.started_segment_sequence = 0
 
     async def capture_frame(self, frame):
+        if frame.num_channels != 1:
+            raise ValueError("lab output requires mono audio")
         generation = self._generation
         # Chunk before resampling so an unusually large provider frame cannot
         # exceed the bound. LocalAudioOutput retains its canonical resampler.
@@ -36,7 +38,7 @@ class LabVoiceOutput(LocalAudioOutput):
                     return
                 self._drained.clear()
                 with self._lock:
-                    room = len(self._buffer) + FRAME_SAMPLES * 2 <= self._limit
+                    room = len(self._buffer) + self._physical_frame_samples * 2 <= self._limit
                 if room:
                     break
                 await self._drained.wait()  # callback progress, never a guessed sleep
@@ -57,6 +59,10 @@ class LabVoiceOutput(LocalAudioOutput):
 
     def clear_buffer(self):
         self._generation += 1
+        # Discard forward resampler history as well as queued PCM. Keep the
+        # reverse/render reference continuous across the cancellation.
+        self._resampler = None
+        self._resampler_input_rate = None
         super().clear_buffer()
         self._drained.set()
 

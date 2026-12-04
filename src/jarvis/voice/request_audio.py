@@ -72,6 +72,7 @@ class _Request:
     expect_until: float | None = None  # unanswered: reply expected until then
     completed: bool = False  # provider turn ended; final input follows synchronously
     input_id: str | None = None
+    ambiguous: bool = False  # multiple unbound acoustic segments; do not guess ownership
 
 
 def _trim(audio: SpeakerTurnAudio | None, start, end) -> SpeakerTurnAudio | None:
@@ -154,22 +155,26 @@ class RequestAudioBook:
 
     def bind_input(self, epoch: int, input_id: str) -> bool:
         """Native input identity is immutable, including after settlement."""
-        if not input_id or input_id in self._retired_inputs or self._binding_lost:
+        if (self._closed or not isinstance(input_id, str) or not input_id.strip()
+                or input_id in self._retired_inputs or self._binding_lost):
             return False
         existing = self.epoch_for_input(input_id)
         if existing is not None:
             return existing == epoch
         request = self._requests.get(epoch)
-        if request is None or request.input_id not in (None, input_id):
+        if (request is None or request.ambiguous
+                or request.input_id not in (None, input_id)):
             return False
         request.input_id = input_id
         request.answered = True
         return True
 
     def epoch_for_input(self, input_id: str) -> int | None:
-        if self._closed or self._binding_lost:
+        if (self._closed or self._binding_lost or not isinstance(input_id, str)
+                or not input_id.strip() or input_id in self._retired_inputs):
             return None
-        return next((e for e, r in self._requests.items() if r.input_id == input_id), None)
+        return next((e for e, r in self._requests.items()
+                     if r.input_id == input_id and not r.ambiguous), None)
 
     def audio_for_input(self, input_id: str) -> SpeakerTurnAudio | None:
         epoch = self.epoch_for_input(input_id)
@@ -188,6 +193,10 @@ class RequestAudioBook:
         for old_epoch in [e for e, r in self._requests.items() if r.completed]:
             self.drop(old_epoch)
         kept = self._requests.get(epoch)
+        if self.frozen:
+            # Only a local onset may create a request in this mode. A provider
+            # generation (including a tool continuation) cannot invent one.
+            return
         if kept is not None:
             kept.answered = True
             if kept.end is None:
@@ -219,6 +228,22 @@ class RequestAudioBook:
         at = self._clock() if at is None else at
         cut = at - ONSET_MARGIN_SECONDS
         self._speech_epoch = epoch
+        if self.frozen and any(
+            not r.answered and r.epoch != epoch for r in self._requests.values()
+        ):
+            # Gemini may combine speech across VAD pauses. Until we can prove
+            # ownership of every segment, never authorize the combined text
+            # using only the last segment's biometric evidence.
+            for r in self._requests.values():
+                if not r.answered:
+                    r.ambiguous = True
+            self._requests[epoch] = _Request(
+                epoch=epoch, start=max(cut, self._floor or 0),
+                answered=False, ambiguous=True,
+            )
+            self._bound()
+            LOGGER.warning("Lab request rejected | reason=ambiguous_unbound_segments")
+            return
         if not self._requests:
             if self.frozen:
                 self._requests[epoch] = _Request(
@@ -362,15 +387,37 @@ class RequestAudioBook:
     # --- internals ---------------------------------------------------------
 
     def _refresh(self, request: _Request, *, until: float | None = None) -> None:
-        if self.frozen and request.end is not None:
+        if self.frozen and (request.end is not None or request.ambiguous):
             return
         try:
             fresh = self._capture.snapshot_recent_audio(clear=False)
         except Exception:
             LOGGER.exception("Request audio snapshot failed")
             return
+        if self.frozen and fresh is not None:
+            kept = request.audio
+            # These are detectable loss conditions, not a claim that callback
+            # arrival timestamps prove uninterrupted ADC sampling.
+            if (kept is not None and (
+                fresh.sample_rate != kept.sample_rate
+                or (fresh.start_monotonic is not None
+                    and kept.end_monotonic is not None
+                    and fresh.start_monotonic > kept.end_monotonic + 1 / fresh.sample_rate)
+            )) or (kept is None and request.start is not None
+                and fresh.start_monotonic is not None
+                and fresh.start_monotonic > request.start + 1 / fresh.sample_rate
+                and fresh.duration_seconds >= self._capture.max_turn_seconds):
+                request.ambiguous = True
+                request.audio = None
+                LOGGER.warning("Lab request rejected | reason=audio_boundary_lost")
+                return
         fresh = _trim(fresh, request.start, until)
-        request.audio = _cap(_trim(_merge(request.audio, fresh), request.start, until))
+        merged = _trim(_merge(request.audio, fresh), request.start, until)
+        if self.frozen and merged is not None and merged.duration_seconds > MAX_REQUEST_SECONDS:
+            request.ambiguous = True
+            request.audio = None
+            return
+        request.audio = _cap(merged)
 
     def _advance_floor(self, request: _Request) -> None:
         end = request.end

@@ -1095,9 +1095,10 @@ class VoiceRuntimeController:
         def submit_shadow_turn(conversation_turn_id: str | None = None, input_id=None) -> None:
             if turn_capture is None:
                 return
-            if conversation_turn_id in shadow_submitted:
-                return
-            shadow_submitted.add(conversation_turn_id)
+            if getattr(session, "_jarvis_integrated_lab", False):
+                if conversation_turn_id is None or conversation_turn_id in shadow_submitted:
+                    return
+                shadow_submitted.add(conversation_turn_id)
             # The transcript of a request Gemini already answered arrives only
             # with turn_complete, possibly after its speech left the rolling
             # capture: score that request's own kept audio.
@@ -1149,7 +1150,12 @@ class VoiceRuntimeController:
             bridge.user_turn_activity_for_input = request_audio.epoch_for_input
 
             def verify_accepted(turn):
-                if turn.role is ConversationRole.USER:
+                nonlocal has_user_turn
+                if turn.role is ConversationRole.USER and not exit_in_progress:
+                    note_owner_activity()
+                    has_user_turn = True
+                    self._note_committed_user_turn()
+                    self._cancel_timeout()
                     submit_shadow_turn(turn.turn_id, turn.external_item_id)
 
             bridge.add_accepted_turn_observer(verify_accepted)
@@ -1361,6 +1367,8 @@ class VoiceRuntimeController:
             if exit_in_progress:
                 LOGGER.info("Late user turn ignored during standby transition")
                 return
+            if getattr(session, "_jarvis_integrated_lab", False):
+                return  # only canonical accepted-turn observer may submit lab PCM
             note_owner_activity()
             has_user_turn = True
             self._note_committed_user_turn()

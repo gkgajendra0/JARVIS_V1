@@ -65,3 +65,25 @@ async def test_completion_follows_consumed_samples_including_pause():
     play(output)
     assert len(completed) == 1
     assert completed[0].playback_position == .01
+
+
+@pytest.mark.asyncio
+async def test_cancel_discards_forward_resampler_state_only():
+    output = LabVoiceOutput(output_device=None)
+    output._resampler = object()
+    output._resampler_input_rate = 24000
+    output._reverse_resampler = object()
+    reference = output._reverse_resampler
+    output.clear_buffer()
+    assert output._resampler is None
+    assert output._resampler_input_rate is None
+    assert output._reverse_resampler is reference
+
+
+@pytest.mark.asyncio
+async def test_stereo_frame_is_rejected_before_queueing():
+    output = LabVoiceOutput(output_device=None)
+    stereo = rtc.AudioFrame(bytes(1920), 48000, 2, 480)
+    with pytest.raises(ValueError, match="mono"):
+        await output.capture_frame(stereo)
+    assert np.all(play(output) == 0)
