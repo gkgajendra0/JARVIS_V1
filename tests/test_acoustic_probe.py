@@ -107,6 +107,64 @@ def test_probe_signal_is_bounded_and_has_silent_edges():
     assert 100 < np.max(np.abs(signal.astype(np.int32))) < 5000
 
 
+def test_conversation_probe_has_broadband_render_and_a_silent_owner_window():
+    signal = probe_signal(conversation=True)
+    assert signal.size == 20 * 48000
+    assert not np.any(signal[: 2 * 48000])
+    assert not np.any(signal[12 * 48000 :])
+    assert 15000 <= np.max(np.abs(signal.astype(np.int32))) <= 20000
+    spectrum = np.abs(np.fft.rfft(signal[3 * 48000 : 4 * 48000])) ** 2
+    assert (
+        sum(
+            spectrum[lo:hi].sum() > 0.01 * spectrum.sum()
+            for lo, hi in ((200, 800), (800, 1500), (1500, 2500), (2500, 3400))
+        )
+        == 4
+    )
+
+
+def test_phase_metrics_do_not_mix_owner_speech_with_echo_only_audio():
+    trace = ApmTrace(max_frames=2)
+    trace.frames = {
+        k: [(1.0, bytes(frame(20).data)), (10.0, bytes(frame(200).data))]
+        for k in ("raw", "processed", "render")
+    }
+    trace.phases = {"echo_only": (0, 2), "near_only": (9, 11)}
+    result = trace.summary()
+    assert result["phases"]["echo_only"]["levels"]["raw"]["frames"] == 1
+    assert (
+        result["phases"]["near_only"]["levels"]["raw"]["rms_dbfs"]
+        > result["phases"]["echo_only"]["levels"]["raw"]["rms_dbfs"]
+    )
+
+
+def test_conversation_excitation_supports_native_echo_cancellation_at_long_delay():
+    far = probe_signal(conversation=True)[: 12 * 48000]
+    rng = np.random.default_rng(8)
+    delayed = np.concatenate((np.zeros(350 * 48), far))[: far.size]
+    near = (delayed * 0.2 + rng.normal(0, 3, far.size)).astype(np.int16)
+    powers = []
+    for enabled in (False, True):
+        apm = rtc.AudioProcessingModule(
+            echo_cancellation=enabled,
+            noise_suppression=True,
+            high_pass_filter=True,
+            auto_gain_control=True,
+        )
+        output = []
+        for start in range(0, far.size, 480):
+            reverse = rtc.AudioFrame(far[start : start + 480].tobytes(), 48000, 1, 480)
+            capture = rtc.AudioFrame(near[start : start + 480].tobytes(), 48000, 1, 480)
+            apm.process_reverse_stream(reverse)
+            if enabled:
+                apm.set_stream_delay_ms(350)
+            apm.process_stream(capture)
+            output.append(np.frombuffer(capture.data, np.int16).copy())
+        settled = np.concatenate(output)[5 * 48000 : 10 * 48000].astype(np.float64)
+        powers.append(np.mean(settled**2))
+    assert 10 * np.log10(powers[0] / powers[1]) > 20
+
+
 def test_real_apm_trace_uses_the_original_native_processor():
     apm = rtc.AudioProcessingModule(echo_cancellation=True)
     trace = ApmTrace(max_frames=2)
@@ -144,8 +202,9 @@ def test_render_match_reports_known_echo_without_filtering_double_talk():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("output_failure", [False, True])
+@pytest.mark.parametrize("conversation_check", [False, True])
 async def test_collection_uses_shared_apm_and_closes_on_success_or_failure(
-    tmp_path, monkeypatch, output_failure
+    tmp_path, monkeypatch, output_failure, conversation_check
 ):
     closed = []
     calls = []
@@ -217,7 +276,12 @@ async def test_collection_uses_shared_apm_and_closes_on_success_or_failure(
 
     monkeypatch.setattr(acoustic_probe.rtc, "MediaDevices", Devices)
     monkeypatch.setattr(acoustic_probe, "MediaDevicesAudioOutput", Output)
-    monkeypatch.setattr(acoustic_probe, "probe_signal", lambda: np.ones(960, np.int16))
+
+    def signal(**kwargs):
+        assert kwargs == ({"conversation": True} if conversation_check else {})
+        return np.ones(960, np.int16)
+
+    monkeypatch.setattr(acoustic_probe, "probe_signal", signal)
     monkeypatch.setattr(acoustic_probe.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(
         acoustic_probe.LocalAudioRuntime, "_attach_host_api_names", lambda x: x
@@ -231,9 +295,21 @@ async def test_collection_uses_shared_apm_and_closes_on_success_or_failure(
     )
     if output_failure:
         with pytest.raises(RuntimeError, match="output unavailable"):
-            await acoustic_probe.collect("mic", "speaker", tmp_path, Protector())
+            await acoustic_probe.collect(
+                "mic",
+                "speaker",
+                tmp_path,
+                Protector(),
+                conversation_check=conversation_check,
+            )
     else:
-        await acoustic_probe.collect("mic", "speaker", tmp_path, Protector())
+        await acoustic_probe.collect(
+            "mic",
+            "speaker",
+            tmp_path,
+            Protector(),
+            conversation_check=conversation_check,
+        )
         assert calls == ["render", "delay", "capture"] * 2
     assert closed == ["output", "capture", "source"]
     assert apm.process_stream is original

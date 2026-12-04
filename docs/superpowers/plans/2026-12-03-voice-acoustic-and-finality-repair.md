@@ -25,7 +25,8 @@ never sent to another service.
 - [x] Run relevant regressions and lint; get independent review of any runtime
   change. Full offline suite: 5,799 passed, 20 skipped in 782.36 s. Focused
   suite: 125 passed, plus the additional positive lab-wiring regression.
-- [ ] Publish the review commit and CI link without waiting for hosted CI.
+- [x] Publish the review commit and CI link without waiting for hosted CI:
+  `ae703699df8d3249487866a40d47f0919c29b96e`.
 
 An acoustic probe that needs physical playback remains user-operated. Offline
 SDK tests and local ASR are distinct from a real-device acceptance result.
@@ -38,3 +39,14 @@ agreement, usage and isolation requirements. No local ASR is integrated.
 The acoustic defect remains open until the offline physical probe supplies
 render/capture/error evidence. This plan's publication step delivers a latency
 candidate and that probe; it does not certify an echo-cancellation correction.
+
+## Physical acoustic follow-up
+
+- [x] Analyze both quiet recordings after the owner's silence/audibility
+  confirmation. Replay raw/render through native APM without cloud/hardware.
+- [x] Reject an unsupported fixed-delay or gain-off correction: stream-delay
+  changes did not consistently improve cancellation; raw owner speech is missing.
+- [x] Add and test an explicit conversation-level broadband recording with
+  overlapping and post-playback speech prompts; preserve the default probe.
+- [ ] Collect that user-operated recording and qualify a correction against
+  actual echo residual, ordinary owner speech and genuine barge-in.

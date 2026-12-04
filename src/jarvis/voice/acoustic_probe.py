@@ -42,6 +42,7 @@ class ApmTrace:
         self.errors = dict.fromkeys(self.calls, 0)
         self.delays = []
         self.truncated = False
+        self.phases = {}
         self._apm = None
         self._originals = {}
 
@@ -122,7 +123,7 @@ class ApmTrace:
                 "seconds": pcm.size / RATE,
                 "rms_dbfs": 10 * np.log10(energy / 32768**2) if energy else None,
             }
-        return {
+        result = {
             "calls": dict(self.calls),
             "errors": dict(self.errors),
             "delay_ms": {
@@ -134,6 +135,20 @@ class ApmTrace:
             "render_match": render_match(self.frames),
             "verdict": "measurements_only_not_acceptance",
         }
+        if self.phases:
+            result["phases"] = {}
+            for name, (start, end) in self.phases.items():
+                phase = ApmTrace(max_frames=self.max_frames)
+                phase.frames = {
+                    kind: [(t, pcm) for t, pcm in entries if start <= t < end]
+                    for kind, entries in self.frames.items()
+                }
+                summary = phase.summary()
+                result["phases"][name] = {
+                    "levels": summary["levels"],
+                    "render_match": summary["render_match"],
+                }
+        return result
 
 
 def render_match(frames):
@@ -175,9 +190,23 @@ def render_match(frames):
     return result
 
 
-def probe_signal():
+def probe_signal(*, conversation=False):
     """A quiet, reproducible, speech-band signal with two-second silent edges."""
     t = np.arange(10 * RATE, dtype=np.float64) / RATE
+    if conversation:
+        # Persistent broadband excitation, unlike the quiet swept-tone probe.
+        # Peak remains below the retained real reply's 26,307 PCM peak.
+        rng = np.random.default_rng(426)
+        frequencies = np.fft.rfftfreq(t.size, 1 / RATE)
+        spectrum = np.fft.rfft(rng.normal(size=t.size))
+        spectrum[(frequencies < 150) | (frequencies > 3500)] = 0
+        signal = np.fft.irfft(spectrum, n=t.size)
+        signal *= 0.6 + 0.4 * np.sin(2 * np.pi * 2.7 * t) ** 2
+        signal *= np.minimum(t / 0.3, 1) * np.minimum((10 - t) / 0.3, 1)
+        signal *= 20000 / max(1, np.max(np.abs(signal)))
+        return np.concatenate((np.zeros(2 * RATE), signal, np.zeros(8 * RATE))).astype(
+            np.int16
+        )
     phase = 2 * np.pi * (180 * t + 0.5 * 270 * t**2)
     signal = sum(np.sin(k * phase + k / 7) / k for k in range(1, 5))
     envelope = (0.5 + 0.5 * np.sin(2 * np.pi * 3.7 * t)) ** 2
@@ -204,13 +233,16 @@ def seal_trace(directory, trace, protector):
     timing = {
         "frames": {k: [t for t, _ in v] for k, v in trace.frames.items()},
         "delay_ms": trace.delays,
+        "phases": trace.phases,
     }
     (directory / "timing.json.sealed").write_bytes(
         protector.seal(json.dumps(timing).encode(), purpose=PURPOSE)
     )
 
 
-async def collect(input_device, output_device, directory, protector):
+async def collect(
+    input_device, output_device, directory, protector, *, conversation_check=False
+):
     devices = rtc.MediaDevices(
         input_sample_rate=RATE,
         output_sample_rate=RATE,
@@ -233,16 +265,32 @@ async def collect(input_device, output_device, directory, protector):
         high_pass_filter=True,
         auto_gain_control=True,
     )
-    trace = ApmTrace()
+    trace = ApmTrace(max_frames=3000 if conversation_check else 2000)
     output = MediaDevicesAudioOutput(devices, output_device=far)
     try:
         if capture.apm is None:
             raise RuntimeError("AEC processor unavailable")
         trace.install(capture.apm)
         await output.start()
-        samples = probe_signal()
+        samples = (
+            probe_signal(conversation=True) if conversation_check else probe_signal()
+        )
         deadline = asyncio.get_running_loop().time()
+        if conversation_check:
+            trace.phases = {
+                "echo_only": (deadline + 4, deadline + 7),
+                "double_talk": (deadline + 8, deadline + 12),
+                "near_only": (deadline + 15, deadline + 22),
+            }
+        phrase = "Nepal ki capital kya hai aur wahan ghoomne ke liye kaun si jagah achhi hain?"
         for start in range(0, samples.size, 480):
+            if conversation_check and start == 7 * RATE:
+                print(
+                    "NOW speak over the signal, in your normal voice: " + phrase,
+                    flush=True,
+                )
+            if conversation_check and start == 14 * RATE:
+                print("NOW repeat after the signal has stopped: " + phrase, flush=True)
             await output.capture_frame(
                 rtc.AudioFrame(samples[start : start + 480].tobytes(), RATE, 1, 480)
             )
@@ -272,6 +320,11 @@ def main():
     parser.add_argument("--input-device", required=True)
     parser.add_argument("--output-device", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--conversation-check",
+        action="store_true",
+        help="Conversation-level broadband signal and prompted speech; locally sealed, no cloud.",
+    )
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Windows DPAPI is required")
@@ -279,12 +332,25 @@ def main():
 
     directory = args.output_dir.resolve()
     directory.mkdir(parents=True, exist_ok=False)
-    print("Offline acoustic probe. No cloud calls. Stay silent for about 20 seconds.")
-    print("A quiet test signal will play through the selected conversation output.")
+    if args.conversation_check:
+        print("Offline conversation-level probe. No cloud calls. About 25 seconds.")
+        print(
+            "Stay silent until NOW appears. Read the prompted sentence twice when asked."
+        )
+        print("A broadband signal will play, below the retained reply's peak level.")
+    else:
+        print(
+            "Offline acoustic probe. No cloud calls. Stay silent for about 20 seconds."
+        )
+        print("A quiet test signal will play through the selected conversation output.")
     print(f"Locally sealed evidence: {directory}")
     asyncio.run(
         collect(
-            args.input_device, args.output_device, directory, WindowsDpapiKeyProtector()
+            args.input_device,
+            args.output_device,
+            directory,
+            WindowsDpapiKeyProtector(),
+            conversation_check=args.conversation_check,
         )
     )
 

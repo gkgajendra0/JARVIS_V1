@@ -57,6 +57,19 @@ Error counts, delay ranges and render similarity are measurements, not identity
 checks or a pass verdict. A quiet synthetic probe does not certify real speech
 cancellation, double-talk handling or private voice acceptance.
 
+## Conversation-level acoustic follow-up
+
+For the controlled follow-up after the quiet-probe analysis, add
+`--conversation-check` to the standalone acoustic-probe command. Stay silent
+initially, then read the displayed sentence at each of the two `NOW` prompts.
+The first is over the test signal; the second is after it stops. This mode
+records raw owner speech for gain-quality comparison, uses a conversation-level
+broadband signal, and seals up to 30 seconds per stream locally. It makes no
+cloud calls and does not change the runtime's audio configuration. See
+`2026-12-04-acoustic-probe-results.md` for the measured reasons for this step.
+
+Review that physical evidence before the parallel-input voice qualification.
+
 ## Later: approved parallel-input candidate
 
 After reviewing acoustic evidence, create a fresh ordinary fictional memory
