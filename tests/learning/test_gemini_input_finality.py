@@ -15,18 +15,24 @@ from jarvis.voice.livekit_session import _create_realtime_model
 @pytest.mark.asyncio
 async def test_lab_generation_start_is_not_a_human_interruption(model):
     from jarvis.voice.gemini_input_finality import enable_lab_input_binding
+
     bindings = []
-    book = SimpleNamespace(open=lambda e: None, bind_input=lambda e, i: bindings.append((e,i)))
+    book = SimpleNamespace(
+        open=lambda e: None, bind_input=lambda e, i: bindings.append((e, i))
+    )
     enable_lab_input_binding(model, lambda: book, lambda: 7)
     rt = model.session()
     starts = []
-    rt.on('input_speech_started', starts.append)
+    rt.on("input_speech_started", starts.append)
     try:
         rt._start_new_generation()
         assert starts == []
         assert bindings == []  # generation alone has no request authority
-        rt._handle_server_content(types.LiveServerContent(
-            input_transcription=types.Transcription(text="Hello", finished=False)))
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text="Hello", finished=False)
+            )
+        )
         assert bindings == [(7, rt._current_generation.input_id)]
         rt._handle_input_speech_started()
         assert len(starts) == 1  # genuine server signal is still forwarded
@@ -265,8 +271,10 @@ async def test_lab_binding_installs_on_native_model_under_guard_wrapper(model):
 
     wrapper = SimpleNamespace(inner=model)
     bound = []
-    book = SimpleNamespace(open=lambda epoch: None,
-        bind_input=lambda epoch, identity: bound.append((epoch, identity)))
+    book = SimpleNamespace(
+        open=lambda epoch: None,
+        bind_input=lambda epoch, identity: bound.append((epoch, identity)),
+    )
     assert enable_lab_input_binding(wrapper, lambda: book, lambda: 9) is wrapper
     installed = model.session
     enable_lab_input_binding(wrapper, lambda: book, lambda: 9)
@@ -275,8 +283,11 @@ async def test_lab_binding_installs_on_native_model_under_guard_wrapper(model):
     try:
         rt._start_new_generation()
         assert bound == []
-        rt._handle_server_content(types.LiveServerContent(
-            input_transcription=types.Transcription(text="Hello", finished=False)))
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(text="Hello", finished=False)
+            )
+        )
         assert bound == [(9, rt._current_generation.input_id)]
     finally:
         await rt.aclose()
@@ -294,8 +305,13 @@ async def test_delayed_native_input_never_binds_to_new_activity(model):
     try:
         rt._start_new_generation()
         epoch[0] = 2
-        rt._handle_server_content(types.LiveServerContent(
-            input_transcription=types.Transcription(text="old speech", finished=False)))
+        rt._handle_server_content(
+            types.LiveServerContent(
+                input_transcription=types.Transcription(
+                    text="old speech", finished=False
+                )
+            )
+        )
         assert bound == []
     finally:
         await rt.aclose()

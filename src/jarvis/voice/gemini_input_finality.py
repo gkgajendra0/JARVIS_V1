@@ -62,8 +62,12 @@ def enable_lab_input_binding(model, book_provider, activity_epoch):
             generation = native._current_generation
             candidate = (
                 (generation, epoch, book)
-                if book is not None and generation is not None and epoch
-                and activity_epoch() == epoch and not explicit_reply else None
+                if book is not None
+                and generation is not None
+                and epoch
+                and activity_epoch() == epoch
+                and not explicit_reply
+                else None
             )
 
         def handle_content(message):
@@ -73,8 +77,11 @@ def enable_lab_input_binding(model, book_provider, activity_epoch):
             generation = native._current_generation
             if candidate is not None and item is not None and item.text:
                 expected, epoch, book = candidate
-                if (generation is expected and book_provider() is book
-                        and activity_epoch() == epoch):
+                if (
+                    generation is expected
+                    and book_provider() is book
+                    and activity_epoch() == epoch
+                ):
                     book.bind_input(epoch, generation.input_id)
             return content(message)
 

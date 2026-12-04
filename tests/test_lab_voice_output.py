@@ -14,16 +14,21 @@ def frame(value=1234, count=480):
 
 def play(output):
     data = np.empty((480, 1), np.int16)
-    output._playback_callback(data, 480, SimpleNamespace(
-        outputBufferDacTime=1.01, currentTime=1), None)
+    output._playback_callback(
+        data, 480, SimpleNamespace(outputBufferDacTime=1.01, currentTime=1), None
+    )
     return data
 
 
 @pytest.mark.asyncio
 async def test_cancel_clears_owned_buffer_and_keeps_aec_rendering_silence():
     rendered = []
-    output = LabVoiceOutput(output_device=None, apm=SimpleNamespace(
-        process_reverse_stream=lambda f: rendered.append(bytes(f.data))))
+    output = LabVoiceOutput(
+        output_device=None,
+        apm=SimpleNamespace(
+            process_reverse_stream=lambda f: rendered.append(bytes(f.data))
+        ),
+    )
     await output.capture_frame(frame())
     assert np.all(play(output) == 1234)
     await output.capture_frame(frame())
@@ -35,7 +40,7 @@ async def test_cancel_clears_owned_buffer_and_keeps_aec_rendering_silence():
 
 @pytest.mark.asyncio
 async def test_pause_is_reversible_and_cancel_invalidates_backpressured_writer():
-    output = LabVoiceOutput(output_device=None, max_buffer_seconds=.01)
+    output = LabVoiceOutput(output_device=None, max_buffer_seconds=0.01)
     await output.capture_frame(frame())
     output.pause()
     assert np.all(play(output) == 0)
@@ -54,7 +59,7 @@ async def test_pause_is_reversible_and_cancel_invalidates_backpressured_writer()
 async def test_completion_follows_consumed_samples_including_pause():
     output = LabVoiceOutput(output_device=None)
     completed = []
-    output.on('playback_finished', completed.append)
+    output.on("playback_finished", completed.append)
     await output.capture_frame(frame())
     output.flush()
     assert completed == []
@@ -64,7 +69,7 @@ async def test_completion_follows_consumed_samples_including_pause():
     output.resume()
     play(output)
     assert len(completed) == 1
-    assert completed[0].playback_position == .01
+    assert completed[0].playback_position == 0.01
 
 
 @pytest.mark.asyncio

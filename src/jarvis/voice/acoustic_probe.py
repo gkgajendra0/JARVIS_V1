@@ -187,7 +187,9 @@ class ApmTrace:
         """Detach bounded evidence before sealing off the callback threads."""
         with self._lock:
             snapshot = ApmTrace(max_frames=self.max_frames)
-            snapshot.frames = {kind: list(entries) for kind, entries in self.frames.items()}
+            snapshot.frames = {
+                kind: list(entries) for kind, entries in self.frames.items()
+            }
             snapshot.delays = list(self.delays)
             snapshot.calls = dict(self.calls)
             snapshot.errors = dict(self.errors)

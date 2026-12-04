@@ -165,7 +165,9 @@ class ParallelInputFinalizer:
             payload = audio.samples.tobytes()
         else:
             entries = [
-                (t, b) for t, b in self._frames if group.start <= t <= group.ended + 0.25
+                (t, b)
+                for t, b in self._frames
+                if group.start <= t <= group.ended + 0.25
             ]
             if not entries or group.ended - group.start > 25:
                 return

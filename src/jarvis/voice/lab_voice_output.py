@@ -15,7 +15,7 @@ from jarvis.voice.audio import LocalAudioOutput
 
 class LabVoiceOutput(LocalAudioOutput):
     def __init__(self, *, max_buffer_seconds=30.0, **kwargs):
-        if not .01 <= max_buffer_seconds <= 30:
+        if not 0.01 <= max_buffer_seconds <= 30:
             raise ValueError("lab output buffer must be between .01 and 30 seconds")
         super().__init__(**kwargs)
         self._limit = round(max_buffer_seconds * self.physical_sample_rate) * 2
@@ -32,7 +32,7 @@ class LabVoiceOutput(LocalAudioOutput):
         generation = self._generation
         # Chunk before resampling so an unusually large provider frame cannot
         # exceed the bound. LocalAudioOutput retains its canonical resampler.
-        size = max(1, round(frame.sample_rate * .01))
+        size = max(1, round(frame.sample_rate * 0.01))
         payload = bytes(frame.data)
         for start in range(0, frame.samples_per_channel, size):
             count = min(size, frame.samples_per_channel - start)
@@ -41,14 +41,22 @@ class LabVoiceOutput(LocalAudioOutput):
                     return
                 self._drained.clear()
                 with self._lock:
-                    room = len(self._buffer) + self._physical_frame_samples * 2 <= self._limit
+                    room = (
+                        len(self._buffer) + self._physical_frame_samples * 2
+                        <= self._limit
+                    )
                 if room:
                     break
                 await self._drained.wait()  # callback progress, never a guessed sleep
             fresh_segment = self._current_start is None
-            await super().capture_frame(rtc.AudioFrame(
-                payload[start*2:(start+count)*2], frame.sample_rate, 1, count,
-            ))
+            await super().capture_frame(
+                rtc.AudioFrame(
+                    payload[start * 2 : (start + count) * 2],
+                    frame.sample_rate,
+                    1,
+                    count,
+                )
+            )
             if fresh_segment:
                 self.started_segment_sequence += 1
 

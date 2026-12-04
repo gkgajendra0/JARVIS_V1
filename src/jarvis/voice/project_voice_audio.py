@@ -50,9 +50,10 @@ class ProjectAudioGate(AudioOutput):
                 allowed = await self._turns.response_audio_allowed()
             else:
                 allowed = self._turns.allow_response_audio()
-            if segment != self._segment or (token is not None and (
-                self._detached or token != lab_cancellation_token(self._output)
-            )):
+            if segment != self._segment or (
+                token is not None
+                and (self._detached or token != lab_cancellation_token(self._output))
+            ):
                 return  # flushed or interrupted while deciding
             self._allowed = allowed
         if self._allowed:

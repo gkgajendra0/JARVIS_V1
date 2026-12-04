@@ -329,9 +329,11 @@ async def run_voice_lab(
 
             session._jarvis_integrated_lab = True
             session._jarvis_record_request_audio = diagnostics.record_request_audio
+
             def configure_lab_model(model):
                 enable_lab_input_binding(
-                    model, lambda: getattr(bridge, "_jarvis_request_audio", None),
+                    model,
+                    lambda: getattr(bridge, "_jarvis_request_audio", None),
                     lambda: bridge.conversation.user_activity_epoch,
                 )
 
@@ -442,7 +444,8 @@ def main():
         "transcription per question for exact pending-transcript consensus. No Paid fallback.",
     )
     parser.add_argument(
-        "--acoustic-evidence", action="store_true",
+        "--acoustic-evidence",
+        action="store_true",
         help="With --parallel-input: seal the last 30 seconds of aligned raw, "
         "processed and actual render PCM at wake close. Diagnostic only.",
     )
@@ -618,7 +621,8 @@ def main():
                 from jarvis.voice.voice_diagnostics import VoiceDiagnostics
 
                 diagnostics = VoiceDiagnostics(
-                    lab, protector=WindowsDpapiKeyProtector(),
+                    lab,
+                    protector=WindowsDpapiKeyProtector(),
                     preserve_existing=args.parallel_input,
                 )
                 print(

@@ -82,6 +82,7 @@ async def test_parallel_input_is_explicitly_wired_and_closed_without_expanding_t
 
         class Runtime:
             audio = SimpleNamespace()
+
             async def run(self):
                 assert self.audio._integrated_lab_output is True
                 closers = []

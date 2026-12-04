@@ -152,10 +152,12 @@ class VoiceDiagnostics:
         if not self.allow_audio(len(pcm)):
             return
         identity = {
-            "turn_id": turn_id, "input_id": input_id,
+            "turn_id": turn_id,
+            "input_id": input_id,
             "start_monotonic": audio.start_monotonic,
             "end_monotonic": audio.end_monotonic,
-            "sample_rate": audio.sample_rate, "samples": audio.samples.size,
+            "sample_rate": audio.sample_rate,
+            "samples": audio.samples.size,
             "sha256": hashlib.sha256(pcm).hexdigest(),
         }
         name = "request-" + uuid4().hex
@@ -168,18 +170,27 @@ class VoiceDiagnostics:
         size = sum(len(pcm) for frames in snapshot.frames.values() for _, pcm in frames)
         if not self.allow_audio(size):
             return
-        self.write("acoustic-" + uuid4().hex + ".json", {
-            "sample_rate": 48000, "channels": 1, "sample_width": 2,
-            "clock": "callback_monotonic", "diagnostic_only": True,
-            "truncated": snapshot.truncated,
-            "calls": snapshot.calls, "errors": snapshot.errors,
-            "delay_ms": snapshot.delays,
-            "frames": {
-                kind: [{"at": at, "pcm_base64": base64.b64encode(pcm).decode("ascii")}
-                       for at, pcm in frames]
-                for kind, frames in snapshot.frames.items()
+        self.write(
+            "acoustic-" + uuid4().hex + ".json",
+            {
+                "sample_rate": 48000,
+                "channels": 1,
+                "sample_width": 2,
+                "clock": "callback_monotonic",
+                "diagnostic_only": True,
+                "truncated": snapshot.truncated,
+                "calls": snapshot.calls,
+                "errors": snapshot.errors,
+                "delay_ms": snapshot.delays,
+                "frames": {
+                    kind: [
+                        {"at": at, "pcm_base64": base64.b64encode(pcm).decode("ascii")}
+                        for at, pcm in frames
+                    ]
+                    for kind, frames in snapshot.frames.items()
+                },
             },
-        })
+        )
 
     def _sealed(self, payload) -> bytes:
         data = (

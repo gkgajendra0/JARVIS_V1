@@ -157,31 +157,52 @@ class RequestAudioBook:
 
     def bind_input(self, epoch: int, input_id: str) -> bool:
         """Native input identity is immutable, including after settlement."""
-        if (self._closed or not isinstance(input_id, str) or not input_id.strip()
-                or input_id in self._retired_inputs or self._binding_lost):
+        if (
+            self._closed
+            or not isinstance(input_id, str)
+            or not input_id.strip()
+            or input_id in self._retired_inputs
+            or self._binding_lost
+        ):
             return False
         existing = self.epoch_for_input(input_id)
         if existing is not None:
             return existing == epoch
         request = self._requests.get(epoch)
-        if (request is None or request.ambiguous
-                or request.input_id not in (None, input_id)):
+        if (
+            request is None
+            or request.ambiguous
+            or request.input_id not in (None, input_id)
+        ):
             return False
         request.input_id = input_id
         request.answered = True
         return True
 
     def epoch_for_input(self, input_id: str) -> int | None:
-        if (self._closed or self._binding_lost or not isinstance(input_id, str)
-                or not input_id.strip() or input_id in self._retired_inputs):
+        if (
+            self._closed
+            or self._binding_lost
+            or not isinstance(input_id, str)
+            or not input_id.strip()
+            or input_id in self._retired_inputs
+        ):
             return None
-        return next((e for e, r in self._requests.items()
-                     if r.input_id == input_id and not r.ambiguous), None)
+        return next(
+            (
+                e
+                for e, r in self._requests.items()
+                if r.input_id == input_id and not r.ambiguous
+            ),
+            None,
+        )
 
     def audio_for_input(self, input_id: str) -> SpeakerTurnAudio | None:
         epoch = self.epoch_for_input(input_id)
         request = self._requests.get(epoch)
-        return request.audio if request is not None and request.end is not None else None
+        return (
+            request.audio if request is not None and request.end is not None else None
+        )
 
     def certify_consensus(self, input_id: str) -> bool:
         """Called only after the independent and native transcripts agree."""
@@ -200,8 +221,10 @@ class RequestAudioBook:
         epoch = self.epoch_for_input(input_id)
         request = self._requests.get(epoch)
         return bool(
-            request is not None and request.end is not None
-            and request.audio is not None and request.parts
+            request is not None
+            and request.end is not None
+            and request.audio is not None
+            and request.parts
             and (len(request.parts) == 1 or request.consensus)
         )
 
@@ -224,7 +247,8 @@ class RequestAudioBook:
                 audio.sample_rate != request.parts[0].sample_rate
                 or audio.samples.size <= size
                 or not np.array_equal(audio.samples[:size], prefix)
-                or boundary is None or audio.end_monotonic is None
+                or boundary is None
+                or audio.end_monotonic is None
                 or audio.end_monotonic <= boundary
             ):
                 segment = None
@@ -296,8 +320,10 @@ class RequestAudioBook:
             if unbound:
                 previous = unbound[-1]
                 valid = (
-                    len(unbound) == 1 and not previous.ambiguous
-                    and previous.end is not None and epoch > previous.epoch
+                    len(unbound) == 1
+                    and not previous.ambiguous
+                    and previous.end is not None
+                    and epoch > previous.epoch
                     and len(previous.parts) < MAX_REQUESTS
                     and (previous.expect_until is None or at <= previous.expect_until)
                 )
@@ -311,7 +337,10 @@ class RequestAudioBook:
                 else:
                     # Never authorize a partial or uncertain acoustic group.
                     self._requests[epoch] = _Request(
-                        epoch=epoch, start=cut, answered=False, ambiguous=True,
+                        epoch=epoch,
+                        start=cut,
+                        answered=False,
+                        ambiguous=True,
                         expect_until=at + QUEUED_REPLY_SECONDS,
                     )
                 self._bound()
@@ -323,7 +352,9 @@ class RequestAudioBook:
                     cut = max(cut, old.end)
             cut = max(cut, self._floor or 0)
             self._requests[epoch] = _Request(
-                epoch=epoch, start=cut, answered=False,
+                epoch=epoch,
+                start=cut,
+                answered=False,
             )
             self._bound()
             return
@@ -338,7 +369,9 @@ class RequestAudioBook:
             self._requests[epoch] = _Request(epoch=epoch, start=cut, answered=False)
             self._bound()
 
-    def settle(self, *, input_id: str | None = None) -> tuple[bool, SpeakerTurnAudio | None]:
+    def settle(
+        self, *, input_id: str | None = None
+    ) -> tuple[bool, SpeakerTurnAudio | None]:
         """A user transcript was accepted. ``(True, audio)``: the audio of the
         request it transcribes (the oldest pending; None if none was heard).
         ``(False, None)``: no request was pending; the caller scores the
@@ -372,7 +405,9 @@ class RequestAudioBook:
         self._expect_queued_reply()
         return True, request.audio
 
-    def turn_complete(self, *, input_id: str | None = None) -> tuple[int, object] | None:
+    def turn_complete(
+        self, *, input_id: str | None = None
+    ) -> tuple[int, object] | None:
         """Mark only the request of the ending provider turn.
 
         Its final transcript may settle it synchronously just after this event.
@@ -439,7 +474,8 @@ class RequestAudioBook:
         behind a turn it is answering, or for QUEUED_REPLY_SECONDS after."""
         now = self._clock()
         return any(
-            not r.answered and not r.ambiguous
+            not r.answered
+            and not r.ambiguous
             and (r.expect_until is None or now < r.expect_until)
             for r in self._requests.values()
         )
@@ -489,22 +525,35 @@ class RequestAudioBook:
             kept = request.audio
             # These are detectable loss conditions, not a claim that callback
             # arrival timestamps prove uninterrupted ADC sampling.
-            if (kept is not None and (
-                fresh.sample_rate != kept.sample_rate
-                or (fresh.start_monotonic is not None
-                    and kept.end_monotonic is not None
-                    and fresh.start_monotonic > kept.end_monotonic + 1 / fresh.sample_rate)
-            )) or (kept is None and request.start is not None
+            if (
+                kept is not None
+                and (
+                    fresh.sample_rate != kept.sample_rate
+                    or (
+                        fresh.start_monotonic is not None
+                        and kept.end_monotonic is not None
+                        and fresh.start_monotonic
+                        > kept.end_monotonic + 1 / fresh.sample_rate
+                    )
+                )
+            ) or (
+                kept is None
+                and request.start is not None
                 and fresh.start_monotonic is not None
                 and fresh.start_monotonic > request.start + 1 / fresh.sample_rate
-                and fresh.duration_seconds >= self._capture.max_turn_seconds):
+                and fresh.duration_seconds >= self._capture.max_turn_seconds
+            ):
                 request.ambiguous = True
                 request.audio = None
                 LOGGER.warning("Lab request rejected | reason=audio_boundary_lost")
                 return
         fresh = _trim(fresh, request.start, until)
         merged = _trim(_merge(request.audio, fresh), request.start, until)
-        if self.frozen and merged is not None and merged.duration_seconds > MAX_REQUEST_SECONDS:
+        if (
+            self.frozen
+            and merged is not None
+            and merged.duration_seconds > MAX_REQUEST_SECONDS
+        ):
             request.ambiguous = True
             request.audio = None
             return

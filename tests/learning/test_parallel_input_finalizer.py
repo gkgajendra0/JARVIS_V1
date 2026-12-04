@@ -74,18 +74,21 @@ async def test_integrated_transcription_uses_verification_snapshot_not_latest_fr
     from jarvis.identity.speaker_turn import SpeakerTurnAudio
 
     received = []
+
     async def transcribe(wav, latin):
-        with wave.open(io.BytesIO(wav), 'rb') as reader:
+        with wave.open(io.BytesIO(wav), "rb") as reader:
             received.append(reader.readframes(reader.getnframes()))
-        return 'Which places are good?'
+        return "Which places are good?"
+
     bridge, finalizer, finished, close = environment(transcribe)
     pcm = np.full(4800, 1234, np.int16)
     bridge._jarvis_request_audio = SimpleNamespace(
-        frozen=True, epoch_for_input=lambda i: 1,
+        frozen=True,
+        epoch_for_input=lambda i: 1,
         audio_for_input=lambda i: SpeakerTurnAudio(pcm, 48000, 100, 100.1),
     )
     utterance(bridge, finalizer)
-    await asyncio.sleep(.04)
+    await asyncio.sleep(0.04)
     assert received == [pcm.tobytes()]
     close[0]()
     await finalizer.aclose()

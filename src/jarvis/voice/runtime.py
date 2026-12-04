@@ -609,7 +609,9 @@ class VoiceRuntimeController:
 
     async def _inspect_grouped_shadow_turn(self, parts, *, conversation_turn_id):
         # Only the canonical identity runtime can publish a grouped verdict.
-        self._speaker_evidence_unavailable(conversation_turn_id, "group_scoring_unavailable")
+        self._speaker_evidence_unavailable(
+            conversation_turn_id, "group_scoring_unavailable"
+        )
 
     async def _inspect_shadow_turn(
         self,
@@ -1044,7 +1046,9 @@ class VoiceRuntimeController:
         request_audio = (
             RequestAudioBook(
                 turn_capture, frozen=getattr(session, "_jarvis_integrated_lab", False)
-            ) if turn_capture is not None else None
+            )
+            if turn_capture is not None
+            else None
         )
         self._request_audio = request_audio
         bridge._jarvis_request_audio = request_audio
@@ -1096,11 +1100,16 @@ class VoiceRuntimeController:
 
         shadow_submitted = set()
 
-        def submit_shadow_turn(conversation_turn_id: str | None = None, input_id=None) -> None:
+        def submit_shadow_turn(
+            conversation_turn_id: str | None = None, input_id=None
+        ) -> None:
             if turn_capture is None:
                 return
             if getattr(session, "_jarvis_integrated_lab", False):
-                if conversation_turn_id is None or conversation_turn_id in shadow_submitted:
+                if (
+                    conversation_turn_id is None
+                    or conversation_turn_id in shadow_submitted
+                ):
                     return
                 shadow_submitted.add(conversation_turn_id)
             # The transcript of a request Gemini already answered arrives only
@@ -1108,11 +1117,13 @@ class VoiceRuntimeController:
             # capture: score that request's own kept audio.
             parts = (
                 request_audio.segments_for_input(input_id)
-                if request_audio is not None and request_audio.frozen else ()
+                if request_audio is not None and request_audio.frozen
+                else ()
             )
             settled, turn = (
                 request_audio.settle(input_id=input_id)
-                if request_audio is not None else (False, None)
+                if request_audio is not None
+                else (False, None)
             )
             if settled:
                 turn_capture.discard_before(request_audio.floor)
@@ -1133,7 +1144,8 @@ class VoiceRuntimeController:
             if len(parts) > 1:
                 task = asyncio.create_task(
                     self._inspect_grouped_shadow_turn(
-                        parts, conversation_turn_id=conversation_turn_id,
+                        parts,
+                        conversation_turn_id=conversation_turn_id,
                     ),
                     name=f"jarvis-speaker-group-{audio_turn_id[:8]}",
                 )

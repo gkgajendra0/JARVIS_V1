@@ -393,11 +393,16 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 book = getattr(self, "_request_audio", None)
                 pending = (
                     set(book.pending_epochs())
-                    if book is not None and book.frozen else None
+                    if book is not None and book.frozen
+                    else None
                 )
                 for waiting in list(awaiting_input):
-                    if (pending is None and (epoch is None or waiting <= epoch)
-                        or pending is not None and (waiting == epoch or waiting not in pending)):
+                    if (
+                        pending is None
+                        and (epoch is None or waiting <= epoch)
+                        or pending is not None
+                        and (waiting == epoch or waiting not in pending)
+                    ):
                         awaiting_input.pop(waiting, None)
 
             def rearm_after_held_reply(turn):
@@ -452,8 +457,13 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     completed = book.turn_complete(input_id=identity)
                 else:
                     completed = (
-                        book.turn_complete() if book is not None else
-                        ((next(iter(awaiting_input)), None) if awaiting_input else None)
+                        book.turn_complete()
+                        if book is not None
+                        else (
+                            (next(iter(awaiting_input)), None)
+                            if awaiting_input
+                            else None
+                        )
                     )
                 if completed is None:
                     return
@@ -469,8 +479,11 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     # this delayed cleanup touch a later request or wake.
                     if self._live_session is not session:
                         return
-                    if (book is not None and book.frozen
-                            and bridge.has_deferred_lab_input(identity)):
+                    if (
+                        book is not None
+                        and book.frozen
+                        and bridge.has_deferred_lab_input(identity)
+                    ):
                         return  # the existing follow-up grace owns this final
                     if book is None or book.drop_completed(epoch, token):
                         awaiting_input.pop(epoch, None)
@@ -2085,7 +2098,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         try:
             for index, part in enumerate(parts):
                 result = await self._inspect_shadow_turn(
-                    part, audio_turn_id=f"{conversation_turn_id}-part-{index + 1}",
+                    part,
+                    audio_turn_id=f"{conversation_turn_id}-part-{index + 1}",
                     conversation_turn_id=None,
                 )
                 results.append(result)
@@ -2120,9 +2134,13 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             )
             self._resolve_speaker_evidence(conversation_turn_id, None, "scoring_failed")
             return None, "scoring_failed"
-        reason = "scored" if result.max_reference_cosine is not None else str(result.state)
+        reason = (
+            "scored" if result.max_reference_cosine is not None else str(result.state)
+        )
         self._resolve_speaker_evidence(
-            conversation_turn_id, result.max_reference_cosine, reason,
+            conversation_turn_id,
+            result.max_reference_cosine,
+            reason,
         )
         LOGGER.info(
             "Enrolled speaker shadow turn %s | state=%s | max_owner_cosine=%s | "

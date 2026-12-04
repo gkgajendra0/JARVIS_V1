@@ -219,12 +219,15 @@ async def test_lab_personal_lease_wait_cannot_enqueue_after_cancel():
     class Personal:
         def bind_audio_clear(self, clear):
             self.clear = clear
+
         async def allow_audio(self):
             started.set()
             await release.wait()
             return True
+
         def playback_finished(self):
             pass
+
         def close(self):
             pass
 

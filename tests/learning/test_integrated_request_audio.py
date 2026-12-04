@@ -11,10 +11,12 @@ def feed(capture, clock, level, seconds):
     for _ in range(round(seconds * 50)):
         capture.push_frame(
             np.full(960, level, np.int16).tobytes(),
-            sample_rate=48000, num_channels=1, samples_per_channel=960,
+            sample_rate=48000,
+            num_channels=1,
+            samples_per_channel=960,
             observed_at_monotonic=clock[0],
         )
-        clock[0] += .02
+        clock[0] += 0.02
 
 
 def environment():
@@ -33,7 +35,7 @@ def test_late_noise_cannot_replace_request_audio_or_advance_its_end():
     assert book.bind_input(1, "input-1")
     original = book.audio_for_input("input-1")
     feed(capture, clock, 0, 10)
-    feed(capture, clock, 9000, .3)
+    feed(capture, clock, 9000, 0.3)
     _, scored = book.settle(input_id="input-1")
     assert scored is original
     assert scored.duration_seconds == pytest.approx(3.4)
@@ -48,7 +50,7 @@ def test_transcript_identity_cannot_consume_another_speakers_audio():
     book.speech_ended()
     book.open(1)
     book.bind_input(1, "owner")
-    book.onset(2, at=clock[0] + .3)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 9000, 2)
     book.speech_ended()
     book.open(2)
@@ -69,7 +71,7 @@ def test_late_native_input_cannot_rebind_a_retired_identity():
     book.open(1)
     assert book.bind_input(1, "old")
     book.settle(input_id="old")
-    book.onset(2, at=clock[0]+.3)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 9000, 2)
     book.speech_ended()
     book.open(2)
@@ -94,7 +96,7 @@ def test_provider_generation_cannot_create_request_without_onset():
     book.open(1)
     assert not book.bind_input(1, "unsolicited")
     assert book.pending_epochs() == ()
-    book.onset(2, at=clock[0] + .3)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 1000, 2)
     book.speech_ended()
     assert book.bind_input(2, "real")
@@ -108,7 +110,7 @@ def test_unbound_multi_segment_request_is_not_authorized_by_last_speaker():
     book.onset(1, at=100.3)
     feed(capture, clock, 9000, 2)
     book.speech_ended()
-    book.onset(2, at=clock[0]+.3)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 1000, 2)
     book.speech_ended()
     book.open(2)
@@ -131,8 +133,8 @@ def test_grouped_request_keeps_all_segments_and_requires_consensus():
     book.onset(1, at=100.3)
     feed(capture, clock, 1000, 2)
     book.speech_ended()
-    feed(capture, clock, 0, .4)
-    book.onset(2, at=clock[0] + .3)
+    feed(capture, clock, 0, 0.4)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 2000, 2)
     book.speech_ended()
     assert book.pending_epochs() == (2,)
@@ -145,7 +147,9 @@ def test_grouped_request_keeps_all_segments_and_requires_consensus():
     assert np.all(first.samples == 1000)
     assert np.all(second.samples[:19200] == 0)
     assert np.all(second.samples[19200:] == 2000)
-    assert np.array_equal(np.concatenate([first.samples, second.samples]), complete.samples)
+    assert np.array_equal(
+        np.concatenate([first.samples, second.samples]), complete.samples
+    )
     assert book.settle(input_id="paused") == (True, complete)
     assert book.pending_epochs() == ()
     assert not book.certify_consensus("paused")
@@ -154,10 +158,13 @@ def test_grouped_request_keeps_all_segments_and_requires_consensus():
 def test_grouped_request_verdict_requires_every_segment():
     from jarvis.voice.speaker_turn_evidence import combine_grouped_speaker_scores
 
-    assert combine_grouped_speaker_scores([(.7, "scored"), (.6, "scored")])[0] == .6
-    assert combine_grouped_speaker_scores([(.7, "scored"), (.2, "scored")])[0] == .2
-    assert combine_grouped_speaker_scores([(.7, "scored"), (None, "short")])[0] is None
-    assert combine_grouped_speaker_scores([(.7, "scored"), (float("nan"), "bad")])[0] is None
+    assert combine_grouped_speaker_scores([(0.7, "scored"), (0.6, "scored")])[0] == 0.6
+    assert combine_grouped_speaker_scores([(0.7, "scored"), (0.2, "scored")])[0] == 0.2
+    assert combine_grouped_speaker_scores([(0.7, "scored"), (None, "short")])[0] is None
+    assert (
+        combine_grouped_speaker_scores([(0.7, "scored"), (float("nan"), "bad")])[0]
+        is None
+    )
 
 
 def test_expired_unbound_request_does_not_hold_wake_forever():
@@ -176,7 +183,7 @@ def test_native_completion_only_marks_exact_request():
     feed(capture, clock, 1000, 2)
     book.speech_ended()
     assert book.bind_input(1, "first")
-    book.onset(2, at=clock[0]+.3)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 2000, 2)
     book.speech_ended()
     assert book.bind_input(2, "second")
@@ -197,7 +204,7 @@ def test_grouped_request_rejects_changed_pcm_prefix():
     capture.clear()
     clock[0] = 100.0
     feed(capture, clock, 9000, 2)
-    book.onset(2, at=clock[0]+.3)
+    book.onset(2, at=clock[0] + 0.3)
     feed(capture, clock, 2000, 2)
     book.speech_ended()
     assert not book.bind_input(2, "changed")

@@ -18,9 +18,7 @@ async def test_free_transcriber_is_audio_only_bounded_and_records_usage(monkeypa
         requests.append(kwargs)
         return SimpleNamespace(
             output_text=json.dumps({"transcript": "Which places?", "uncertain": False}),
-            usage=SimpleNamespace(
-                total_input_tokens=120, total_output_tokens=20
-            ),
+            usage=SimpleNamespace(total_input_tokens=120, total_output_tokens=20),
         )
 
     async def close():
@@ -31,7 +29,11 @@ async def test_free_transcriber_is_audio_only_bounded_and_records_usage(monkeypa
         "jarvis.voice.livekit_session.genai.Client",
         lambda **_: SimpleNamespace(
             aio=SimpleNamespace(
-                interactions=SimpleNamespace(create=generate, sdk_configuration=SimpleNamespace(retry_config=None)), aclose=close
+                interactions=SimpleNamespace(
+                    create=generate,
+                    sdk_configuration=SimpleNamespace(retry_config=None),
+                ),
+                aclose=close,
             )
         ),
     )
@@ -71,7 +73,12 @@ async def test_malformed_or_uncertain_transcription_never_finalizes(monkeypatch,
     monkeypatch.setattr(
         "jarvis.voice.livekit_session.genai.Client",
         lambda **_: SimpleNamespace(
-            aio=SimpleNamespace(interactions=SimpleNamespace(create=generate, sdk_configuration=SimpleNamespace(retry_config=None)))
+            aio=SimpleNamespace(
+                interactions=SimpleNamespace(
+                    create=generate,
+                    sdk_configuration=SimpleNamespace(retry_config=None),
+                )
+            )
         ),
     )
     service = create_free_input_transcriber(JarvisConfig(ai_provider="gemini"))
@@ -97,7 +104,12 @@ async def test_failed_or_cancelled_attempt_is_audited_with_unknown_usage(
     monkeypatch.setattr(
         "jarvis.voice.livekit_session.genai.Client",
         lambda **_: SimpleNamespace(
-            aio=SimpleNamespace(interactions=SimpleNamespace(create=generate, sdk_configuration=SimpleNamespace(retry_config=None)))
+            aio=SimpleNamespace(
+                interactions=SimpleNamespace(
+                    create=generate,
+                    sdk_configuration=SimpleNamespace(retry_config=None),
+                )
+            )
         ),
     )
     service = create_free_input_transcriber(
