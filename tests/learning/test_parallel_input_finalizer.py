@@ -67,6 +67,31 @@ async def test_parallel_input_is_bound_to_exact_audio_and_request():
 
 
 @pytest.mark.asyncio
+async def test_integrated_transcription_uses_verification_snapshot_not_latest_frames():
+    import io
+    import wave
+    import numpy as np
+    from jarvis.identity.speaker_turn import SpeakerTurnAudio
+
+    received = []
+    async def transcribe(wav, latin):
+        with wave.open(io.BytesIO(wav), 'rb') as reader:
+            received.append(reader.readframes(reader.getnframes()))
+        return 'Which places are good?'
+    bridge, finalizer, finished, close = environment(transcribe)
+    pcm = np.full(4800, 1234, np.int16)
+    bridge._jarvis_request_audio = SimpleNamespace(
+        frozen=True, epoch_for_input=lambda i: 1,
+        audio_for_input=lambda i: SpeakerTurnAudio(pcm, 48000, 100, 100.1),
+    )
+    utterance(bridge, finalizer)
+    await asyncio.sleep(.04)
+    assert received == [pcm.tobytes()]
+    close[0]()
+    await finalizer.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["new_speech", "close", "transport", "request"])
 async def test_late_parallel_result_cannot_finalize_another_request(action):
     started, release = asyncio.Event(), asyncio.Event()

@@ -526,11 +526,24 @@ class MediaDevicesConversationRuntime(LocalAudioRuntime):
             num_channels=DEVICE_CHANNELS,
             frame_size_ms=10,
         )
-        output = MediaDevicesAudioOutput(
-            self._media_devices,
-            output_device=output_device,
-        )
-        await output.start()
+        trace = getattr(self, "_lab_acoustic_trace", None)
+        if trace is not None:
+            trace.install(self._media_devices._apm)
+        if getattr(self, "_integrated_lab_output", False):
+            from jarvis.voice.lab_voice_output import LabVoiceOutput
+
+            output = LabVoiceOutput(
+                output_device=output_device,
+                apm=self._media_devices._apm,
+                delay_estimator=self._media_devices._delay_estimator,
+            )
+            output.start()
+        else:
+            output = MediaDevicesAudioOutput(
+                self._media_devices,
+                output_device=output_device,
+            )
+            await output.start()
         self.output = output  # type: ignore[assignment]
 
         self.detector.enable()

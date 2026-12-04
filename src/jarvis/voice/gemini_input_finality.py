@@ -16,6 +16,48 @@ from livekit.agents import llm, utils
 LOGGER = logging.getLogger(__name__)
 
 
+def enable_lab_input_binding(model, book_provider, activity_epoch):
+    """Restricted lab compatibility shim for the pinned Google 1.8.3 adapter.
+
+    A generation-created notification is not independent microphone evidence.
+    Suppress ONLY its synthetic speech-start, never the server's interrupt.
+    Bind the native input ID before transcription events can be accepted.
+    """
+    original = model.session
+
+    @wraps(original)
+    def session(*args, **kwargs):
+        native = original(*args, **kwargs)
+        start = native._start_new_generation
+        speech = native._handle_input_speech_started
+        synthetic = False
+
+        def speech_started():
+            if not synthetic:
+                speech()
+
+        def generation_started():
+            nonlocal synthetic
+            synthetic = True
+            try:
+                start()
+            finally:
+                synthetic = False
+            book = book_provider()
+            generation = native._current_generation
+            epoch = activity_epoch()
+            if book is not None and generation is not None and epoch:
+                book.open(epoch)
+                book.bind_input(epoch, generation.input_id)
+
+        native._handle_input_speech_started = speech_started
+        native._start_new_generation = generation_started
+        return native
+
+    model.session = session
+    return model
+
+
 def transcript_key(text):
     """Normalize sentence punctuation, never merge words or change numbers."""
     text = unicodedata.normalize("NFC", text).casefold()

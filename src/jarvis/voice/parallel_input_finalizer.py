@@ -152,14 +152,23 @@ class ParallelInputFinalizer:
         if token is None:
             self._retry_ready(group)
             return
-        entries = [
-            (t, b) for t, b in self._frames if group.start <= t <= group.ended + 0.25
-        ]
-        if not entries or group.ended - group.start > 25:
-            return
-        if self._frames[0][0] > group.start + 0.5:
-            return  # Never certify a clip whose beginning rolled out.
-        payload = b"".join(b for _, b in entries)
+        book = getattr(self.bridge, "_jarvis_request_audio", None)
+        if book is not None and book.frozen:
+            if book.epoch_for_input(token[1]) != group.epoch:
+                return
+            audio = book.audio_for_input(token[1])
+            if audio is None or audio.sample_rate != 48000:
+                return
+            payload = audio.samples.tobytes()
+        else:
+            entries = [
+                (t, b) for t, b in self._frames if group.start <= t <= group.ended + 0.25
+            ]
+            if not entries or group.ended - group.start > 25:
+                return
+            if self._frames[0][0] > group.start + 0.5:
+                return  # Never certify a clip whose beginning rolled out.
+            payload = b"".join(b for _, b in entries)
         if len(payload) > 25 * 48000 * 2:
             return
         buffer = io.BytesIO()

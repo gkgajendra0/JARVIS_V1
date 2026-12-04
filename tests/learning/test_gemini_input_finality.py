@@ -12,6 +12,25 @@ from jarvis.voice.gemini_input_finality import enable_input_finality, transcript
 from jarvis.voice.livekit_session import _create_realtime_model
 
 
+@pytest.mark.asyncio
+async def test_lab_generation_start_is_not_a_human_interruption(model):
+    from jarvis.voice.gemini_input_finality import enable_lab_input_binding
+    bindings = []
+    book = SimpleNamespace(open=lambda e: None, bind_input=lambda e, i: bindings.append((e,i)))
+    enable_lab_input_binding(model, lambda: book, lambda: 7)
+    rt = model.session()
+    starts = []
+    rt.on('input_speech_started', starts.append)
+    try:
+        rt._start_new_generation()
+        assert starts == []
+        assert bindings == [(7, rt._current_generation.input_id)]
+        rt._handle_input_speech_started()
+        assert len(starts) == 1  # genuine server signal is still forwarded
+    finally:
+        await rt.aclose()
+
+
 def test_alternate_session_keeps_its_existing_finality_contract():
     native = SimpleNamespace()
     model = SimpleNamespace(session=lambda **kwargs: native)

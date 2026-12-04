@@ -1669,6 +1669,10 @@ class VoiceProjectTurns:
             key = (epoch, source.turn_id if source is not None else None)
             if not self._still(epoch) or self._is_delivered(key):
                 return
+            if getattr(self._session, "_jarvis_integrated_lab", False) and source is not None:
+                outcome = self._outcome_if_done(source)
+                if outcome is not None and outcome.status != "ready":
+                    return  # denied input must not launch a replacement generation
             attempts = self._repair_attempts.get(key, 0)
             self._repair_attempts[key] = attempts + 1
             if source is None:
@@ -2398,6 +2402,10 @@ class VoiceProjectTurns:
                     pass  # existing protected repair, never assume readiness
                 if self._latest_user() is not source or not self._still(epoch):
                     return False
+                if getattr(self._session, "_jarvis_integrated_lab", False):
+                    outcome = self._outcome_if_done(source)
+                    if outcome is not None and outcome.status != "ready":
+                        return False
         if (
             epoch
             and self._fast_ready

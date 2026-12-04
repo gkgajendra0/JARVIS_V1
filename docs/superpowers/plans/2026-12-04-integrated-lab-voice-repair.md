@@ -1,0 +1,42 @@
+# Integrated lab voice repair implementation plan
+
+> **For agentic workers:** Use superpowers:executing-plans, test-driven development and one independent integrated review.
+
+**Goal:** Implement the owner's approved consolidated repair following the failed 95170dab acceptance, without claiming physical acceptance.
+
+**Architecture:** Opt in through the existing restricted ParallelInput lab. Keep the canonical conversation turn as the operation authority, bind its native input identity to a bounded frozen request-audio snapshot, and share that snapshot with independent transcription. Retain exact transcript agreement, speaker and consent gates. Reuse the existing callback-owned LocalAudioOutput in this lab to own cancellation/pause and continuous AEC reference, rather than modifying stock player internals. Add bounded sealed acoustic recording only under a separate explicit flag.
+
+**Tech stack:** Python, google-genai 2.22.0, livekit-agents/google 1.8.3, livekit 1.1.18, existing local Silero and Windows DPAPI.
+
+**Spec:** Owner-approved six-area investigation/repair plan and eight implementation requirements in this chat, 4 December 2026. This document records implementation choices within that approval; no new approval or provider work is inferred.
+
+## Global constraints
+
+- Lab-only explicit opt-in; baseline, read-only labs and normal production retain their behavior.
+- No provider requests, Paid fallback, provider migration, production installation/activation or merge.
+- Preserve exact transcript agreement, identity thresholds, Hello and operation consent.
+- Preserve all retained labs; no pruning or rewriting their evidence.
+- Commit/push one reviewed candidate to claude/slice1-review-20261127.
+
+## Review focus
+
+- Late noise and another speaker must never replace a finalized request's PCM.
+- Native generation starts are not independent proof of human interruption.
+- Cancellation during backpressure must never forward a stale frame afterward.
+- API rejection diagnostics must not contain audio, transcript or credentials.
+- Lost audio continuity or identity must fail closed, rather than borrow another request.
+
+## Coordinated implementation
+
+- [ ] Add failing regressions for frozen audio, input-ID settlement, shared transcription PCM, native synthetic interruption, API transport/error details, output cancellation/pause and bounded acoustic evidence.
+- [ ] Implement request audio boundaries/identity and connect native input IDs to canonical acceptance. Preserve existing non-opt-in behavior.
+- [ ] Implement documented transcription requests using the pinned real SDK transport offline; validate WAV and audit sanitized rejection fields. Do not assert the API failure is solved without live qualification.
+- [ ] Integrate synthetic-generation interruption filtering and deterministic preparation/reuse; never suppress genuine server interruption or weaken private output gates.
+- [ ] Reuse callback-owned output only in the opt-in lab; bound buffering, cancel stale writers, maintain continuous reverse-reference processing and sample-based completion.
+- [ ] Add separate opt-in aligned raw/processed/render evidence with bounded rolling retention, sealed request snapshots and identity metadata, without changing AEC settings.
+- [ ] Run focused regressions, pinned dependency characterization and complete offline pytest/lint; independently review the integrated diff and resolve material findings.
+- [ ] Document confirmed corrections, limits, and one pinned-candidate acceptance procedure; commit and push, report CI link without polling.
+
+## Validation record
+
+Pending. Offline success must remain separate from API, hardware and conversational acceptance.

@@ -202,6 +202,7 @@ async def run_voice_lab(
     personal: bool = False,
     learning: bool = False,
     parallel_input: bool = False,
+    acoustic_evidence: bool = False,
 ):
     """``learning`` (only with ``personal``) keeps production's automatic
     personal learning on, writing to this lab's memory only.
@@ -228,6 +229,8 @@ async def run_voice_lab(
         raise ValueError("qualification needs project memory and diagnostics")
     if learning and not personal:
         raise ValueError("automatic learning needs saved personal context")
+    if acoustic_evidence and not parallel_input:
+        raise ValueError("acoustic evidence requires the integrated ParallelInput lab")
     if parallel_input and (
         baseline
         or not personal
@@ -304,6 +307,17 @@ async def run_voice_lab(
         meter.attach(session, bridge)
         if diagnostics is not None:
             diagnostics.attach(session, bridge)
+        if parallel_input:
+            from jarvis.voice.gemini_input_finality import enable_lab_input_binding
+
+            session._jarvis_integrated_lab = True
+            session._jarvis_record_request_audio = diagnostics.record_request_audio
+            enable_lab_input_binding(
+                session.llm, lambda: getattr(bridge, "_jarvis_request_audio", None),
+                lambda: bridge.conversation.user_activity_epoch,
+            )
+            if acoustic_evidence:
+                bridge.add_close_observer(lambda: diagnostics.record_acoustic_trace(trace))
 
     def memory_factory(memory_runtime, capability_runtime):
         return project_memory_factory(
@@ -332,9 +346,20 @@ async def run_voice_lab(
             else {}
         ),
     )
+    trace = None
+    if parallel_input:
+        runtime.audio._integrated_lab_output = True
+    if acoustic_evidence:
+        from jarvis.voice.acoustic_probe import ApmTrace
+
+        trace = ApmTrace(max_frames=3000, rolling=True)
+        runtime.audio._lab_acoustic_trace = trace
     try:
         await runtime.run()
     finally:
+        if trace is not None:
+            diagnostics.record_acoustic_trace(trace)
+            trace.restore()
         if transcriber is not None:
             import asyncio
 
@@ -394,6 +419,11 @@ def main():
         action="store_true",
         help="Opt-in restricted speaker-evidence lab: one bounded Free Flash-Lite "
         "transcription per question for exact pending-transcript consensus. No Paid fallback.",
+    )
+    parser.add_argument(
+        "--acoustic-evidence", action="store_true",
+        help="With --parallel-input: seal the last 30 seconds of aligned raw, "
+        "processed and actual render PCM at wake close. Diagnostic only.",
     )
     parser.add_argument(
         "--personal-context",
@@ -567,7 +597,8 @@ def main():
                 from jarvis.voice.voice_diagnostics import VoiceDiagnostics
 
                 diagnostics = VoiceDiagnostics(
-                    lab, protector=WindowsDpapiKeyProtector()
+                    lab, protector=WindowsDpapiKeyProtector(),
+                    preserve_existing=args.parallel_input,
                 )
                 print(
                     "DIAGNOSTICS ON: your post-wake microphone audio and per-turn records are "
@@ -586,6 +617,7 @@ def main():
                     personal=args.personal_context,
                     learning=args.personal_learning,
                     parallel_input=args.parallel_input,
+                    acoustic_evidence=args.acoustic_evidence,
                 )
             )
             if diagnostics is not None:

@@ -13,6 +13,8 @@ param(
     [switch]$RecordDiagnostics,
     # Opt-in restricted speaker-evidence lab: bounded Free parallel transcription.
     [switch]$ParallelInput,
+    # With -ParallelInput: bounded sealed raw/processed/render evidence; no tuning.
+    [switch]$AcousticEvidence,
     # A/B only: no session preload; every request calls prepare_project_turn.
     [switch]$ToolOnlyMemory,
     # One focused live qualification (normal tools + project memory); implies diagnostics.
@@ -108,6 +110,7 @@ try {
     if ($Baseline) { $arguments += "--baseline" }
     if ($RecordDiagnostics) { $arguments += "--record-diagnostics" }
     if ($ParallelInput) { $arguments += "--parallel-input" }
+    if ($AcousticEvidence) { $arguments += "--acoustic-evidence" }
     if ($ToolOnlyMemory) { $arguments += "--tool-only-memory" }
     if ($PersonalContext) { $arguments += "--personal-context" }
     if ($PersonalLearning) { $arguments += "--personal-learning" }

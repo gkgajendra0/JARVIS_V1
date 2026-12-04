@@ -1038,9 +1038,12 @@ class VoiceRuntimeController:
             else None
         )
         request_audio = (
-            RequestAudioBook(turn_capture) if turn_capture is not None else None
+            RequestAudioBook(
+                turn_capture, frozen=getattr(session, "_jarvis_integrated_lab", False)
+            ) if turn_capture is not None else None
         )
         self._request_audio = request_audio
+        bridge._jarvis_request_audio = request_audio
         paired_turn_capture = self._active_speaker_audio_capture
         if paired_turn_capture is not None:
             paired_turn_capture.clear()
@@ -1087,14 +1090,20 @@ class VoiceRuntimeController:
         session.output.audio = session_output
         has_user_turn = False
 
-        def submit_shadow_turn(conversation_turn_id: str | None = None) -> None:
+        shadow_submitted = set()
+
+        def submit_shadow_turn(conversation_turn_id: str | None = None, input_id=None) -> None:
             if turn_capture is None:
                 return
+            if conversation_turn_id in shadow_submitted:
+                return
+            shadow_submitted.add(conversation_turn_id)
             # The transcript of a request Gemini already answered arrives only
             # with turn_complete, possibly after its speech left the rolling
             # capture: score that request's own kept audio.
             settled, turn = (
-                request_audio.settle() if request_audio is not None else (False, None)
+                request_audio.settle(input_id=input_id)
+                if request_audio is not None else (False, None)
             )
             if settled:
                 turn_capture.discard_before(request_audio.floor)
@@ -1103,6 +1112,9 @@ class VoiceRuntimeController:
             if turn is None:
                 self._speaker_evidence_unavailable(conversation_turn_id, "no_audio")
                 return
+            record_audio = getattr(session, "_jarvis_record_request_audio", None)
+            if record_audio is not None:
+                record_audio(conversation_turn_id, input_id, turn)
             active_speaker_turn = (
                 paired_turn_capture.snapshot_recent_audio()
                 if paired_turn_capture is not None
@@ -1130,6 +1142,17 @@ class VoiceRuntimeController:
                 )
             shadow_tasks.add(task)
             task.add_done_callback(shadow_tasks.discard)
+
+        if getattr(session, "_jarvis_integrated_lab", False):
+            # An independently finalized transcript is already canonical. Do
+            # not wait for the SDK's later conversation_item_added to verify it.
+            bridge.user_turn_activity_for_input = request_audio.epoch_for_input
+
+            def verify_accepted(turn):
+                if turn.role is ConversationRole.USER:
+                    submit_shadow_turn(turn.turn_id, turn.external_item_id)
+
+            bridge.add_accepted_turn_observer(verify_accepted)
 
         standby_ack_observed = False
         standby_playback_finished = False
@@ -1343,7 +1366,8 @@ class VoiceRuntimeController:
             self._note_committed_user_turn()
             self._cancel_timeout()
             submit_shadow_turn(
-                canonical_user_turn_id(getattr(bridge, "conversation", None), item)
+                canonical_user_turn_id(getattr(bridge, "conversation", None), item),
+                getattr(item, "id", None),
             )
 
         def on_playback_finished(event: PlaybackFinishedEvent) -> None:

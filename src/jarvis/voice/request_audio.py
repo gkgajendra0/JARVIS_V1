@@ -71,6 +71,7 @@ class _Request:
     answered: bool = True  # False: kept speech Gemini has not answered yet
     expect_until: float | None = None  # unanswered: reply expected until then
     completed: bool = False  # provider turn ended; final input follows synchronously
+    input_id: str | None = None
 
 
 def _trim(audio: SpeakerTurnAudio | None, start, end) -> SpeakerTurnAudio | None:
@@ -140,13 +141,40 @@ class RequestAudioBook:
     """Per wake. Not thread-safe: called on the event loop; the capture it
     reads has its own lock."""
 
-    def __init__(self, capture, *, clock=time.monotonic) -> None:
+    def __init__(self, capture, *, clock=time.monotonic, frozen=False) -> None:
         self._capture = capture
         self._clock = clock
         self._requests: OrderedDict[int, _Request] = OrderedDict()
         self._floor: float | None = None
         self._closed = False
         self._binding_lost = False
+        self.frozen = frozen  # restricted integrated lab only
+        self._retired_inputs: set[str] = set()
+        self._speech_epoch: int | None = None
+
+    def bind_input(self, epoch: int, input_id: str) -> bool:
+        """Native input identity is immutable, including after settlement."""
+        if not input_id or input_id in self._retired_inputs or self._binding_lost:
+            return False
+        existing = self.epoch_for_input(input_id)
+        if existing is not None:
+            return existing == epoch
+        request = self._requests.get(epoch)
+        if request is None or request.input_id not in (None, input_id):
+            return False
+        request.input_id = input_id
+        request.answered = True
+        return True
+
+    def epoch_for_input(self, input_id: str) -> int | None:
+        if self._closed or self._binding_lost:
+            return None
+        return next((e for e, r in self._requests.items() if r.input_id == input_id), None)
+
+    def audio_for_input(self, input_id: str) -> SpeakerTurnAudio | None:
+        epoch = self.epoch_for_input(input_id)
+        request = self._requests.get(epoch)
+        return request.audio if request is not None and request.end is not None else None
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -172,6 +200,13 @@ class RequestAudioBook:
 
     def speech_ended(self) -> None:
         """Local VAD: speech ended. Extend requests no newer speech closed."""
+        if self.frozen:
+            request = self._requests.get(self._speech_epoch)
+            if request is not None and request.end is None:
+                self._refresh(request)
+                if request.audio is not None:
+                    request.end = request.audio.end_monotonic
+            return
         for request in self._requests.values():
             if request.end is None:
                 self._refresh(request)
@@ -183,7 +218,12 @@ class RequestAudioBook:
             return
         at = self._clock() if at is None else at
         cut = at - ONSET_MARGIN_SECONDS
+        self._speech_epoch = epoch
         if not self._requests:
+            if self.frozen:
+                self._requests[epoch] = _Request(
+                    epoch=epoch, start=max(cut, self._floor or 0), answered=False
+                )
             return  # nothing answered yet: speech so far stays one request
         for request in self._requests.values():
             if request.end is None and request.epoch < epoch:
@@ -194,17 +234,26 @@ class RequestAudioBook:
             self._requests[epoch] = _Request(epoch=epoch, start=cut, answered=False)
             self._bound()
 
-    def settle(self) -> tuple[bool, SpeakerTurnAudio | None]:
+    def settle(self, *, input_id: str | None = None) -> tuple[bool, SpeakerTurnAudio | None]:
         """A user transcript was accepted. ``(True, audio)``: the audio of the
         request it transcribes (the oldest pending; None if none was heard).
         ``(False, None)``: no request was pending; the caller scores the
         capture as before."""
         if self._binding_lost:
             return True, None  # never fall back to a newer rolling snapshot
-        epoch = next((e for e, r in self._requests.items() if r.answered), None)
+        epoch = (
+            self.epoch_for_input(input_id)
+            if self.frozen
+            else next((e for e, r in self._requests.items() if r.answered), None)
+        )
         if epoch is None:
-            return False, None
+            return (True, None) if self.frozen else (False, None)
         request = self._requests.pop(epoch)
+        if request.input_id is not None:
+            self._retired_inputs.add(request.input_id)
+        if self.frozen and request.end is None:
+            self._advance_floor(request)
+            return True, None  # no finalized acoustic boundary; never guess
         if request.end is None:
             self._refresh(request)
             request.end = (
@@ -251,6 +300,8 @@ class RequestAudioBook:
         will settle it."""
         request = self._requests.pop(epoch, None)
         if request is not None:
+            if request.input_id is not None:
+                self._retired_inputs.add(request.input_id)
             if request.end is None:
                 request.end = self._clock()
             self._advance_floor(request)
@@ -259,6 +310,7 @@ class RequestAudioBook:
     def close(self) -> None:
         self._closed = True
         self._requests.clear()
+        self._retired_inputs.clear()
 
     # --- inspection --------------------------------------------------------
 
@@ -310,6 +362,8 @@ class RequestAudioBook:
     # --- internals ---------------------------------------------------------
 
     def _refresh(self, request: _Request, *, until: float | None = None) -> None:
+        if self.frozen and request.end is not None:
+            return
         try:
             fresh = self._capture.snapshot_recent_audio(clear=False)
         except Exception:

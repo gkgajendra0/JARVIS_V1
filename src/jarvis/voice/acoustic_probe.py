@@ -14,6 +14,7 @@ import json
 import os
 import time
 import wave
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -33,14 +34,18 @@ class ApmTrace:
     or DSP runs on the PortAudio threads. Read results after both devices close.
     """
 
-    def __init__(self, *, max_frames=2000):
+    def __init__(self, *, max_frames=2000, rolling=False):
         if not 1 <= max_frames <= 3000:
             raise ValueError("max_frames must be between 1 and 3000")
         self.max_frames = max_frames
-        self.frames = {name: [] for name in ("raw", "processed", "render")}
+        self.rolling = rolling
+        self.frames = {
+            name: deque(maxlen=max_frames) if rolling else []
+            for name in ("raw", "processed", "render")
+        }
         self.calls = dict.fromkeys(("capture", "render", "delay"), 0)
         self.errors = dict.fromkeys(self.calls, 0)
-        self.delays = []
+        self.delays = deque(maxlen=max_frames) if rolling else []
         self.truncated = False
         self.phases = {}
         self._apm = None
@@ -50,7 +55,8 @@ class ApmTrace:
         entries = self.frames[kind]
         if len(entries) >= self.max_frames:
             self.truncated = True
-            return
+            if not self.rolling:
+                return
         if frame.sample_rate != RATE or frame.num_channels != 1:
             raise ValueError("Probe requires mono 48 kHz PCM")
         entries.append((observed_at, bytes(frame.data)))
@@ -91,7 +97,7 @@ class ApmTrace:
 
         def delay(value):
             self.calls["delay"] += 1
-            if len(self.delays) < self.max_frames:
+            if self.rolling or len(self.delays) < self.max_frames:
                 self.delays.append(value)
             try:
                 return self._originals["set_stream_delay_ms"](value)
@@ -112,6 +118,17 @@ class ApmTrace:
             for name, original in self._originals.items():
                 setattr(self._apm, name, original)
             self._apm = None
+
+    def snapshot(self):
+        """Detach bounded evidence before sealing off the callback threads."""
+        snapshot = ApmTrace(max_frames=self.max_frames)
+        snapshot.frames = {kind: list(entries) for kind, entries in self.frames.items()}
+        snapshot.delays = list(self.delays)
+        snapshot.calls = dict(self.calls)
+        snapshot.errors = dict(self.errors)
+        snapshot.truncated = self.truncated
+        snapshot.phases = dict(self.phases)
+        return snapshot
 
     def summary(self):
         levels = {}
