@@ -264,9 +264,7 @@ async def test_integrated_grouped_native_input_controls_private_playback(
         bridge.lab_input_grace = 0.2
         bridge._jarvis_request_audio = requests
         if native_first:
-            finalizer = ParallelInputFinalizer(
-                bridge, transcribe, quiet_seconds=0.01
-            )
+            finalizer = ParallelInputFinalizer(bridge, transcribe, quiet_seconds=0.01)
 
         def reject():
             requests.close()
