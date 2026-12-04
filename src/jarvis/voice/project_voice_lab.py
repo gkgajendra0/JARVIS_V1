@@ -271,7 +271,18 @@ async def run_voice_lab(
         finalizer = ParallelInputFinalizer(bridge, transcriber)
         input_finalizers.add(finalizer)
 
+        evidence_scope = None
+        input_closed = False
+
         def close_input():
+            nonlocal input_closed
+            if input_closed:
+                return
+            input_closed = True
+            if trace is not None and evidence_scope is not None:
+                snapshot = trace.finish_scope(evidence_scope)
+                if snapshot is not None:
+                    diagnostics.record_acoustic_trace(snapshot)
             input_finalizers.discard(finalizer)
             task = asyncio.create_task(finalizer.aclose())
             input_cleanup.add(task)
@@ -280,6 +291,12 @@ async def run_voice_lab(
         bridge.add_close_observer(close_input)
 
         def observe(frame, observed_at):
+            nonlocal evidence_scope
+            if input_closed:
+                return
+            if trace is not None and evidence_scope is None:
+                # First forwarded conversation frame, not device startup.
+                evidence_scope = trace.start_scope()
             if tap is not None:
                 tap(frame, observed_at)
             finalizer.observe_frame(frame, observed_at)
@@ -316,8 +333,6 @@ async def run_voice_lab(
                 session.llm, lambda: getattr(bridge, "_jarvis_request_audio", None),
                 lambda: bridge.conversation.user_activity_epoch,
             )
-            if acoustic_evidence:
-                bridge.add_close_observer(lambda: diagnostics.record_acoustic_trace(trace))
 
     def memory_factory(memory_runtime, capability_runtime):
         return project_memory_factory(
@@ -352,13 +367,13 @@ async def run_voice_lab(
     if acoustic_evidence:
         from jarvis.voice.acoustic_probe import ApmTrace
 
-        trace = ApmTrace(max_frames=3000, rolling=True)
+        trace = ApmTrace(max_frames=3000, rolling=True, gated=True)
         runtime.audio._lab_acoustic_trace = trace
     try:
         await runtime.run()
     finally:
         if trace is not None:
-            diagnostics.record_acoustic_trace(trace)
+            # No shutdown snapshot: standby/failed wake audio is not retained.
             trace.restore()
         if transcriber is not None:
             import asyncio

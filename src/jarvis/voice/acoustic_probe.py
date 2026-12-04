@@ -12,6 +12,7 @@ import asyncio
 import io
 import json
 import os
+import threading
 import time
 import wave
 from collections import deque
@@ -34,7 +35,7 @@ class ApmTrace:
     or DSP runs on the PortAudio threads. Read results after both devices close.
     """
 
-    def __init__(self, *, max_frames=2000, rolling=False):
+    def __init__(self, *, max_frames=2000, rolling=False, gated=False):
         if not 1 <= max_frames <= 3000:
             raise ValueError("max_frames must be between 1 and 3000")
         self.max_frames = max_frames
@@ -50,16 +51,56 @@ class ApmTrace:
         self.phases = {}
         self._apm = None
         self._originals = {}
+        self._lock = threading.RLock()
+        self._active = not gated
+        self._scope = 0
 
-    def _record(self, kind, frame, observed_at):
-        entries = self.frames[kind]
-        if len(entries) >= self.max_frames:
-            self.truncated = True
-            if not self.rolling:
+    def _record(self, kind, frame, observed_at, *, pcm=None):
+        with self._lock:
+            if not self._active:
                 return
-        if frame.sample_rate != RATE or frame.num_channels != 1:
-            raise ValueError("Probe requires mono 48 kHz PCM")
-        entries.append((observed_at, bytes(frame.data)))
+            entries = self.frames[kind]
+            if len(entries) >= self.max_frames:
+                self.truncated = True
+                if not self.rolling:
+                    return
+            if frame.sample_rate != RATE or frame.num_channels != 1:
+                raise ValueError("Probe requires mono 48 kHz PCM")
+            entries.append((observed_at, bytes(frame.data) if pcm is None else pcm))
+
+    def _clear_scope(self):
+        for entries in self.frames.values():
+            entries.clear()
+        self.delays.clear()
+        self.calls = dict.fromkeys(self.calls, 0)
+        self.errors = dict.fromkeys(self.errors, 0)
+        self.truncated = False
+        self.phases.clear()
+
+    def start_scope(self):
+        """Start an explicit wake's evidence; never retain preceding standby."""
+        with self._lock:
+            self._scope += 1
+            self._clear_scope()
+            self._active = True
+            return self._scope
+
+    def finish_scope(self, token):
+        """Atomically detach one wake, disable recording and clear live buffers."""
+        with self._lock:
+            if not self._active or token != self._scope:
+                return None
+            snapshot = self.snapshot()
+            self._active = False
+            self._clear_scope()
+            return snapshot
+
+    def _current_scope(self):
+        with self._lock:
+            return self._scope if self._active else None
+
+    def _same_scope(self, token):
+        return token is not None and self._active and token == self._scope
 
     def install(self, apm):
         if self._apm is not None:
@@ -76,34 +117,57 @@ class ApmTrace:
 
         def capture(frame):
             observed_at = time.monotonic()
-            self.calls["capture"] += 1
-            self._record("raw", frame, observed_at)
+            token = self._current_scope()
+            raw = bytes(frame.data) if token is not None else None
+            failed = False
             try:
-                result = self._originals["process_stream"](frame)
+                return self._originals["process_stream"](frame)
             except Exception:
-                self.errors["capture"] += 1
+                failed = True
                 raise
-            self._record("processed", frame, observed_at)
-            return result
+            finally:
+                # Do not hold the diagnostic lock while native DSP runs.
+                # Commit both sides of a capture together, in the same scope.
+                with self._lock:
+                    if self._same_scope(token):
+                        self.calls["capture"] += 1
+                        self.errors["capture"] += int(failed)
+                        self._record("raw", frame, observed_at, pcm=raw)
+                        if not failed:
+                            self._record("processed", frame, observed_at)
 
         def render(frame):
-            self.calls["render"] += 1
-            self._record("render", frame, time.monotonic())
+            observed_at = time.monotonic()
+            token = self._current_scope()
+            pcm = bytes(frame.data) if token is not None else None
+            failed = False
             try:
                 return self._originals["process_reverse_stream"](frame)
             except Exception:
-                self.errors["render"] += 1
+                failed = True
                 raise
+            finally:
+                with self._lock:
+                    if self._same_scope(token):
+                        self.calls["render"] += 1
+                        self.errors["render"] += int(failed)
+                        self._record("render", frame, observed_at, pcm=pcm)
 
         def delay(value):
-            self.calls["delay"] += 1
-            if self.rolling or len(self.delays) < self.max_frames:
-                self.delays.append(value)
+            token = self._current_scope()
+            failed = False
             try:
                 return self._originals["set_stream_delay_ms"](value)
             except Exception:
-                self.errors["delay"] += 1
+                failed = True
                 raise
+            finally:
+                with self._lock:
+                    if self._same_scope(token):
+                        self.calls["delay"] += 1
+                        self.errors["delay"] += int(failed)
+                        if self.rolling or len(self.delays) < self.max_frames:
+                            self.delays.append(value)
 
         try:
             apm.process_stream = capture
@@ -121,14 +185,15 @@ class ApmTrace:
 
     def snapshot(self):
         """Detach bounded evidence before sealing off the callback threads."""
-        snapshot = ApmTrace(max_frames=self.max_frames)
-        snapshot.frames = {kind: list(entries) for kind, entries in self.frames.items()}
-        snapshot.delays = list(self.delays)
-        snapshot.calls = dict(self.calls)
-        snapshot.errors = dict(self.errors)
-        snapshot.truncated = self.truncated
-        snapshot.phases = dict(self.phases)
-        return snapshot
+        with self._lock:
+            snapshot = ApmTrace(max_frames=self.max_frames)
+            snapshot.frames = {kind: list(entries) for kind, entries in self.frames.items()}
+            snapshot.delays = list(self.delays)
+            snapshot.calls = dict(self.calls)
+            snapshot.errors = dict(self.errors)
+            snapshot.truncated = self.truncated
+            snapshot.phases = dict(self.phases)
+            return snapshot
 
     def summary(self):
         levels = {}

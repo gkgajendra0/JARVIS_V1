@@ -40,3 +40,10 @@
 ## Validation record
 
 Pending. Offline success must remain separate from API, hardware and conversational acceptance.
+
+
+## Independent review follow-up
+
+The checkpoint 3759c3cb is preserved. Follow-up changes fail closed on missing input IDs, generation-only request creation, ambiguous unbound multi-segment speech and detectable lost request boundaries. This is deliberately conservative: a legitimate paused question may be rejected until all constituent speech segments can be independently associated and verified. No full ADC continuity proof is claimed. The new sink discards forward resampler history on cancellation while keeping reverse reference continuous. Optional acoustic capture is enabled only by the first forwarded conversation frame and detached at wake close, with no standby/shutdown snapshot. Callback capture pairs and snapshots are synchronized without holding the diagnostic lock across native DSP.
+
+The API acceptance, physical echo trigger, genuine barge-in, playback hardware tail and complete multi-segment ownership remain unqualified. The native server interruption path has not been disabled. Offline test execution and hosted CI are not attested by this document. Do not activate production or enable Paid fallback.
