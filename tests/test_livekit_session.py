@@ -541,3 +541,50 @@ def test_transcript_visibility_logs_canonical_words_and_masks_credentials(
         assert f"session_id={bridge.conversation.session_id}" in caplog.text
     assert bridge.conversation.turns[0].text == "I own a City"
     assert bridge.conversation.turns[-1].text == "Here is " + key
+
+
+@pytest.mark.asyncio
+async def test_lab_final_waits_for_exact_local_boundary_and_deduplicates():
+    import asyncio
+
+    session, bridge = active_bridge()
+    bridge.conversation.begin_user_activity()
+    ready = [False]
+    rejected = []
+    bridge.user_turn_activity_for_input = lambda identity: 1 if identity == "bound" else None
+    bridge.lab_input_ready = lambda identity: ready[0]
+    bridge.lab_input_waiting = lambda identity: not ready[0]
+    bridge.lab_input_grace = .2
+    bridge.lab_input_rejected = lambda: rejected.append(True)
+    event = UserInputTranscribedEvent(transcript="A complete question", is_final=True,
+        item_id="bound")
+    session.emit("user_input_transcribed", event)
+    session.emit("user_input_transcribed", event)
+    assert not bridge.conversation.turns
+    assert bridge.has_deferred_lab_input("bound")
+    ready[0] = True
+    bridge.flush_lab_input()
+    session.emit("conversation_item_added", ConversationItemAddedEvent(
+        item=message("bound", "user", "A complete question")))
+    await asyncio.sleep(0)
+    assert len(bridge.conversation.turns) == 1
+    assert not rejected and not bridge.has_deferred_lab_input("bound")
+
+
+@pytest.mark.asyncio
+async def test_lab_deferred_final_times_out_without_accepting_or_borrowing_audio():
+    import asyncio
+
+    session, bridge = active_bridge()
+    bridge.conversation.begin_user_activity()
+    rejected = asyncio.Event()
+    bridge.user_turn_activity_for_input = lambda identity: 1 if identity == "bound" else None
+    bridge.lab_input_ready = lambda identity: False
+    bridge.lab_input_waiting = lambda identity: True
+    bridge.lab_input_grace = .01
+    bridge.lab_input_rejected = rejected.set
+    session.emit("user_input_transcribed", UserInputTranscribedEvent(
+        transcript="A complete question", is_final=True, item_id="bound"))
+    await asyncio.wait_for(rejected.wait(), 1)
+    assert not bridge.conversation.turns
+    assert not bridge.has_deferred_lab_input("bound")

@@ -140,3 +140,141 @@ async def test_stock_gemini_late_final_input_releases_private_audio_and_transcri
             await asyncio.sleep(0.01)
         assert speaker.frames == [pcm]
         assert "".join(captions.text) == "The private hotel."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_score,consensus,should_play", [
+    (.70, True, True), (.20, True, False), (None, True, False), (.70, False, False),
+])
+async def test_integrated_grouped_native_input_controls_private_playback(
+    monkeypatch, second_score, consensus, should_play,
+):
+    """Real adapter/bridge/settlement/output gate; only network and biometrics simulated."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from jarvis.identity.speaker_turn import InMemorySpeakerTurnCapture
+    from jarvis.voice.canonical_active_speaker_runtime import (
+        CanonicalActiveSpeakerRuntimeController,
+    )
+    from jarvis.voice.gemini_input_finality import (
+        enable_input_finality, enable_lab_input_binding,
+    )
+    from jarvis.voice.request_audio import RequestAudioBook
+
+    async def no_network(_self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(realtime_api.RealtimeSession, "_main_task", no_network)
+    model = realtime_api.RealtimeModel(
+        api_key="offline-test-only", input_audio_transcription={},
+        output_audio_transcription={},
+    )
+    conversation = ConversationSession()
+    conversation.start()
+    clock = [100.0]
+    capture = InMemorySpeakerTurnCapture()
+    requests = RequestAudioBook(capture, clock=lambda: clock[0], frozen=True)
+    enable_input_finality(model)
+    enable_lab_input_binding(model, lambda: requests, lambda: conversation.user_activity_epoch)
+    evidence = SpeakerTurnEvidenceBook(threshold=.45, enforce=True, follow_up=False)
+    settlement = ReplySettlement(speech_feed=True,
+        activity_epoch=lambda: conversation.user_activity_epoch)
+    speaker, captions = Speaker(), Captions()
+    closing = asyncio.Event()
+    accepted = asyncio.Event()
+    tasks = []
+    scores = iter([.80, second_score])
+    inspected = []
+
+    async def inspect_part(part, **kwargs):
+        inspected.append(part.samples.copy())
+        return next(scores), "offline-simulated"
+
+    runtime = SimpleNamespace(_speaker_evidence=evidence, _inspect_shadow_turn=inspect_part)
+
+    def segment(value):
+        conversation.begin_user_activity()
+        requests.onset(conversation.user_activity_epoch, at=clock[0]+.3)
+        for _ in range(100):
+            capture.push_frame(
+                np.full(960, value, np.int16).tobytes(),
+                sample_rate=48000, num_channels=1, samples_per_channel=960,
+                observed_at_monotonic=clock[0],
+            )
+            clock[0] += .02
+        requests.speech_ended()
+
+    async with AgentSession(llm=model) as session:
+        session.output.audio = speaker
+        session.output.transcription = captions
+        bridge = LiveKitConversationBridge(session, conversation,
+            LiveContext(max_recent_turns=8), show_transcript=False)
+        bridge.user_turn_activity_for_input = requests.epoch_for_input
+        bridge.lab_input_ready = requests.acceptable_input
+        bridge.lab_input_waiting = requests.waiting_boundary
+        bridge.lab_input_grace = .2
+
+        def reject():
+            requests.close()
+            closing.set()
+
+        bridge.lab_input_rejected = reject
+        bridge.add_accepted_turn_observer(evidence.observe_turn)
+        bridge.add_accepted_turn_observer(settlement.observe)
+
+        def verify(turn):
+            if turn.role is not ConversationRole.USER:
+                return
+            parts = requests.segments_for_input(turn.external_item_id)
+            _, audio = requests.settle(input_id=turn.external_item_id)
+            assert audio is not None and len(parts) == 2
+            tasks.append(asyncio.create_task(
+                CanonicalActiveSpeakerRuntimeController._inspect_grouped_shadow_turn(
+                    runtime, parts, conversation_turn_id=turn.turn_id)))
+            accepted.set()
+
+        bridge.add_accepted_turn_observer(verify)
+        session.on("speech_created", lambda _event: settlement.speech_started())
+        gate = PrivateOutputGate(evidence=evidence, settlement=settlement,
+            released=lambda: True, closing=closing.is_set, transcript_wait=1,
+            on_denied=lambda _turn: closing.set())
+        register_output_gate(session, gate)
+        await asyncio.wait_for(session.start(JarvisVoiceAgent()), 3)
+        rt = next(iter(model._sessions))
+        segment(1000)
+        segment(2000)
+        rt._start_new_generation()
+        pcm = b"\x01\x00" * 240
+        rt._handle_server_content(types.LiveServerContent(
+            input_transcription=types.Transcription(text="Which hotel?"),
+            output_transcription=types.Transcription(text="The private hotel."),
+            model_turn=types.Content(role="model", parts=[
+                types.Part(inline_data=types.Blob(data=pcm, mime_type="audio/pcm"))]),
+            generation_complete=True,
+        ))
+        await asyncio.sleep(.05)
+        assert not accepted.is_set() and speaker.frames == [] and captions.text == []
+        if consensus:
+            pending, finish = model._jarvis_input_boundary
+            assert finish(pending(), "Which hotel?")
+            await asyncio.wait_for(accepted.wait(), 1)
+            await asyncio.gather(*tasks)
+        rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+        for _ in range(100):
+            if closing.is_set() or speaker.frames:
+                break
+            await asyncio.sleep(.01)
+        if should_play:
+            assert speaker.frames == [pcm]
+            assert not closing.is_set()
+        else:
+            assert speaker.frames == [] and captions.text == []
+            assert closing.is_set()
+        if consensus:
+            assert len(inspected) == 2
+            assert np.all(inspected[0] == 1000)
+            assert np.all(inspected[1] == 2000)
+        else:
+            assert not accepted.is_set() and not inspected

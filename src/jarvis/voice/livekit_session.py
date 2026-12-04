@@ -399,6 +399,8 @@ class LiveKitConversationBridge:
         self._handoff_error_handler = None
         self._seen_item_ids: set[str] = set()
         self._transcript_committed_user_turn_ids: set[str] = set()
+        self._lab_pending_final = None
+        self._lab_pending_timer = None
         self._accepted_turn_observers: list[AcceptedTurnObserver] = []
         # Runtime hook: the activity a final user transcript belongs to (the
         # request Gemini answered first), or None for the latest activity.
@@ -589,17 +591,61 @@ class LiveKitConversationBridge:
             self._transcript_committed_user_turn_ids.discard(turn.turn_id)
             break
 
-    def _lab_input_acceptable(self, item_id) -> bool:
-        binding = getattr(self, "user_turn_activity_for_input", None)
-        if binding is None:
-            return True
-        ready = getattr(self, "lab_input_ready", None)
-        if binding(item_id) is not None and (ready is None or ready(item_id)):
-            return True
+    def _clear_lab_pending(self):
+        if self._lab_pending_timer is not None:
+            self._lab_pending_timer.cancel()
+            self._lab_pending_timer = None
+        self._lab_pending_final = None
+
+    def has_deferred_lab_input(self, identity) -> bool:
+        return (
+            self._lab_pending_final is not None
+            and self._lab_pending_final[0] == identity
+        )
+
+    def _reject_lab_input(self):
+        self._clear_lab_pending()
         LOGGER.warning("Lab input rejected | reason=input_identity_or_audio_unresolved")
         reject = getattr(self, "lab_input_rejected", None)
         if reject is not None:
             reject()
+
+    def flush_lab_input(self):
+        """Called by the same request book's local acoustic boundary event."""
+        pending = self._lab_pending_final
+        if pending is None:
+            return
+        identity, _, replay = pending
+        if self.lab_input_ready(identity):
+            self._clear_lab_pending()
+            replay()
+        elif not self.lab_input_waiting(identity):
+            self._reject_lab_input()
+
+    def _lab_input_acceptable(self, item_id, text, replay) -> bool:
+        binding = getattr(self, "user_turn_activity_for_input", None)
+        if binding is None:
+            return True
+        ready = getattr(self, "lab_input_ready", None)
+        waiting = getattr(self, "lab_input_waiting", None)
+        if binding(item_id) is not None:
+            if ready is None or ready(item_id):
+                if self.has_deferred_lab_input(item_id):
+                    self._clear_lab_pending()
+                return True
+            if waiting is not None and waiting(item_id):
+                # Provider final and local VAD EOS may arrive in either order.
+                # Hold only one EXACT bound final, never authorize until EOS.
+                if self._lab_pending_final is not None:
+                    if self._lab_pending_final[:2] != (item_id, text):
+                        self._reject_lab_input()
+                    return False
+                self._lab_pending_final = (item_id, text, replay)
+                self._lab_pending_timer = asyncio.get_running_loop().call_later(
+                    self.lab_input_grace, self._reject_lab_input,
+                )
+                return False
+        self._reject_lab_input()
         return False
 
     def _on_user_input_transcribed(self, event: UserInputTranscribedEvent) -> None:
@@ -615,7 +661,9 @@ class LiveKitConversationBridge:
         item_id = self._normalized_item_id(getattr(event, "item_id", None))
         if item_id is not None and item_id in self._seen_item_ids:
             return
-        if not self._lab_input_acceptable(item_id):
+        if not self._lab_input_acceptable(
+            item_id, text, lambda: self._on_user_input_transcribed(event)
+        ):
             return
         if self._current_generation_user_turn(text, item_id) is not None:
             if item_id is not None:
@@ -660,7 +708,9 @@ class LiveKitConversationBridge:
             if item_id is not None:
                 self._seen_item_ids.add(item_id)
             return
-        if role is ConversationRole.USER and not self._lab_input_acceptable(item_id):
+        if role is ConversationRole.USER and not self._lab_input_acceptable(
+            item_id, text, lambda: self._on_conversation_item_added(event)
+        ):
             return
 
         if role is ConversationRole.ASSISTANT:
@@ -703,6 +753,7 @@ class LiveKitConversationBridge:
         self.conversation.fail()
 
     def _on_close(self, event: CloseEvent) -> None:
+        self._clear_lab_pending()
         if event.error is not None or event.reason is CloseReason.ERROR:
             self.conversation.fail()
         else:

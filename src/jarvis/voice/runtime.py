@@ -1166,6 +1166,7 @@ class VoiceRuntimeController:
                 raise RuntimeError("integrated voice lab requires request PCM")
             bridge.user_turn_activity_for_input = request_audio.epoch_for_input
             bridge.lab_input_ready = request_audio.acceptable_input
+            bridge.lab_input_waiting = request_audio.waiting_boundary
 
             def reject_input():
                 request_audio.close()
@@ -1575,6 +1576,8 @@ class VoiceRuntimeController:
                 output.off("playback_started", on_transport_playback_started)
                 handoff.close()
             self.audio.deactivate_session()
+            if getattr(session, "_jarvis_integrated_lab", False):
+                bridge._clear_lab_pending()
             await session.aclose()
             if bridge.conversation.status is ConversationStatus.FAILED:
                 self._follow_up_requested_after = None

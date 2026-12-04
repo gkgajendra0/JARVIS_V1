@@ -169,6 +169,7 @@ async def test_real_audio_gate_waits_for_an_async_decision():
     )
 
 
+@pytest.mark.skipif(not _real_livekit(), reason="needs the real LiveKit SDK")
 @pytest.mark.asyncio
 async def test_lab_project_gate_discards_inflight_frame_after_physical_clear():
     import asyncio
@@ -203,6 +204,7 @@ async def test_lab_project_gate_discards_inflight_frame_after_physical_clear():
     gate.detach()
 
 
+@pytest.mark.skipif(not _real_livekit(), reason="needs the real LiveKit SDK")
 @pytest.mark.asyncio
 async def test_lab_personal_lease_wait_cannot_enqueue_after_cancel():
     import asyncio

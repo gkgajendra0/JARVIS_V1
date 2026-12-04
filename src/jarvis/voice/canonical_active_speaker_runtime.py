@@ -430,6 +430,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             attached_turn_end = weakref.WeakSet()
 
             def provider_turn_complete(_event=None):
+                identity = None
                 # Gemini's turn is over (the pinned plugin emits
                 # input_speech_stopped from _mark_current_generation_done, on
                 # turn_complete); the final transcript, if Gemini heard words,
@@ -468,6 +469,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     # this delayed cleanup touch a later request or wake.
                     if self._live_session is not session:
                         return
+                    if (book is not None and book.frozen
+                            and bridge.has_deferred_lab_input(identity)):
+                        return  # the existing follow-up grace owns this final
                     if book is None or book.drop_completed(epoch, token):
                         awaiting_input.pop(epoch, None)
 
@@ -496,6 +500,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             self._last_user_turn_id = None
             if voice_session_observer is not None:
                 voice_session_observer(session, bridge)
+            if getattr(session, "_jarvis_integrated_lab", False):
+                bridge.lab_input_grace = FOLLOW_UP_TRANSCRIPT_GRACE
             # Only owner conversation sessions use project memory. System
             # sessions (startup/status/work-delivery speech, update approval)
             # never save turns to, or receive context from, project history.
@@ -808,6 +814,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                             # Speech after Gemini began answering is a new
                             # request: it ends the kept audio of older ones.
                             book.onset(bridge.conversation.user_activity_epoch)
+                            if book.frozen:
+                                bridge.flush_lab_input()
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
@@ -838,6 +846,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 book = getattr(self, "_request_audio", None)
                 if book is not None:
                     book.speech_ended()
+                    if book.frozen:
+                        bridge.flush_lab_input()
                 if config.follow_up_window_bounded and self._window_speech:
                     # Speech that began inside the window may end after it:
                     # leave time for its final transcript to arrive.

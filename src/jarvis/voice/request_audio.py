@@ -192,6 +192,10 @@ class RequestAudioBook:
         request.consensus = True
         return True
 
+    def waiting_boundary(self, input_id: str) -> bool:
+        request = self._requests.get(self.epoch_for_input(input_id))
+        return request is not None and request.end is None
+
     def acceptable_input(self, input_id: str) -> bool:
         epoch = self.epoch_for_input(input_id)
         request = self._requests.get(epoch)
@@ -247,16 +251,15 @@ class RequestAudioBook:
         """Gemini started answering speech of this activity (no transcript)."""
         if self._closed or self._binding_lost:
             return
+        if self.frozen:
+            # Only local onset creates a request. Completion cleanup is by
+            # exact input ID; do not retire a final awaiting its VAD boundary.
+            return
         # The pinned provider emits final input in the same call as turn end.
         # A completed entry still present at the NEXT generation had no words.
-        # Retire it before any later transcript can consume its speaker audio.
         for old_epoch in [e for e, r in self._requests.items() if r.completed]:
             self.drop(old_epoch)
         kept = self._requests.get(epoch)
-        if self.frozen:
-            # Only a local onset may create a request in this mode. A provider
-            # generation (including a tool continuation) cannot invent one.
-            return
         if kept is not None:
             kept.answered = True
             if kept.end is None:

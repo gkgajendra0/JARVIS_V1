@@ -15,7 +15,7 @@ discarded.
 
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 
-from jarvis.voice.lab_voice_output import lab_cancellation_token
+from jarvis.voice.lab_output_boundary import lab_cancellation_token
 
 
 class ProjectAudioGate(AudioOutput):
