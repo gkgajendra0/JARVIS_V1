@@ -2,6 +2,8 @@
 
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 
+from jarvis.voice.lab_voice_output import lab_cancellation_token
+
 
 class PersonalContextAudioOutput(AudioOutput):
     def __init__(self, output, personal):
@@ -19,7 +21,13 @@ class PersonalContextAudioOutput(AudioOutput):
         self.on("playback_finished", self._finished)
 
     async def capture_frame(self, frame):
-        if await self._personal.allow_audio():
+        token = lab_cancellation_token(self._output)
+        allowed = await self._personal.allow_audio()
+        if token is not None and (
+            self._detached or token != lab_cancellation_token(self._output)
+        ):
+            return  # a revoked/in-flight lease check cannot enqueue old PCM
+        if allowed:
             await super().capture_frame(frame)
             await self._next_in_chain.capture_frame(frame)
         else:

@@ -143,7 +143,9 @@ def test_grouped_request_keeps_all_segments_and_requires_consensus():
     assert book.certify_consensus("paused")
     first, second = book.segments_for_input("paused")
     assert np.all(first.samples == 1000)
-    assert np.all(second.samples == 2000)
+    assert np.all(second.samples[:19200] == 0)
+    assert np.all(second.samples[19200:] == 2000)
+    assert np.array_equal(np.concatenate([first.samples, second.samples]), complete.samples)
     assert book.settle(input_id="paused") == (True, complete)
     assert book.pending_epochs() == ()
     assert not book.certify_consensus("paused")
@@ -183,3 +185,19 @@ def test_native_completion_only_marks_exact_request():
     assert epoch == 2
     assert book.drop_completed(epoch, token)
     assert book.epoch_for_input("first") == 1
+
+
+def test_grouped_request_rejects_changed_pcm_prefix():
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    # Replace capture with a different signal at the same timestamps. It must
+    # not be possible to certify the new PCM using the old segment verdict.
+    capture.clear()
+    clock[0] = 100.0
+    feed(capture, clock, 9000, 2)
+    book.onset(2, at=clock[0]+.3)
+    feed(capture, clock, 2000, 2)
+    book.speech_ended()
+    assert not book.bind_input(2, "changed")

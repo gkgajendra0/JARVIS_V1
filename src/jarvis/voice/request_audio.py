@@ -73,7 +73,6 @@ class _Request:
     completed: bool = False  # provider turn ended; final input follows synchronously
     input_id: str | None = None
     ambiguous: bool = False  # lost or uncertain acoustic boundary
-    segment_start: float | None = None
     parts: tuple[SpeakerTurnAudio, ...] = ()
     consensus: bool = False
 
@@ -209,7 +208,29 @@ class RequestAudioBook:
 
     def _freeze_segment(self, request, *, until=None):
         self._refresh(request, until=until)
-        segment = _trim(request.audio, request.segment_start, until)
+        audio = request.audio
+        segment = audio
+        if audio is not None and request.parts:
+            # Verify that all previously frozen bytes still form the exact
+            # prefix. Cover EVERY remaining sample, including inter-VAD gaps.
+            prefix = np.concatenate([part.samples for part in request.parts])
+            size = prefix.size
+            boundary = request.parts[-1].end_monotonic
+            if (
+                audio.sample_rate != request.parts[0].sample_rate
+                or audio.samples.size <= size
+                or not np.array_equal(audio.samples[:size], prefix)
+                or boundary is None or audio.end_monotonic is None
+                or audio.end_monotonic <= boundary
+            ):
+                segment = None
+            else:
+                segment = SpeakerTurnAudio(
+                    samples=audio.samples[size:].copy(),
+                    sample_rate=audio.sample_rate,
+                    start_monotonic=boundary,
+                    end_monotonic=audio.end_monotonic,
+                )
         if request.ambiguous or segment is None or segment.end_monotonic is None:
             request.ambiguous = True
             request.audio = None
@@ -281,7 +302,6 @@ class RequestAudioBook:
                     self._requests.pop(old.epoch)
                 if valid:
                     previous.epoch = epoch
-                    previous.segment_start = max(cut, previous.end)
                     previous.end = None
                     previous.expect_until = None
                     self._requests[epoch] = previous
@@ -300,7 +320,7 @@ class RequestAudioBook:
                     cut = max(cut, old.end)
             cut = max(cut, self._floor or 0)
             self._requests[epoch] = _Request(
-                epoch=epoch, start=cut, segment_start=cut, answered=False,
+                epoch=epoch, start=cut, answered=False,
             )
             self._bound()
             return

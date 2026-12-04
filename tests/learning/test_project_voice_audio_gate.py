@@ -167,3 +167,72 @@ async def test_real_audio_gate_waits_for_an_async_decision():
     await exercise_async_gate(
         AudioOutput, AudioOutputCapabilities, ProjectAudioGate, frame
     )
+
+
+@pytest.mark.asyncio
+async def test_lab_project_gate_discards_inflight_frame_after_physical_clear():
+    import asyncio
+    import numpy as np
+    from livekit import rtc
+    from jarvis.voice.lab_voice_output import LabVoiceOutput
+    from jarvis.voice.project_voice_audio import ProjectAudioGate
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Turns:
+        async def response_audio_allowed(self):
+            started.set()
+            await release.wait()
+            return True
+
+    output = LabVoiceOutput(output_device=None)
+    gate = ProjectAudioGate(output, Turns())
+    frame = rtc.AudioFrame(np.ones(480, np.int16).tobytes(), 48000, 1, 480)
+    task = asyncio.create_task(gate.capture_frame(frame))
+    await started.wait()
+    output.clear_buffer()
+    release.set()
+    await task
+    assert not output._buffer
+    await gate.capture_frame(frame)
+    assert not output._buffer  # same cancelled segment
+    gate.flush()
+    await gate.capture_frame(frame)
+    assert len(output._buffer) == 960
+    gate.detach()
+
+
+@pytest.mark.asyncio
+async def test_lab_personal_lease_wait_cannot_enqueue_after_cancel():
+    import asyncio
+    import numpy as np
+    from livekit import rtc
+    from jarvis.voice.lab_voice_output import LabVoiceOutput
+    from jarvis.voice.personal_context_audio import PersonalContextAudioOutput
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Personal:
+        def bind_audio_clear(self, clear):
+            self.clear = clear
+        async def allow_audio(self):
+            started.set()
+            await release.wait()
+            return True
+        def playback_finished(self):
+            pass
+        def close(self):
+            pass
+
+    output = LabVoiceOutput(output_device=None)
+    gate = PersonalContextAudioOutput(output, Personal())
+    frame = rtc.AudioFrame(np.ones(480, np.int16).tobytes(), 48000, 1, 480)
+    task = asyncio.create_task(gate.capture_frame(frame))
+    await started.wait()
+    output.clear_buffer()
+    release.set()
+    await task
+    assert not output._buffer
+    gate.detach()

@@ -13,6 +13,20 @@ from livekit import rtc
 from jarvis.voice.audio import LocalAudioOutput
 
 
+def lab_cancellation_token(output):
+    """Observe the same physical cancellation boundary through SDK wrappers.
+
+    Return None for existing non-lab output paths. No new queue or authority.
+    """
+    for _ in range(8):
+        if isinstance(output, LabVoiceOutput):
+            return (output, output._generation)
+        output = getattr(output, "next_in_chain", None)
+        if output is None:
+            break
+    return None
+
+
 class LabVoiceOutput(LocalAudioOutput):
     def __init__(self, *, max_buffer_seconds=30.0, **kwargs):
         if not .01 <= max_buffer_seconds <= 30:

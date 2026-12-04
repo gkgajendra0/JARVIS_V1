@@ -56,3 +56,5 @@ Reviewed the actual LiveKit Google adapter at tag `livekit-agents@1.8.3` and Gem
 Sources: https://github.com/livekit/agents/blob/livekit-agents%401.8.3/livekit-plugins/livekit-plugins-google/livekit/plugins/google/realtime/realtime_api.py ; https://ai.google.dev/gemini-api/docs/live-guide
 
 Limits: independent consensus may be unavailable or late; multi-segment input then fails closed. Short segments still use the existing quality threshold. The SDK exposes no reliable sample-index identity for automatic provider VAD, so temporal association and physical echo rejection remain qualification items. No offline suite or physical acceptance is attested by this commit. Do not deploy to production until both pass.
+
+All grouped verification clips must exactly partition the transcription PCM, including gaps; a changed prefix is rejected. The project and personal output wrappers now consult the same opt-in physical cancellation token across asynchronous context/lease checks. This prevents already pending frames from crossing a hardware-buffer clear. Non-lab sinks return no token and keep the existing behavior.
