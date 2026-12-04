@@ -350,6 +350,15 @@ class _Outcome:
     reason: str = ""
 
 
+def _lab_speaker_denied(outcome) -> bool:
+    # Clarifications and legitimate not-saved results are user-facing outcomes,
+    # not evidence failures. Existing consent and output gates remain in charge.
+    return bool(
+        outcome is not None and outcome.status == "not_saved"
+        and outcome.reason in {"speaker_not_owner", "speaker_unverified"}
+    )
+
+
 @dataclass
 class _Delivered:
     turn: object
@@ -1671,7 +1680,7 @@ class VoiceProjectTurns:
                 return
             if getattr(self._session, "_jarvis_integrated_lab", False) and source is not None:
                 outcome = self._outcome_if_done(source)
-                if outcome is not None and outcome.status != "ready":
+                if _lab_speaker_denied(outcome):
                     return  # denied input must not launch a replacement generation
             attempts = self._repair_attempts.get(key, 0)
             self._repair_attempts[key] = attempts + 1
@@ -2404,7 +2413,7 @@ class VoiceProjectTurns:
                     return False
                 if getattr(self._session, "_jarvis_integrated_lab", False):
                     outcome = self._outcome_if_done(source)
-                    if outcome is not None and outcome.status != "ready":
+                    if _lab_speaker_denied(outcome):
                         return False
         if (
             epoch

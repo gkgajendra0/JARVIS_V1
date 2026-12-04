@@ -44,6 +44,7 @@ from jarvis.voice.runtime import VoiceRuntimeController, VoiceRuntimeState
 from jarvis.voice.speaker_turn_evidence import (
     SpeakerTurnEvidenceBook,
     UnavailableSpeakerEvidence,
+    combine_grouped_speaker_scores,
 )
 from jarvis.voice.work_tools import WorkAgentTools
 from jarvis.work.models import WorkDeliveryKind, WorkState
@@ -389,10 +390,15 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 if turn.role is not ConversationRole.USER:
                     return
                 epoch = getattr(turn, "user_activity_epoch", None)
-                for waiting in [
-                    e for e in awaiting_input if epoch is None or e <= epoch
-                ]:
-                    awaiting_input.pop(waiting, None)
+                book = getattr(self, "_request_audio", None)
+                pending = (
+                    set(book.pending_epochs())
+                    if book is not None and book.frozen else None
+                )
+                for waiting in list(awaiting_input):
+                    if (pending is None and (epoch is None or waiting <= epoch)
+                        or pending is not None and (waiting == epoch or waiting not in pending)):
+                        awaiting_input.pop(waiting, None)
 
             def rearm_after_held_reply(turn):
                 # The final transcript is in. The base runtime stops the timer
@@ -430,13 +436,24 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 # follows at once. With none (noise answered), nothing more
                 # will come: stop waiting for it after a short grace.
                 book = getattr(self, "_request_audio", None)
-                completed = (
-                    book.turn_complete()
-                    if book is not None
-                    else (
-                        (next(iter(awaiting_input)), None) if awaiting_input else None
+                if book is not None and book.frozen:
+                    try:
+                        native = session.current_agent.realtime_llm_session
+                        for _ in range(4):
+                            inner = getattr(native, "inner", None)
+                            if inner is None:
+                                break
+                            native = inner
+                        generation = getattr(native, "_current_generation", None)
+                        identity = getattr(generation, "input_id", None)
+                    except Exception:  # no identity: never retire another request
+                        identity = None
+                    completed = book.turn_complete(input_id=identity)
+                else:
+                    completed = (
+                        book.turn_complete() if book is not None else
+                        ((next(iter(awaiting_input)), None) if awaiting_input else None)
                     )
-                )
                 if completed is None:
                     return
                 epoch, token = completed
@@ -1396,6 +1413,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         # (it began after Gemini answered the earlier request) is still a new
         # request even when this epoch already has an accepted turn.
         unanswered = book is not None and book.unanswered(epoch)
+        if book is not None and book.frozen and epoch not in book.pending_epochs():
+            return
         if settlement.current_request(epoch) is not None and not unanswered:
             return
         try:
@@ -2047,17 +2066,37 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             if self._routing_runtime is not None:
                 await self._routing_runtime.aclose()
 
+    async def _inspect_grouped_shadow_turn(self, parts, *, conversation_turn_id):
+        evidence = self._speaker_evidence
+        results = []
+        # Reuse the exact single-segment VAD, quality and enrolled model checks.
+        # Never publish a partial owner verdict, and never average away a second
+        # speaker. Sequential calls avoid introducing concurrent model access.
+        try:
+            for index, part in enumerate(parts):
+                result = await self._inspect_shadow_turn(
+                    part, audio_turn_id=f"{conversation_turn_id}-part-{index + 1}",
+                    conversation_turn_id=None,
+                )
+                results.append(result)
+            score, reason = combine_grouped_speaker_scores(results)
+        except Exception:
+            LOGGER.exception("Grouped speaker verification failed")
+            score, reason = None, "group_scoring_failed"
+        if evidence is not None and self._speaker_evidence is evidence:
+            evidence.resolve(conversation_turn_id, score=score, reason=reason)
+
     async def _score_enrolled_speaker(
         self,
         turn: SpeakerTurnAudio,
         *,
         audio_turn_id: str,
         conversation_turn_id: str | None = None,
-    ) -> None:
+    ) -> tuple[float | None, str]:
         observer = self._speaker_shadow_observer
         if observer is None:
             self._resolve_speaker_evidence(conversation_turn_id, None, "no_observer")
-            return
+            return None, "no_observer"
         try:
             result = await asyncio.to_thread(
                 observer.score,
@@ -2070,11 +2109,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 audio_turn_id,
             )
             self._resolve_speaker_evidence(conversation_turn_id, None, "scoring_failed")
-            return
+            return None, "scoring_failed"
+        reason = "scored" if result.max_reference_cosine is not None else str(result.state)
         self._resolve_speaker_evidence(
-            conversation_turn_id,
-            result.max_reference_cosine,
-            "scored" if result.max_reference_cosine is not None else str(result.state),
+            conversation_turn_id, result.max_reference_cosine, reason,
         )
         LOGGER.info(
             "Enrolled speaker shadow turn %s | state=%s | max_owner_cosine=%s | "
@@ -2090,6 +2128,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             result.embedding_ms,
             ",".join(result.reason_codes) if result.reason_codes else "none",
         )
+        return result.max_reference_cosine, reason
 
     def _resolve_speaker_evidence(
         self, conversation_turn_id: str | None, score: float | None, reason: str
@@ -2111,7 +2150,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         audio_turn_id: str,
         active_speaker_turn: SpeakerTurnAudio | None = None,
         conversation_turn_id: str | None = None,
-    ) -> None:
+    ) -> tuple[float | None, str]:
         del active_speaker_turn
         if conversation_turn_id is not None:
             LOGGER.info(
@@ -2145,7 +2184,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 self._resolve_speaker_evidence(
                     conversation_turn_id, None, "no_speech_region"
                 )
-                return
+                return None, "no_speech_region"
             analysis_turn = region.turn
 
         quality = await asyncio.to_thread(
@@ -2179,7 +2218,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 quality_accepted=quality.accepted,
             )
         ]
-        if quality.accepted and self._speaker_shadow_observer is not None:
+        outcome = (None, "no_observer")
+        scoring = quality.accepted and self._speaker_shadow_observer is not None
+        if scoring:
             tasks.append(
                 self._score_enrolled_speaker(
                     analysis_turn,
@@ -2194,11 +2235,12 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 "authority_effect=False | reasons=speaker_quality_rejected",
                 audio_turn_id,
             )
-            self._resolve_speaker_evidence(
-                conversation_turn_id,
-                None,
+            reason = (
                 "speaker_segment_too_short"
                 if quality.reason_codes == ("speaker_segment_too_short",)
-                else "speaker_quality_rejected",
+                else "speaker_quality_rejected"
             )
-        await asyncio.gather(*tasks)
+            self._resolve_speaker_evidence(conversation_turn_id, None, reason)
+            outcome = (None, reason)
+        results = await asyncio.gather(*tasks)
+        return results[-1] if scoring else outcome

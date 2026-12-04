@@ -144,20 +144,23 @@ class ParallelInputFinalizer:
             or self.bridge.conversation.user_activity_epoch != group.epoch
         ):
             return
-        if self.bridge.user_turn_activity() != group.epoch:
-            self._retry_ready(group)
-            return
+        book = getattr(self.bridge, "_jarvis_request_audio", None)
+        if not (book is not None and book.frozen):
+            if self.bridge.user_turn_activity() != group.epoch:
+                self._retry_ready(group)
+                return
         boundary = self._boundary()
         token = boundary[0]() if boundary is not None else None
         if token is None:
             self._retry_ready(group)
             return
-        book = getattr(self.bridge, "_jarvis_request_audio", None)
         if book is not None and book.frozen:
             if book.epoch_for_input(token[1]) != group.epoch:
+                self._retry_ready(group)
                 return
             audio = book.audio_for_input(token[1])
             if audio is None or audio.sample_rate != 48000:
+                self._retry_ready(group)
                 return
             payload = audio.samples.tobytes()
         else:
@@ -193,6 +196,12 @@ class ParallelInputFinalizer:
         if time.monotonic() < group.ended + 4:
             self._timer = asyncio.get_running_loop().call_later(0.05, self._attempt)
 
+    def _request_still_bound(self, group, token):
+        book = getattr(self.bridge, "_jarvis_request_audio", None)
+        if book is not None and book.frozen:
+            return book.epoch_for_input(token[1]) == group.epoch
+        return self.bridge.user_turn_activity() == group.epoch
+
     async def _finish(self, group, boundary, token, wav):
         started = time.monotonic()
         try:
@@ -208,7 +217,7 @@ class ParallelInputFinalizer:
                 or group.done
                 or self._boundary() is not boundary
                 or self.bridge.conversation.user_activity_epoch != group.epoch
-                or self.bridge.user_turn_activity() != group.epoch
+                or not self._request_still_bound(group, token)
                 or not isinstance(text, str)
                 or not text.strip()
             ):

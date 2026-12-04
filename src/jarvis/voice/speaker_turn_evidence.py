@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -33,6 +34,16 @@ from jarvis.conversation import ConversationRole
 LOGGER = logging.getLogger(__name__)
 
 EVIDENCE_WAIT_SECONDS = 1.5
+
+
+def combine_grouped_speaker_scores(results) -> tuple[float | None, str]:
+    """One canonical verdict, requiring usable evidence from EVERY segment."""
+    if not results or any(
+        result is None or result[0] is None or not math.isfinite(result[0])
+        for result in results
+    ):
+        return None, "group_segment_unverified"
+    return min(result[0] for result in results), "group_all_segments_scored"
 
 
 class SpeakerTurnStatus(StrEnum):

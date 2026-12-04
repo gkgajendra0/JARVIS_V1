@@ -589,6 +589,19 @@ class LiveKitConversationBridge:
             self._transcript_committed_user_turn_ids.discard(turn.turn_id)
             break
 
+    def _lab_input_acceptable(self, item_id) -> bool:
+        binding = getattr(self, "user_turn_activity_for_input", None)
+        if binding is None:
+            return True
+        ready = getattr(self, "lab_input_ready", None)
+        if binding(item_id) is not None and (ready is None or ready(item_id)):
+            return True
+        LOGGER.warning("Lab input rejected | reason=input_identity_or_audio_unresolved")
+        reject = getattr(self, "lab_input_rejected", None)
+        if reject is not None:
+            reject()
+        return False
+
     def _on_user_input_transcribed(self, event: UserInputTranscribedEvent) -> None:
         if self._transport_paused:
             return
@@ -602,9 +615,7 @@ class LiveKitConversationBridge:
         item_id = self._normalized_item_id(getattr(event, "item_id", None))
         if item_id is not None and item_id in self._seen_item_ids:
             return
-        binding = getattr(self, "user_turn_activity_for_input", None)
-        if binding is not None and binding(item_id) is None:
-            LOGGER.warning("Lab transcript rejected | reason=input_identity_unbound")
+        if not self._lab_input_acceptable(item_id):
             return
         if self._current_generation_user_turn(text, item_id) is not None:
             if item_id is not None:
@@ -649,9 +660,7 @@ class LiveKitConversationBridge:
             if item_id is not None:
                 self._seen_item_ids.add(item_id)
             return
-        binding = getattr(self, "user_turn_activity_for_input", None)
-        if role is ConversationRole.USER and binding is not None and binding(item_id) is None:
-            LOGGER.warning("Lab user item rejected | reason=input_identity_unbound")
+        if role is ConversationRole.USER and not self._lab_input_acceptable(item_id):
             return
 
         if role is ConversationRole.ASSISTANT:

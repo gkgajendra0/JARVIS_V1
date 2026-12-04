@@ -40,28 +40,52 @@ def enable_lab_input_binding(model, book_provider, activity_epoch):
         native = original(*args, **kwargs)
         start = native._start_new_generation
         speech = native._handle_input_speech_started
+        content = native._handle_server_content
         synthetic = False
+        candidate = None
 
         def speech_started():
             if not synthetic:
                 speech()
 
         def generation_started():
-            nonlocal synthetic
+            nonlocal synthetic, candidate
             book = book_provider()
+            epoch = activity_epoch()
+            pending = native._pending_generation_fut
+            explicit_reply = pending is not None and not pending.done()
             synthetic = book is not None
             try:
                 start()
             finally:
                 synthetic = False
             generation = native._current_generation
-            epoch = activity_epoch()
-            if book is not None and generation is not None and epoch:
-                book.open(epoch)
-                book.bind_input(epoch, generation.input_id)
+            candidate = (
+                (generation, epoch, book)
+                if book is not None and generation is not None and epoch
+                and activity_epoch() == epoch and not explicit_reply else None
+            )
 
+        def handle_content(message):
+            # A generation alone may be a tool continuation or system reply.
+            # Bind only when that generation actually receives input words.
+            item = message.input_transcription
+            generation = native._current_generation
+            if candidate is not None and item is not None and item.text:
+                expected, epoch, book = candidate
+                if (generation is expected and book_provider() is book
+                        and activity_epoch() == epoch):
+                    book.bind_input(epoch, generation.input_id)
+            return content(message)
+
+        def certify(identity):
+            book = book_provider()
+            return book is not None and book.certify_consensus(identity)
+
+        native._jarvis_lab_certify_input = certify
         native._handle_input_speech_started = speech_started
         native._start_new_generation = generation_started
+        native._handle_server_content = handle_content
         return native
 
     session._jarvis_lab_input_binding = True
@@ -134,6 +158,9 @@ def _attach(session):
             or transcript_key(current[2]) != transcript_key(transcript)
             or transcript_key(token[2]) != transcript_key(transcript)
         ):
+            return False
+        certify = getattr(session, "_jarvis_lab_certify_input", None)
+        if certify is not None and not certify(current[1]):
             return False
         emit_final(current[0], "consensus_finished")
         return True

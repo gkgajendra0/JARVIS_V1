@@ -112,7 +112,9 @@ def test_unbound_multi_segment_request_is_not_authorized_by_last_speaker():
     feed(capture, clock, 1000, 2)
     book.speech_ended()
     book.open(2)
-    assert not book.bind_input(2, "combined")
+    assert book.bind_input(2, "combined")
+    assert book.audio_for_input("combined").duration_seconds == pytest.approx(4)
+    assert not book.acceptable_input("combined")
     assert book.settle(input_id="combined") == (True, None)
 
 
@@ -122,3 +124,62 @@ def test_rolled_out_prefix_is_not_certified():
     feed(capture, clock, 1000, 16)
     book.speech_ended()
     assert not book.bind_input(1, "truncated")
+
+
+def test_grouped_request_keeps_all_segments_and_requires_consensus():
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    feed(capture, clock, 0, .4)
+    book.onset(2, at=clock[0] + .3)
+    feed(capture, clock, 2000, 2)
+    book.speech_ended()
+    assert book.pending_epochs() == (2,)
+    assert book.bind_input(2, "paused")
+    complete = book.audio_for_input("paused")
+    assert complete.duration_seconds == pytest.approx(4.4)
+    assert not book.acceptable_input("paused")
+    assert book.certify_consensus("paused")
+    first, second = book.segments_for_input("paused")
+    assert np.all(first.samples == 1000)
+    assert np.all(second.samples == 2000)
+    assert book.settle(input_id="paused") == (True, complete)
+    assert book.pending_epochs() == ()
+    assert not book.certify_consensus("paused")
+
+
+def test_grouped_request_verdict_requires_every_segment():
+    from jarvis.voice.speaker_turn_evidence import combine_grouped_speaker_scores
+
+    assert combine_grouped_speaker_scores([(.7, "scored"), (.6, "scored")])[0] == .6
+    assert combine_grouped_speaker_scores([(.7, "scored"), (.2, "scored")])[0] == .2
+    assert combine_grouped_speaker_scores([(.7, "scored"), (None, "short")])[0] is None
+    assert combine_grouped_speaker_scores([(.7, "scored"), (float("nan"), "bad")])[0] is None
+
+
+def test_expired_unbound_request_does_not_hold_wake_forever():
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    assert book.awaiting_reply()
+    clock[0] += 5
+    assert not book.awaiting_reply()
+
+
+def test_native_completion_only_marks_exact_request():
+    clock, capture, book = environment()
+    book.onset(1, at=100.3)
+    feed(capture, clock, 1000, 2)
+    book.speech_ended()
+    assert book.bind_input(1, "first")
+    book.onset(2, at=clock[0]+.3)
+    feed(capture, clock, 2000, 2)
+    book.speech_ended()
+    assert book.bind_input(2, "second")
+    assert book.turn_complete(input_id="missing") is None
+    epoch, token = book.turn_complete(input_id="second")
+    assert epoch == 2
+    assert book.drop_completed(epoch, token)
+    assert book.epoch_for_input("first") == 1

@@ -24,6 +24,9 @@ async def test_lab_generation_start_is_not_a_human_interruption(model):
     try:
         rt._start_new_generation()
         assert starts == []
+        assert bindings == []  # generation alone has no request authority
+        rt._handle_server_content(types.LiveServerContent(
+            input_transcription=types.Transcription(text="Hello", finished=False)))
         assert bindings == [(7, rt._current_generation.input_id)]
         rt._handle_input_speech_started()
         assert len(starts) == 1  # genuine server signal is still forwarded
@@ -271,6 +274,28 @@ async def test_lab_binding_installs_on_native_model_under_guard_wrapper(model):
     rt = model.session()
     try:
         rt._start_new_generation()
+        assert bound == []
+        rt._handle_server_content(types.LiveServerContent(
+            input_transcription=types.Transcription(text="Hello", finished=False)))
         assert bound == [(9, rt._current_generation.input_id)]
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delayed_native_input_never_binds_to_new_activity(model):
+    from jarvis.voice.gemini_input_finality import enable_lab_input_binding
+
+    epoch = [1]
+    bound = []
+    book = SimpleNamespace(bind_input=lambda e, i: bound.append((e, i)))
+    enable_lab_input_binding(model, lambda: book, lambda: epoch[0])
+    rt = model.session()
+    try:
+        rt._start_new_generation()
+        epoch[0] = 2
+        rt._handle_server_content(types.LiveServerContent(
+            input_transcription=types.Transcription(text="old speech", finished=False)))
+        assert bound == []
     finally:
         await rt.aclose()

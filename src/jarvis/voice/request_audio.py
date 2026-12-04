@@ -72,7 +72,10 @@ class _Request:
     expect_until: float | None = None  # unanswered: reply expected until then
     completed: bool = False  # provider turn ended; final input follows synchronously
     input_id: str | None = None
-    ambiguous: bool = False  # multiple unbound acoustic segments; do not guess ownership
+    ambiguous: bool = False  # lost or uncertain acoustic boundary
+    segment_start: float | None = None
+    parts: tuple[SpeakerTurnAudio, ...] = ()
+    consensus: bool = False
 
 
 def _trim(audio: SpeakerTurnAudio | None, start, end) -> SpeakerTurnAudio | None:
@@ -181,6 +184,42 @@ class RequestAudioBook:
         request = self._requests.get(epoch)
         return request.audio if request is not None and request.end is not None else None
 
+    def certify_consensus(self, input_id: str) -> bool:
+        """Called only after the independent and native transcripts agree."""
+        epoch = self.epoch_for_input(input_id)
+        request = self._requests.get(epoch)
+        if request is None or request.end is None or request.audio is None:
+            return False
+        request.consensus = True
+        return True
+
+    def acceptable_input(self, input_id: str) -> bool:
+        epoch = self.epoch_for_input(input_id)
+        request = self._requests.get(epoch)
+        return bool(
+            request is not None and request.end is not None
+            and request.audio is not None and request.parts
+            and (len(request.parts) == 1 or request.consensus)
+        )
+
+    def segments_for_input(self, input_id: str) -> tuple[SpeakerTurnAudio, ...]:
+        if not self.acceptable_input(input_id):
+            return ()
+        return self._requests[self.epoch_for_input(input_id)].parts
+
+    def _freeze_segment(self, request, *, until=None):
+        self._refresh(request, until=until)
+        segment = _trim(request.audio, request.segment_start, until)
+        if request.ambiguous or segment is None or segment.end_monotonic is None:
+            request.ambiguous = True
+            request.audio = None
+            request.parts = ()
+        else:
+            request.parts += (segment,)
+            request.end = segment.end_monotonic
+        if not request.answered:
+            request.expect_until = self._clock() + QUEUED_REPLY_SECONDS
+
     # --- lifecycle ---------------------------------------------------------
 
     def open(self, epoch: int) -> None:
@@ -212,9 +251,7 @@ class RequestAudioBook:
         if self.frozen:
             request = self._requests.get(self._speech_epoch)
             if request is not None and request.end is None:
-                self._refresh(request)
-                if request.audio is not None:
-                    request.end = request.audio.end_monotonic
+                self._freeze_segment(request)
             return
         for request in self._requests.values():
             if request.end is None:
@@ -228,27 +265,46 @@ class RequestAudioBook:
         at = self._clock() if at is None else at
         cut = at - ONSET_MARGIN_SECONDS
         self._speech_epoch = epoch
-        if self.frozen and any(
-            not r.answered and r.epoch != epoch for r in self._requests.values()
-        ):
-            # Gemini may combine speech across VAD pauses. Until we can prove
-            # ownership of every segment, never authorize the combined text
-            # using only the last segment's biometric evidence.
-            for r in self._requests.values():
-                if not r.answered:
-                    r.ambiguous = True
+        if self.frozen:
+            # One unbound provider request may span several local VAD segments.
+            # Keep each independently verifiable clip AND the whole PCM for STT.
+            unbound = [r for r in self._requests.values() if not r.answered]
+            if unbound:
+                previous = unbound[-1]
+                valid = (
+                    len(unbound) == 1 and not previous.ambiguous
+                    and previous.end is not None and epoch > previous.epoch
+                    and len(previous.parts) < MAX_REQUESTS
+                    and (previous.expect_until is None or at <= previous.expect_until)
+                )
+                for old in unbound:
+                    self._requests.pop(old.epoch)
+                if valid:
+                    previous.epoch = epoch
+                    previous.segment_start = max(cut, previous.end)
+                    previous.end = None
+                    previous.expect_until = None
+                    self._requests[epoch] = previous
+                else:
+                    # Never authorize a partial or uncertain acoustic group.
+                    self._requests[epoch] = _Request(
+                        epoch=epoch, start=cut, answered=False, ambiguous=True,
+                        expect_until=at + QUEUED_REPLY_SECONDS,
+                    )
+                self._bound()
+                return
+            for old in self._requests.values():
+                if old.end is None and old.epoch < epoch:
+                    self._freeze_segment(old, until=cut)
+                if old.end is not None:
+                    cut = max(cut, old.end)
+            cut = max(cut, self._floor or 0)
             self._requests[epoch] = _Request(
-                epoch=epoch, start=max(cut, self._floor or 0),
-                answered=False, ambiguous=True,
+                epoch=epoch, start=cut, segment_start=cut, answered=False,
             )
             self._bound()
-            LOGGER.warning("Lab request rejected | reason=ambiguous_unbound_segments")
             return
         if not self._requests:
-            if self.frozen:
-                self._requests[epoch] = _Request(
-                    epoch=epoch, start=max(cut, self._floor or 0), answered=False
-                )
             return  # nothing answered yet: speech so far stays one request
         for request in self._requests.values():
             if request.end is None and request.epoch < epoch:
@@ -273,6 +329,9 @@ class RequestAudioBook:
         )
         if epoch is None:
             return (True, None) if self.frozen else (False, None)
+        if self.frozen and not self.acceptable_input(input_id):
+            self.drop(epoch)
+            return True, None
         request = self._requests.pop(epoch)
         if request.input_id is not None:
             self._retired_inputs.add(request.input_id)
@@ -290,12 +349,20 @@ class RequestAudioBook:
         self._expect_queued_reply()
         return True, request.audio
 
-    def turn_complete(self) -> tuple[int, object] | None:
+    def turn_complete(self, *, input_id: str | None = None) -> tuple[int, object] | None:
         """Mark only the request of the ending provider turn.
 
         Its final transcript may settle it synchronously just after this event.
         If none follows, the next generation retires it before opening a request.
         """
+        if self.frozen:
+            epoch = self.epoch_for_input(input_id)
+            request = self._requests.get(epoch)
+            if request is None or request.completed:
+                return None
+            request.completed = True
+            self._expect_queued_reply()
+            return epoch, request
         for epoch, request in self._requests.items():
             if request.answered and not request.completed:
                 request.completed = True
@@ -349,7 +416,8 @@ class RequestAudioBook:
         behind a turn it is answering, or for QUEUED_REPLY_SECONDS after."""
         now = self._clock()
         return any(
-            not r.answered and (r.expect_until is None or now < r.expect_until)
+            not r.answered and not r.ambiguous
+            and (r.expect_until is None or now < r.expect_until)
             for r in self._requests.values()
         )
 
@@ -375,7 +443,7 @@ class RequestAudioBook:
                 next(iter(self._requests)),
             )
             dropped = self._requests.pop(epoch)
-            if dropped.answered:
+            if dropped.answered or self.frozen:
                 # With an unanswered transcript missing from the queue, later
                 # PCM cannot safely be assigned to incoming words in this wake.
                 self._binding_lost = True

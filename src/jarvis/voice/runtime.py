@@ -607,6 +607,10 @@ class VoiceRuntimeController:
         """No speaker evidence can be produced for this turn (base: no-op)."""
         del conversation_turn_id, reason
 
+    async def _inspect_grouped_shadow_turn(self, parts, *, conversation_turn_id):
+        # Only the canonical identity runtime can publish a grouped verdict.
+        self._speaker_evidence_unavailable(conversation_turn_id, "group_scoring_unavailable")
+
     async def _inspect_shadow_turn(
         self,
         turn: SpeakerTurnAudio,
@@ -1102,6 +1106,10 @@ class VoiceRuntimeController:
             # The transcript of a request Gemini already answered arrives only
             # with turn_complete, possibly after its speech left the rolling
             # capture: score that request's own kept audio.
+            parts = (
+                request_audio.segments_for_input(input_id)
+                if request_audio is not None and request_audio.frozen else ()
+            )
             settled, turn = (
                 request_audio.settle(input_id=input_id)
                 if request_audio is not None else (False, None)
@@ -1122,7 +1130,14 @@ class VoiceRuntimeController:
                 else None
             )
             audio_turn_id = str(uuid.uuid4())
-            if paired_turn_capture is None:
+            if len(parts) > 1:
+                task = asyncio.create_task(
+                    self._inspect_grouped_shadow_turn(
+                        parts, conversation_turn_id=conversation_turn_id,
+                    ),
+                    name=f"jarvis-speaker-group-{audio_turn_id[:8]}",
+                )
+            elif paired_turn_capture is None:
                 task = asyncio.create_task(
                     self._inspect_shadow_turn(
                         turn,
@@ -1147,7 +1162,22 @@ class VoiceRuntimeController:
         if getattr(session, "_jarvis_integrated_lab", False):
             # An independently finalized transcript is already canonical. Do
             # not wait for the SDK's later conversation_item_added to verify it.
+            if request_audio is None:
+                raise RuntimeError("integrated voice lab requires request PCM")
             bridge.user_turn_activity_for_input = request_audio.epoch_for_input
+            bridge.lab_input_ready = request_audio.acceptable_input
+
+            def reject_input():
+                request_audio.close()
+                end_private = getattr(self, "_end_private_wake", None)
+                if end_private is not None:
+                    end_private(session, "input_identity_or_audio_unresolved")
+                else:
+                    session._jarvis_private_wake_closing = True
+                    output.clear_buffer()
+                    active_end.set()
+
+            bridge.lab_input_rejected = reject_input
 
             def verify_accepted(turn):
                 nonlocal has_user_turn
