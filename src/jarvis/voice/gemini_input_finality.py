@@ -23,7 +23,17 @@ def enable_lab_input_binding(model, book_provider, activity_epoch):
     Suppress ONLY its synthetic speech-start, never the server's interrupt.
     Bind the native input ID before transcription events can be accepted.
     """
+    # The routing-enabled Free path wraps the native model/session. Install
+    # on the native model, not on GuardedGeminiRealtimeSession's public proxy.
+    outer = model
+    for _ in range(4):
+        inner = getattr(model, "inner", None)
+        if inner is None:
+            break
+        model = inner
     original = model.session
+    if getattr(original, "_jarvis_lab_input_binding", False):
+        return outer
 
     @wraps(original)
     def session(*args, **kwargs):
@@ -38,12 +48,12 @@ def enable_lab_input_binding(model, book_provider, activity_epoch):
 
         def generation_started():
             nonlocal synthetic
-            synthetic = True
+            book = book_provider()
+            synthetic = book is not None
             try:
                 start()
             finally:
                 synthetic = False
-            book = book_provider()
             generation = native._current_generation
             epoch = activity_epoch()
             if book is not None and generation is not None and epoch:
@@ -54,8 +64,9 @@ def enable_lab_input_binding(model, book_provider, activity_epoch):
         native._start_new_generation = generation_started
         return native
 
+    session._jarvis_lab_input_binding = True
     model.session = session
-    return model
+    return outer
 
 
 def transcript_key(text):

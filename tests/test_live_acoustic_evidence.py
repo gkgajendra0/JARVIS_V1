@@ -58,14 +58,14 @@ def test_gated_trace_excludes_standby_and_cannot_reuse_previous_wake():
         first = trace.start_scope()
         record(2)
         snapshot = trace.finish_scope(first)
-        assert snapshot.frames["raw"][0][1][:2] == b"\\x02\\x00"
+        assert snapshot.frames["raw"][0][1][:2] == (2).to_bytes(2, "little")
         record(3)
         assert not trace.frames["raw"]
         second = trace.start_scope()
         record(4)
         assert trace.finish_scope(first) is None
         current = trace.finish_scope(second)
-        assert current.frames["raw"][0][1][:2] == b"\\x04\\x00"
+        assert current.frames["raw"][0][1][:2] == (4).to_bytes(2, "little")
         assert current.calls["capture"] == 1
     finally:
         trace.restore()

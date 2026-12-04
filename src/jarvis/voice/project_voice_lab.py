@@ -329,10 +329,16 @@ async def run_voice_lab(
 
             session._jarvis_integrated_lab = True
             session._jarvis_record_request_audio = diagnostics.record_request_audio
-            enable_lab_input_binding(
-                session.llm, lambda: getattr(bridge, "_jarvis_request_audio", None),
-                lambda: bridge.conversation.user_activity_epoch,
-            )
+            def configure_lab_model(model):
+                enable_lab_input_binding(
+                    model, lambda: getattr(bridge, "_jarvis_request_audio", None),
+                    lambda: bridge.conversation.user_activity_epoch,
+                )
+
+            configure_lab_model(session.llm)
+            handoff = getattr(bridge, "gemini_handoff", None)
+            if handoff is not None:
+                handoff.add_model_configurer(configure_lab_model)
 
     def memory_factory(memory_runtime, capability_runtime):
         return project_memory_factory(

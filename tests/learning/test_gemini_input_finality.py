@@ -254,3 +254,23 @@ async def test_explicit_native_final_is_not_pending_for_parallel_request(model):
         assert pending() is None
     finally:
         await rt.aclose()
+
+
+@pytest.mark.asyncio
+async def test_lab_binding_installs_on_native_model_under_guard_wrapper(model):
+    from jarvis.voice.gemini_input_finality import enable_lab_input_binding
+
+    wrapper = SimpleNamespace(inner=model)
+    bound = []
+    book = SimpleNamespace(open=lambda epoch: None,
+        bind_input=lambda epoch, identity: bound.append((epoch, identity)))
+    assert enable_lab_input_binding(wrapper, lambda: book, lambda: 9) is wrapper
+    installed = model.session
+    enable_lab_input_binding(wrapper, lambda: book, lambda: 9)
+    assert model.session is installed
+    rt = model.session()
+    try:
+        rt._start_new_generation()
+        assert bound == [(9, rt._current_generation.input_id)]
+    finally:
+        await rt.aclose()
