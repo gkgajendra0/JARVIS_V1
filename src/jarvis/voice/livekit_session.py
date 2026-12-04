@@ -629,7 +629,9 @@ class LiveKitConversationBridge:
             self._clear_lab_pending()
             replay()
         elif not self.lab_input_waiting(identity):
-            self._reject_lab_input()
+            wait = getattr(self, "lab_consensus_wait", None)
+            if wait is None or wait(identity, pending[1]) is None:
+                self._reject_lab_input()
 
     def _lab_input_acceptable(self, item_id, text, replay) -> bool:
         binding = getattr(self, "user_turn_activity_for_input", None)
@@ -644,14 +646,21 @@ class LiveKitConversationBridge:
                 return True
             if waiting is not None and waiting(item_id):
                 # Provider final and local VAD EOS may arrive in either order.
-                # Hold only one EXACT bound final, never authorize until EOS.
+                delay = self.lab_input_grace
+            else:
+                # A closed grouped input may have an exact independent request
+                # still in flight. Use its remaining ORIGINAL deadline, not a
+                # new grace period. No work is started by this callback.
+                wait = getattr(self, "lab_consensus_wait", None)
+                delay = wait(item_id, text) if wait is not None else None
+            if delay is not None:
                 if self._lab_pending_final is not None:
                     if self._lab_pending_final[:2] != (item_id, text):
                         self._reject_lab_input()
                     return False
                 self._lab_pending_final = (item_id, text, replay)
                 self._lab_pending_timer = asyncio.get_running_loop().call_later(
-                    self.lab_input_grace,
+                    delay,
                     self._reject_lab_input,
                 )
                 return False

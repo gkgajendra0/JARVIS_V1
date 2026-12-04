@@ -16,6 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 
 LOGGER = logging.getLogger(__name__)
+_TRANSCRIPTION_TIMEOUT_SECONDS = 8.0
 
 
 @dataclass
@@ -26,6 +27,9 @@ class _Utterance:
     started_request: bool = False
     done: bool = False
     input_id: str | None = None
+    native_final: str | None = None
+    deadline: float | None = None
+    bound_audio: object | None = None
 
 
 class ParallelInputFinalizer:
@@ -45,6 +49,7 @@ class ParallelInputFinalizer:
         session.on("user_state_changed", self._activity_event)
         session.on("user_input_transcribed", self._transcribed)
         bridge.add_close_observer(self.close)
+        bridge.lab_consensus_wait = self._wait_for_consensus
 
     def observe_frame(self, frame, observed_at):
         if self._closed:
@@ -104,6 +109,38 @@ class ParallelInputFinalizer:
             self.quiet_seconds, self._attempt
         )
 
+    def _pending_consensus(self, identity):
+        group = self._group
+        book = getattr(self.bridge, "_jarvis_request_audio", None)
+        if (
+            self._closed
+            or self._speaking
+            or group is None
+            or group.done
+            or not group.started_request
+            or group.input_id != identity
+            or group.deadline is None
+            or group.deadline <= time.monotonic()
+            or self.bridge.conversation.user_activity_epoch != group.epoch
+            or book is None
+            or not book.frozen
+            or not book.needs_consensus(identity)
+            or book.epoch_for_input(identity) != group.epoch
+            or book.audio_for_input(identity) is not group.bound_audio
+        ):
+            return None
+        return group
+
+    def _wait_for_consensus(self, identity, text):
+        """Bridge's exact native final may wait for an already running call."""
+        group = self._pending_consensus(identity)
+        if group is None or (
+            group.native_final is not None and group.native_final != text
+        ):
+            return None
+        group.native_final = text
+        return max(0.0, group.deadline - time.monotonic())
+
     def _transcribed(self, event):
         if self._closed or self._group is None:
             return
@@ -113,6 +150,11 @@ class ParallelInputFinalizer:
                 self._group.input_id == getattr(event, "item_id", None)
                 and self._group.input_id is not None
             ):
+                # A native final is not enough for a grouped request. Listener
+                # registration order is unspecified; do not cancel the evidence
+                # that the bridge needs, even if its handler has not run yet.
+                if self._pending_consensus(self._group.input_id) is not None:
+                    return
                 self._group.done = True
                 for task in self._tasks:
                     if task is not asyncio.current_task():
@@ -165,6 +207,7 @@ class ParallelInputFinalizer:
                 self._retry_ready(group)
                 return
             payload = audio.samples.tobytes()
+            group.bound_audio = audio
         else:
             entries = [
                 (t, b)
@@ -187,6 +230,7 @@ class ParallelInputFinalizer:
         self.calls += 1
         group.started_request = True
         group.input_id = token[1]
+        group.deadline = time.monotonic() + _TRANSCRIPTION_TIMEOUT_SECONDS
         task = asyncio.create_task(
             self._finish(group, boundary, token, buffer.getvalue())
         )
@@ -209,7 +253,7 @@ class ParallelInputFinalizer:
     async def _finish(self, group, boundary, token, wav):
         started = time.monotonic()
         try:
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(_TRANSCRIPTION_TIMEOUT_SECONDS):
                 text = await self.transcribe(wav, token[2].isascii())
             if (
                 self._closed
@@ -226,8 +270,24 @@ class ParallelInputFinalizer:
                 or not text.strip()
             ):
                 return
-            group.done = True
-            accepted = boundary[1](token, text)
+            if group.native_final is None:
+                group.done = True
+                accepted = boundary[1](token, text)
+            else:
+                # The provider generation is already final. Do not synthesize
+                # another final or depend on pending() returning a completed
+                # generation. Certify only the same frozen request and exact
+                # final words, using the original strict transcript contract.
+                from jarvis.voice.gemini_input_finality import transcript_key
+
+                book = self.bridge._jarvis_request_audio
+                accepted = (
+                    self._pending_consensus(token[1]) is group
+                    and bool(transcript_key(text))
+                    and transcript_key(token[2]) == transcript_key(text)
+                    and transcript_key(group.native_final) == transcript_key(text)
+                    and book.certify_consensus(token[1])
+                )
             LOGGER.info(
                 "Parallel input finalized | matched=%s epoch=%s elapsed_ms=%.0f",
                 accepted,
@@ -236,6 +296,16 @@ class ParallelInputFinalizer:
             )
         except Exception as exc:  # noqa: BLE001 - native protected path stays intact
             LOGGER.warning("Parallel input unavailable | error=%s", type(exc).__name__)
+        finally:
+            group.done = True
+            if (
+                not self._closed
+                and group.native_final is not None
+                and self.bridge.has_deferred_lab_input(group.input_id)
+            ):
+                # Success replays the one deferred native final; mismatch,
+                # cancellation or failure remains a protected rejection.
+                self.bridge.flush_lab_input()
 
     def close(self):
         if self._closed:

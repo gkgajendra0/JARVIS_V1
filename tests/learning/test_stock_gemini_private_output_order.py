@@ -144,12 +144,16 @@ async def test_stock_gemini_late_final_input_releases_private_audio_and_transcri
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "second_score,consensus,should_play",
+    "second_score,consensus,should_play,native_first",
     [
-        (0.70, True, True),
-        (0.20, True, False),
-        (None, True, False),
-        (0.70, False, False),
+        (0.70, True, True, False),
+        (0.20, True, False, False),
+        (None, True, False, False),
+        (0.70, False, False, False),
+        (0.70, True, True, True),
+        (0.20, True, False, True),
+        (None, True, False, True),
+        (0.70, False, False, True),
     ],
 )
 async def test_integrated_grouped_native_input_controls_private_playback(
@@ -157,6 +161,7 @@ async def test_integrated_grouped_native_input_controls_private_playback(
     second_score,
     consensus,
     should_play,
+    native_first,
 ):
     """Real adapter/bridge/settlement/output gate; only network and biometrics simulated."""
     from types import SimpleNamespace
@@ -171,6 +176,7 @@ async def test_integrated_grouped_native_input_controls_private_playback(
         enable_input_finality,
         enable_lab_input_binding,
     )
+    from jarvis.voice.parallel_input_finalizer import ParallelInputFinalizer
     from jarvis.voice.request_audio import RequestAudioBook
 
     async def no_network(_self):
@@ -201,6 +207,21 @@ async def test_integrated_grouped_native_input_controls_private_playback(
     tasks = []
     scores = iter([0.80, second_score])
     inspected = []
+    started, release, cancelled = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    finalizer = None
+
+    async def transcribe(_wav, _latin):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "Which hotel?" if consensus else "Different words"
 
     async def inspect_part(part, **kwargs):
         inspected.append(part.samples.copy())
@@ -213,6 +234,8 @@ async def test_integrated_grouped_native_input_controls_private_playback(
     def segment(value):
         conversation.begin_user_activity()
         requests.onset(conversation.user_activity_epoch, at=clock[0] + 0.3)
+        if finalizer is not None:
+            finalizer._activity(SimpleNamespace(new_state="speaking"))
         for _ in range(100):
             capture.push_frame(
                 np.full(960, value, np.int16).tobytes(),
@@ -223,6 +246,8 @@ async def test_integrated_grouped_native_input_controls_private_playback(
             )
             clock[0] += 0.02
         requests.speech_ended()
+        if finalizer is not None:
+            finalizer._activity(SimpleNamespace(new_state="listening"))
 
     async with AgentSession(llm=model) as session:
         session.output.audio = speaker
@@ -237,6 +262,11 @@ async def test_integrated_grouped_native_input_controls_private_playback(
         bridge.lab_input_ready = requests.acceptable_input
         bridge.lab_input_waiting = requests.waiting_boundary
         bridge.lab_input_grace = 0.2
+        bridge._jarvis_request_audio = requests
+        if native_first:
+            finalizer = ParallelInputFinalizer(
+                bridge, transcribe, quiet_seconds=0.01
+            )
 
         def reject():
             requests.close()
@@ -295,12 +325,25 @@ async def test_integrated_grouped_native_input_controls_private_playback(
         )
         await asyncio.sleep(0.05)
         assert not accepted.is_set() and speaker.frames == [] and captions.text == []
-        if consensus:
-            pending, finish = model._jarvis_input_boundary
-            assert finish(pending(), "Which hotel?")
-            await asyncio.wait_for(accepted.wait(), 1)
-            await asyncio.gather(*tasks)
-        rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+        if native_first:
+            await asyncio.wait_for(started.wait(), 1)
+            rt._handle_server_content(types.LiveServerContent(turn_complete=True))
+            await asyncio.sleep(0.05)
+            assert not accepted.is_set() and not closing.is_set()
+            assert not cancelled.is_set()
+            assert speaker.frames == [] and captions.text == []
+            release.set()
+            if consensus:
+                await asyncio.wait_for(accepted.wait(), 1)
+                await asyncio.gather(*tasks)
+            assert not cancelled.is_set()
+        else:
+            if consensus:
+                pending, finish = model._jarvis_input_boundary
+                assert finish(pending(), "Which hotel?")
+                await asyncio.wait_for(accepted.wait(), 1)
+                await asyncio.gather(*tasks)
+            rt._handle_server_content(types.LiveServerContent(turn_complete=True))
         for _ in range(100):
             if closing.is_set() or speaker.frames:
                 break
@@ -317,3 +360,5 @@ async def test_integrated_grouped_native_input_controls_private_playback(
             assert np.all(inspected[1] == 2000)
         else:
             assert not accepted.is_set() and not inspected
+        if finalizer is not None:
+            await finalizer.aclose()

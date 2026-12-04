@@ -217,6 +217,17 @@ class RequestAudioBook:
         request = self._requests.get(self.epoch_for_input(input_id))
         return request is not None and request.end is None
 
+    def needs_consensus(self, input_id: str) -> bool:
+        """A closed, bound group still requires independent agreement."""
+        request = self._requests.get(self.epoch_for_input(input_id))
+        return bool(
+            request is not None
+            and request.end is not None
+            and request.audio is not None
+            and len(request.parts) > 1
+            and not request.consensus
+        )
+
     def acceptable_input(self, input_id: str) -> bool:
         epoch = self.epoch_for_input(input_id)
         request = self._requests.get(epoch)
