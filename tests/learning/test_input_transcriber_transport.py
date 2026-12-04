@@ -116,7 +116,7 @@ async def test_real_sdk_audio_contract_and_sanitized_rejection(monkeypatch, stat
         if status == 200:
             assert await service(wav_bytes(), True) == "Which places?"
         else:
-            with pytest.raises(Exception):
+            with pytest.raises(Exception, match="SECRET AUDIO TRANSCRIPT APIKEY"):
                 await service(wav_bytes(), True)
             assert audits[-1]["http_status"] == status
             assert "SECRET" not in json.dumps(audits)

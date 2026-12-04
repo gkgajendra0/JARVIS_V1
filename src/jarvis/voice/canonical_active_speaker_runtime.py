@@ -452,7 +452,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                             native = inner
                         generation = getattr(native, "_current_generation", None)
                         identity = getattr(generation, "input_id", None)
-                    except Exception:  # no identity: never retire another request
+                    except Exception:  # noqa: BLE001 - no identity: never retire another request
                         identity = None
                     completed = book.turn_complete(input_id=identity)
                 else:

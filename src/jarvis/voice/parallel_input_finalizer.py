@@ -145,10 +145,12 @@ class ParallelInputFinalizer:
         ):
             return
         book = getattr(self.bridge, "_jarvis_request_audio", None)
-        if not (book is not None and book.frozen):
-            if self.bridge.user_turn_activity() != group.epoch:
-                self._retry_ready(group)
-                return
+        if (
+            not (book is not None and book.frozen)
+            and self.bridge.user_turn_activity() != group.epoch
+        ):
+            self._retry_ready(group)
+            return
         boundary = self._boundary()
         token = boundary[0]() if boundary is not None else None
         if token is None:

@@ -3,7 +3,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from test_input_transcriber_transport import wav_bytes
 
 from jarvis.config import JarvisConfig

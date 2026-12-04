@@ -70,7 +70,9 @@ async def test_parallel_input_is_bound_to_exact_audio_and_request():
 async def test_integrated_transcription_uses_verification_snapshot_not_latest_frames():
     import io
     import wave
+
     import numpy as np
+
     from jarvis.identity.speaker_turn import SpeakerTurnAudio
 
     received = []
@@ -80,7 +82,7 @@ async def test_integrated_transcription_uses_verification_snapshot_not_latest_fr
             received.append(reader.readframes(reader.getnframes()))
         return "Which places are good?"
 
-    bridge, finalizer, finished, close = environment(transcribe)
+    bridge, finalizer, _finished, close = environment(transcribe)
     pcm = np.full(4800, 1234, np.int16)
     bridge._jarvis_request_audio = SimpleNamespace(
         frozen=True,

@@ -173,8 +173,10 @@ async def test_real_audio_gate_waits_for_an_async_decision():
 @pytest.mark.asyncio
 async def test_lab_project_gate_discards_inflight_frame_after_physical_clear():
     import asyncio
+
     import numpy as np
     from livekit import rtc
+
     from jarvis.voice.lab_voice_output import LabVoiceOutput
     from jarvis.voice.project_voice_audio import ProjectAudioGate
 
@@ -208,8 +210,10 @@ async def test_lab_project_gate_discards_inflight_frame_after_physical_clear():
 @pytest.mark.asyncio
 async def test_lab_personal_lease_wait_cannot_enqueue_after_cancel():
     import asyncio
+
     import numpy as np
     from livekit import rtc
+
     from jarvis.voice.lab_voice_output import LabVoiceOutput
     from jarvis.voice.personal_context_audio import PersonalContextAudioOutput
 
