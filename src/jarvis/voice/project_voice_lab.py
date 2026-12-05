@@ -581,10 +581,10 @@ def main():
         )
     if args.quiet_wake and not args.on_demand_personal:
         parser.error("--quiet-wake needs --on-demand-personal")
-    if args.acoustic_evidence and not (
-        args.parallel_input or args.on_demand_personal
-    ):
-        parser.error("--acoustic-evidence needs --parallel-input or --on-demand-personal")
+    if args.acoustic_evidence and not (args.parallel_input or args.on_demand_personal):
+        parser.error(
+            "--acoustic-evidence needs --parallel-input or --on-demand-personal"
+        )
     if args.personal_context and args.baseline:
         parser.error("--personal-context needs project memory (no --baseline)")
     if args.personal_learning and not args.personal_context:
