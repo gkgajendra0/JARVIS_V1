@@ -363,17 +363,13 @@ class PersonalLearningRuntime:
             self._stage = "reply_settlement"
             remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
             if not await settlement.wait(source.turn_id, remaining):
-                log_learning(
-                    self.diagnostics, source, "storage", "reply_not_settled"
-                )
+                log_learning(self.diagnostics, source, "storage", "reply_not_settled")
                 self._report("reply_not_settled")
                 return
             self._require(receipt, source, grant)
             claimed = getattr(self.authority, "explicitly_claimed", None)
             if claimed is not None and claimed(source):
-                log_learning(
-                    self.diagnostics, source, "storage", "explicit_request"
-                )
+                log_learning(self.diagnostics, source, "storage", "explicit_request")
                 self._report("explicit_request")
                 return
         self._stage = "storage"
