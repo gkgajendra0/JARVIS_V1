@@ -121,6 +121,22 @@ class MemoryService:
         self._learning_invalidator = None
         self._plan_epoch_refresher = None
 
+    def bind_learning_turn_claim(self, callback):
+        """Automatic learning's hook for a turn an explicit request claimed."""
+        self._learning_turn_claim = callback
+
+    def claim_explicit_request(self, *, session_id: str, turn_id: str) -> None:
+        """An explicit memory request (remember / correct / forget) is about
+        to act on this owner turn. From now on only that request may write
+        from it: automatic learning drops its sources for the turn and the
+        learning authority refuses any write citing or quoting it, whether
+        the explicit request is later granted, denied, cancelled or fails."""
+        if self._learning_authority is not None:
+            self._learning_authority.claim_explicit_request(turn_id)
+        callback = getattr(self, "_learning_turn_claim", None)
+        if callback is not None:
+            callback(turn_id)
+
     def bind_learning_invalidator(self, callback):
         if self._learning_invalidator is not None or not callable(callback):
             raise RuntimeError("learning invalidator already bound or invalid")

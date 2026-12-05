@@ -65,8 +65,10 @@ class _SessionToolBundle:
         personal_context_getter: Callable[[], PersonalContextSession | None]
         | None = None,
         project_turns_getter: Callable[[], Any] | None = None,
+        request_binding_getter: Callable[[], Any] | None = None,
     ) -> None:
         self._project_turns_getter = project_turns_getter or (lambda: None)
+        self._request_binding_getter = request_binding_getter or (lambda: None)
         self._vision_tools = vision_tools
         self._conversation_getter = conversation_getter
         self._memory_runtime = memory_runtime
@@ -96,6 +98,7 @@ class _SessionToolBundle:
                     conversation,
                     semantic_query_coordinator=self._memory_query_coordinator,
                     personal_context=personal,
+                    request_binding=self._request_binding_getter(),
                 ).tools
             )
             if personal is not None:
@@ -279,6 +282,19 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 )
             session, bridge = original_session_factory(config)
             self._live_session = session
+            # Attach the existing consent reply tracker only when learning
+            # can write. Other session behavior remains as in main.
+            settlement = None
+            if self._personal_learning is not None and self._learning_grant is not None:
+                from jarvis.memory.reply_settlement import ReplySettlement
+
+                settlement = ReplySettlement(
+                    speech_feed=True,
+                    activity_epoch=lambda: bridge.conversation.user_activity_epoch,
+                )
+                bridge.add_accepted_turn_observer(settlement.observe)
+                bridge.add_close_observer(settlement.close)
+            self._reply_settlement = settlement
             if voice_session_observer is not None:
                 voice_session_observer(session, bridge)
             # Only owner conversation sessions use project memory. System
@@ -405,7 +421,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             if self._personal_learning is not None and self._learning_grant is not None:
                 bridge.add_accepted_turn_observer(
                     self._personal_learning.bind(
-                        bridge.conversation, self._learning_grant
+                        bridge.conversation,
+                        self._learning_grant,
+                        reply_settlement=settlement,
                     )
                 )
             # Explicit opt-in only. No model dispatch, memory persistence, or
@@ -545,11 +563,21 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         work_runtime.set_interactive_brain_active(False)
 
             def track_speech(event):
-                if personal is None:
+                if settlement is not None:
+                    settlement.speech_started()
+                elif personal is None:
                     return
 
                 def finished(handle):
-                    if self._live_session is not session:
+                    if settlement is not None:
+                        settlement.speech_finished(
+                            tool_call=any(
+                                isinstance(item, FunctionCall)
+                                for item in handle.chat_items
+                            ),
+                            interrupted=bool(handle.interrupted),
+                        )
+                    if personal is None or self._live_session is not session:
                         return
                     personal_speech_finished(
                         personal, project_turns, handle, provider=config.ai_provider
@@ -557,6 +585,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
                 event.speech_handle.add_done_callback(finished)
 
+            if settlement is not None:
+                session.on(
+                    "function_tools_executed", lambda _event: settlement.tool_started()
+                )
             session.on("agent_state_changed", track_agent_state)
             session.on("user_state_changed", track_user_activity)
             session.on("close", clear_live_session)
@@ -565,6 +597,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
         super().__init__(*args, session_factory=capture_session, **kwargs)
         self._speaker_shadow_observer = speaker_shadow_observer
+        self._reply_settlement = None
         self._memory_runtime = memory_runtime
         if memory_query_coordinator is not None and memory_runtime is None:
             raise ValueError(
@@ -593,6 +626,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 work_runtime=work_runtime,
                 personal_context_getter=lambda: self._personal_context,
                 project_turns_getter=lambda: self._project_turns,
+                request_binding_getter=lambda: self._reply_settlement,
             )
 
     async def _before_conversation_session(self) -> str | None:
