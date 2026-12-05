@@ -166,14 +166,25 @@ class MemoryAgentTools:
             turn=turn,
             sensitivity=resolved_sensitivity,
         )
+        as_personal_fact = self._readable_only_as_personal_fact(
+            predicate, resolved_sensitivity
+        )
         try:
-            result = await self._service.remember_text(
-                predicate=predicate,
-                value=value,
-                source=source,
-                sensitivity=resolved_sensitivity,
-                **self._commit_guard(),
-            )
+            if as_personal_fact:
+                result = await self._service.remember_personal_fact(
+                    label=canonical_memory_predicate(predicate).replace("_", " "),
+                    value=value,
+                    source=source,
+                    **self._commit_guard(),
+                )
+            else:
+                result = await self._service.remember_text(
+                    predicate=predicate,
+                    value=value,
+                    source=source,
+                    sensitivity=resolved_sensitivity,
+                    **self._commit_guard(),
+                )
         except (Exception, asyncio.CancelledError):
             if self._personal_context is not None:
                 self._personal_context.mutation_failed()
@@ -313,6 +324,19 @@ class MemoryAgentTools:
             "operation": "forget",
             "predicate": forgotten_predicate,
         }
+
+    def _readable_only_as_personal_fact(self, predicate, sensitivity) -> bool:
+        """In a session whose owner-memory reads see only registered
+        personal-learning records, a standard fact outside the registered
+        facets is stored as a personal_fact (owner-explicit provenance), so
+        it can be read back, corrected and forgotten through those reads."""
+        from jarvis.personal_learning_scope import LEGACY_FACETS
+
+        return (
+            bool(getattr(self._personal_context, "learning_scoped_reads", False))
+            and sensitivity.value == "standard"
+            and canonical_memory_predicate(predicate) not in LEGACY_FACETS
+        )
 
     def _change_turn(self, action):
         self._claim_request()

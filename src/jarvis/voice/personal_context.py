@@ -959,6 +959,12 @@ class PersonalContextSession:
             self.close()
             return {"status": "denied"}
 
+    @property
+    def learning_scoped_reads(self) -> bool:
+        """Owner-memory reads in this session see only registered
+        personal-learning records (jarvis.personal_learning_scope)."""
+        return self._learning_authority is not None
+
     def reserve_mutation(self, operation):
         binding = self._current()
         if binding is None:
