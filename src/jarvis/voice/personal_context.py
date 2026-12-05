@@ -159,6 +159,7 @@ class PersonalContextSession:
         self._release_observers: list[Callable[[], None]] = []
         self._read_renewals = 0
         self._renewing = False
+        self._validation_lock = asyncio.Lock()
         self._activity_logged = None
 
     @property
@@ -214,9 +215,14 @@ class PersonalContextSession:
         )
 
     async def _validate(self):
-        if await self._validate_strict():
-            return True
-        return await self._renew_expired_read()
+        # The watchdog, output gate and response coordinator can validate
+        # the same read concurrently. A renewal in flight is not a denial.
+        # Serialize the entire check so no caller can observe a replacement
+        # permit before renewal has finished validating its facts.
+        async with self._validation_lock:
+            if await self._validate_strict():
+                return True
+            return await self._renew_expired_read()
 
     async def _renew_expired_read(self):
         """Recover a read whose 30 s delegated lease lapsed while an answer was

@@ -1,5 +1,7 @@
 """One Hello per read-only personal-fact session (30 min absolute, 10 min idle)."""
 
+import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -172,3 +174,69 @@ def test_session_policy_identity_is_distinct_from_learning(authority_parts):
     assert session.CAPABILITY == "memory:personal_context_session"
     assert session.POLICY_DIGEST != learning.POLICY_DIGEST
     assert "Read only" in session.SESSION_SUMMARY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke_during_renewal", [False, True])
+async def test_concurrent_read_validation_waits_for_same_lease_renewal(
+    learning, authority_parts, clock, monkeypatch, revoke_during_renewal
+):
+    factory, session = await _setup(learning, authority_parts)
+    personal = factory(_question("What vehicle do I have?"))
+    release = threading.Event()
+    tasks = []
+    try:
+        result = await personal.query_for_question(VEHICLE)
+        assert result["status"] == "selected"
+        inner = personal._inner
+        # Control the exact scheduling of two validators; the real watchdog
+        # uses this same validation method.
+        inner._watchdog.cancel()
+        await asyncio.gather(inner._watchdog, return_exceptions=True)
+        hello_count = len(authority_parts.hello.calls)
+        clock.advance(95)
+        issuer = session.issuer
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        original = issuer.read_lease_expired
+
+        def blocked_expiry_check(grant, permit):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(timeout=10):
+                raise RuntimeError("test renewal barrier timed out")
+            return original(grant, permit)
+
+        monkeypatch.setattr(issuer, "read_lease_expired", blocked_expiry_check)
+        first = asyncio.create_task(personal._validate())
+        tasks.append(first)
+        await asyncio.wait_for(entered.wait(), timeout=5)
+
+        async def competing_validator():
+            valid = await personal._validate()
+            if not valid:
+                # Model the watchdog closing the session on failed validation.
+                personal.close()
+            return valid
+
+        second = asyncio.create_task(competing_validator())
+        tasks.append(second)
+        done, _ = await asyncio.wait({second}, timeout=0.2)
+        assert not done, "another validator denied a lease renewal in progress"
+        if revoke_during_renewal:
+            authority_parts.windows.lock_unlock()
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        if revoke_during_renewal:
+            assert results == [False, False]
+            assert not await personal._validate()
+        else:
+            assert results == [True, True]
+            assert inner._read_renewals == 1
+            assert not inner._closed
+            assert await personal._facts_current()
+        assert len(authority_parts.hello.calls) == hello_count
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        personal.close()
+        session.close()
