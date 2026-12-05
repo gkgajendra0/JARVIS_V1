@@ -289,3 +289,133 @@ def test_lab_keeps_an_existing_winapp_and_never_invents_one(tmp_path):
     tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
     assert managed_tool_path(profile, env) is None  # already resolvable
     assert env["PATH"] == str(on_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("learning", [False, True])
+async def test_on_demand_personal_keeps_native_audio_and_existing_authority(
+    tmp_path, learning
+):
+    from jarvis.voice.project_voice_lab import (
+        BASELINE_TOOLS,
+        PERSONAL_LEARNING_TOOLS,
+        PERSONAL_READ_TOOLS,
+        run_voice_lab,
+        voice_lab_config,
+    )
+
+    # Even a machine profile that activates project voice must not attach it.
+    config = voice_lab_config(
+        replace(JarvisConfig(ai_provider="gemini"), project_memory_mode="voice"),
+        personal=True,
+        speaker_evidence=True,
+    )
+    calls = []
+
+    class Diagnostics:
+        def audio_tap(self, bridge):
+            raise AssertionError("No microphone in the construction test")
+
+        async def aclose(self):
+            calls.append("closed")
+
+    class Runtime:
+        audio = SimpleNamespace()
+
+        async def run(self):
+            assert not hasattr(self.audio, "_integrated_lab_output")
+            assert not hasattr(self.audio, "_lab_acoustic_trace")
+            calls.append("run")
+
+    def builder(config, **kwargs):
+        assert config.project_memory_mode == "off"
+        assert config.personal_context_mode == config.personal_learning_mode == "apply"
+        assert config.memory_enabled
+        assert config.speaker_shadow_enabled and config.speaker_evidence_enforcement
+        assert config.follow_up_window_bounded
+        assert config.speaker_owner_min_cosine == 0.45
+        assert not config.gemini_fallback.enabled
+        assert "project_memory_factory" not in kwargs
+        assert kwargs.get("automatic_learning", True) is learning
+        allowed = BASELINE_TOOLS | PERSONAL_READ_TOOLS
+        if learning:
+            allowed |= PERSONAL_LEARNING_TOOLS
+        assert kwargs["tool_allowlist"] == allowed
+        assert "prepare_project_turn" not in allowed
+        return Runtime()
+
+    await run_voice_lab(
+        config,
+        tmp_path,
+        baseline=False,
+        personal=True,
+        learning=learning,
+        diagnostics=Diagnostics(),
+        on_demand_personal=True,
+        runtime_builder=builder,
+    )
+    assert calls == ["run", "closed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "baseline",
+        "qualification",
+        "no_personal",
+        "no_diagnostics",
+        "no_enforcement",
+        "no_shadow",
+        "unbounded",
+        "no_memory",
+        "parallel",
+        "acoustic",
+        "tool_only",
+    ],
+)
+async def test_on_demand_personal_rejects_incompatible_modes(tmp_path, invalid):
+    from jarvis.voice.project_voice_lab import run_voice_lab, voice_lab_config
+
+    config = voice_lab_config(
+        JarvisConfig(ai_provider="gemini"),
+        personal=True,
+        speaker_evidence=True,
+    )
+    args = {
+        "baseline": False,
+        "personal": True,
+        "diagnostics": object(),
+        "on_demand_personal": True,
+    }
+    changes = {
+        "baseline": {"baseline": True},
+        "qualification": {"qualification": True},
+        "no_personal": {"personal": False},
+        "no_diagnostics": {"diagnostics": None},
+        "parallel": {"parallel_input": True},
+        "acoustic": {"acoustic_evidence": True},
+        "tool_only": {"fast_path": False},
+    }
+    if invalid in changes:
+        args.update(changes[invalid])
+    else:
+        config = replace(
+            config,
+            **{
+                "no_enforcement": {"speaker_evidence_enforcement": False},
+                "no_shadow": {"speaker_shadow_enabled": False},
+                "unbounded": {"follow_up_window_bounded": False},
+                "no_memory": {
+                    "personal_context_mode": "off",
+                    "personal_learning_mode": "off",
+                    "memory_enabled": False,
+                },
+            }[invalid],
+        )
+
+    def forbidden_builder(*args, **kwargs):
+        raise AssertionError("Invalid mode must fail before runtime construction")
+
+    with pytest.raises(ValueError, match="On-demand personal"):
+        await run_voice_lab(config, tmp_path, runtime_builder=forbidden_builder, **args)

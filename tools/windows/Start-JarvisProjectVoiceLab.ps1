@@ -9,6 +9,8 @@ param(
     [string]$MachineProfile = "",
     [switch]$ResumeLab,
     [switch]$Baseline,
+    # Isolated native voice with protected personal tools, no project context.
+    [switch]$OnDemandPersonal,
     # Lab only: keep DPAPI-sealed post-wake audio + per-turn records in this lab.
     [switch]$RecordDiagnostics,
     # Opt-in restricted speaker-evidence lab: bounded Free parallel transcription.
@@ -108,6 +110,7 @@ try {
     if ($MachineProfile) { $arguments += @("--profile", $MachineProfile) }
     if ($ResumeLab) { $arguments += "--resume-lab" }
     if ($Baseline) { $arguments += "--baseline" }
+    if ($OnDemandPersonal) { $arguments += "--on-demand-personal" }
     if ($RecordDiagnostics) { $arguments += "--record-diagnostics" }
     if ($ParallelInput) { $arguments += "--parallel-input" }
     if ($AcousticEvidence) { $arguments += "--acoustic-evidence" }

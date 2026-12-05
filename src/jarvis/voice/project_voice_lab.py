@@ -52,11 +52,15 @@ PERSONAL_LEARNING_TOOLS = frozenset(
 
 
 def lab_tool_allowlist(
-    *, baseline: bool, personal: bool = False, learning: bool = False
+    *,
+    baseline: bool,
+    personal: bool = False,
+    learning: bool = False,
+    on_demand_personal: bool = False,
 ) -> frozenset[str]:
     if baseline:
         return BASELINE_TOOLS
-    allowed = PROJECT_MEMORY_TOOLS
+    allowed = BASELINE_TOOLS if on_demand_personal else PROJECT_MEMORY_TOOLS
     if personal:
         allowed |= PERSONAL_READ_TOOLS
         if learning:
@@ -203,6 +207,7 @@ async def run_voice_lab(
     learning: bool = False,
     parallel_input: bool = False,
     acoustic_evidence: bool = False,
+    on_demand_personal: bool = False,
 ):
     """``learning`` (only with ``personal``) keeps production's automatic
     personal learning on, writing to this lab's memory only.
@@ -229,6 +234,27 @@ async def run_voice_lab(
         raise ValueError("qualification needs project memory and diagnostics")
     if learning and not personal:
         raise ValueError("automatic learning needs saved personal context")
+    if on_demand_personal and (
+        baseline
+        or qualification
+        or not personal
+        or not fast_path
+        or parallel_input
+        or acoustic_evidence
+        or config.ai_provider != "gemini"
+        or not config.memory_enabled
+        or config.personal_context_mode != "apply"
+        or config.personal_learning_mode != "apply"
+        or not config.speaker_shadow_enabled
+        or not config.speaker_evidence_enforcement
+        or not config.follow_up_window_bounded
+        or config.gemini_fallback.enabled
+        or diagnostics is None
+    ):
+        raise ValueError(
+            "On-demand personal needs the restricted diagnostic Gemini "
+            "speaker-evidence lab without project preparation or parallel input"
+        )
     if acoustic_evidence and not parallel_input:
         raise ValueError("acoustic evidence requires the integrated ParallelInput lab")
     if parallel_input and (
@@ -308,12 +334,19 @@ async def run_voice_lab(
     allowlist = (
         None
         if qualification
-        else lab_tool_allowlist(baseline=baseline, personal=personal, learning=learning)
+        else lab_tool_allowlist(
+            baseline=baseline,
+            personal=personal,
+            learning=learning,
+            on_demand_personal=on_demand_personal,
+        )
     )
     meter = VoiceUsageMeter(
         lab / "voice-usage.jsonl",
         mode="baseline"
         if baseline
+        else "on_demand_personal"
+        if on_demand_personal
         else "project_memory"
         if fast_path
         else "project_memory_tool_only",
@@ -358,7 +391,14 @@ async def run_voice_lab(
         # only. --personal-learning keeps production's automatic learning.
         **({"automatic_learning": False} if personal and not learning else {}),
         **({} if allowlist is None else {"tool_allowlist": allowlist}),
-        **({} if baseline else {"project_memory_factory": memory_factory}),
+        # This opt-in arm cannot attach a project preload or preparation gate.
+        # Existing personal read/learning authority and private-output checks
+        # remain active. The production project mode was already forced off.
+        **(
+            {}
+            if baseline or on_demand_personal
+            else {"project_memory_factory": memory_factory}
+        ),
         **(
             {
                 "session_audio_tap": audio_tap
@@ -420,6 +460,12 @@ def main():
     parser.add_argument("--resume-lab", action="store_true")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument(
+        "--on-demand-personal",
+        action="store_true",
+        help="Isolated native voice with authorized personal memory tools but "
+        "no project preload, project tools or parallel transcription.",
+    )
+    parser.add_argument(
         "--tool-only-memory",
         action="store_true",
         help="Project memory without the session preload: every request calls "
@@ -479,6 +525,22 @@ def main():
         "window is unchanged: each transcript's speaker score is only logged.",
     )
     args = parser.parse_args()
+    if args.on_demand_personal and (
+        args.baseline
+        or args.qualification
+        or not args.personal_context
+        or not args.speaker_evidence
+        or args.speaker_evidence_observe
+        or not args.record_diagnostics
+        or args.parallel_input
+        or args.acoustic_evidence
+        or args.tool_only_memory
+    ):
+        parser.error(
+            "--on-demand-personal needs --personal-context, --speaker-evidence "
+            "and --record-diagnostics; no baseline, qualification, project-only "
+            "or parallel/acoustic mode"
+        )
     if args.personal_context and args.baseline:
         parser.error("--personal-context needs project memory (no --baseline)")
     if args.personal_learning and not args.personal_context:
@@ -547,7 +609,11 @@ def main():
             configure_logging(config.log_level, jsonl_path=lab / "voice-lab.jsonl")
             require_startup_preflight(config)
             mode = (
-                "BASELINE (project memory off)" if args.baseline else "PROJECT MEMORY"
+                "BASELINE (project memory off)"
+                if args.baseline
+                else "ON-DEMAND PERSONAL (project memory not attached)"
+                if args.on_demand_personal
+                else "PROJECT MEMORY"
             )
             print(f"VOICE LAB {mode}. Isolated memory: {database}")
             if args.qualification:
@@ -564,6 +630,7 @@ def main():
                                 baseline=args.baseline,
                                 personal=args.personal_context,
                                 learning=args.personal_learning,
+                                on_demand_personal=args.on_demand_personal,
                             )
                         )
                     )
@@ -588,7 +655,14 @@ def main():
                     + ". Each transcript's status is logged as "
                     "'Speaker evidence | turn_id=...'."
                 )
-            if not args.baseline:
+            if args.on_demand_personal:
+                print(
+                    "Approve the existing personal learning session in Windows Hello. "
+                    "Project history is not attached; personal reads and any enabled "
+                    "writes retain request-specific speaker and consent checks. "
+                    "This is an isolated comparison, not automatic context routing."
+                )
+            elif not args.baseline:
                 print(
                     "Approve Windows Hello for project history"
                     + (
@@ -623,7 +697,7 @@ def main():
                 diagnostics = VoiceDiagnostics(
                     lab,
                     protector=WindowsDpapiKeyProtector(),
-                    preserve_existing=args.parallel_input,
+                    preserve_existing=args.parallel_input or args.on_demand_personal,
                 )
                 print(
                     "DIAGNOSTICS ON: your post-wake microphone audio and per-turn records are "
@@ -643,6 +717,7 @@ def main():
                     learning=args.personal_learning,
                     parallel_input=args.parallel_input,
                     acoustic_evidence=args.acoustic_evidence,
+                    on_demand_personal=args.on_demand_personal,
                 )
             )
             if diagnostics is not None:
