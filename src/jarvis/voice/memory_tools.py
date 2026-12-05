@@ -103,6 +103,8 @@ class MemoryAgentTools:
         | None = None,
         personal_context=None,
         split_owned_item_lists: bool = True,
+        receipts=None,
+        speaker_evidence=None,
         request_binding=None,
     ) -> None:
         if not isinstance(service, MemoryService):
@@ -122,6 +124,12 @@ class MemoryAgentTools:
         self._split_owned_item_lists = split_owned_item_lists
         self._semantic_query_coordinator = semantic_query_coordinator
         self._personal_context = personal_context
+        # Verified memory results per owner turn (jarvis.memory.memory_receipts):
+        # explicit operations are recorded here, and memory_status reads them.
+        self._receipts = receipts
+        # With speaker enforcement, memory receipts and reads answer only a
+        # request positively scored as the owner's voice.
+        self._speaker_evidence = speaker_evidence
         # Which owner turn a tool chain acts for (jarvis.memory.reply_settlement).
         self._request_binding = request_binding
 
@@ -139,7 +147,52 @@ class MemoryAgentTools:
             and self._personal_context is None
         ):
             tools.append(self.recall_memory)
+        if self._receipts is not None:
+            tools.append(self.memory_status)
         return tools
+
+    def _owner_turn_id(self):
+        for turn in reversed(self._conversation.turns):
+            if turn.role is ConversationRole.USER:
+                return turn.turn_id
+        return None
+
+    def _record(self, result):
+        """Record an explicit operation that returned ok for the latest owner
+        turn (the turn it was asked in)."""
+        if self._receipts is None or not isinstance(result, dict):
+            return result
+        turn_id = self._owner_turn_id()
+        if not result.get("ok") or turn_id is None:
+            return result
+        operation = str(result.get("operation") or "")
+        if operation not in {"remember", "correct", "forget"}:
+            return result
+        labels = tuple(result.get("saved") or ())
+        if operation == "remember" and "saved" in result and not labels:
+            operation, labels = (
+                "already_saved",
+                tuple(result.get("already_saved") or ()),
+            )
+        elif not labels and (result.get("label") or result.get("predicate")):
+            labels = (_receipt_label(result),)
+        from jarvis.memory.memory_receipts import MemoryOperation, compose_say
+
+        session = self._conversation.session_id
+        self._receipts.explicit(session, turn_id, operation, labels)
+        # The result (and its receipt) names an owner fact.
+        self._receipts.mark_disclosed(session)
+        say = compose_say(
+            [
+                MemoryOperation("explicit", operation, label)
+                for label in labels or (None,)
+            ]
+        )
+        return {
+            **result,
+            "say": self._receipts.issue(session, say, turn_id),
+            "say_rule": "Speak say exactly as given; add nothing about memory.",
+        }
 
     async def remember(
         self,
@@ -239,9 +292,38 @@ class MemoryAgentTools:
             "ok": True,
             "operation": "remember",
             "predicate": result.predicate,
+            **_label_of(result.record),
             "memory_id": result.record.assertion_id,
             "sensitivity": result.record.sensitivity.value,
         }
+
+    def _mark_disclosed(self) -> None:
+        """An owner fact is now in the live model context (see the
+        private-disclosure guard in the voice runtime)."""
+        if self._receipts is not None:
+            self._receipts.mark_disclosed(self._conversation.session_id)
+
+    def _read_current(self, turn, epoch) -> bool:
+        return (
+            self._conversation.status is ConversationStatus.ACTIVE
+            and self._owner_turn_id() == getattr(turn, "turn_id", None)
+            and self._conversation.user_activity_epoch == epoch
+        )
+
+    async def _speaker_verified(self, turn) -> bool:
+        epoch = self._conversation.user_activity_epoch
+        binding = self._request_binding
+        if binding is not None:
+            request = binding.bind_request()
+            if request is not None and request != getattr(turn, "turn_id", None):
+                return False
+        book = self._speaker_evidence
+        verified = (
+            True
+            if book is None or not book.enforcing
+            else await book.owner_verified(getattr(turn, "turn_id", None))
+        )
+        return verified and self._read_current(turn, epoch)
 
     def _readable_only_as_personal_fact(self, predicate, sensitivity) -> bool:
         """In a session whose owner-memory reads see only registered
@@ -402,6 +484,7 @@ class MemoryAgentTools:
             "ok": True,
             "operation": "correct",
             "predicate": result.predicate,
+            **_label_of(result.record),
             "memory_id": result.record.assertion_id,
             "sensitivity": result.record.sensitivity.value,
         }
@@ -459,9 +542,12 @@ class MemoryAgentTools:
             "ok": True,
             "operation": "forget",
             "predicate": forgotten_predicate,
+            **_label_of(current),
         }
 
     def _change_turn(self, action):
+        # Claimed before anything can fail: a refused or failed explicit
+        # change never commits through automatic learning instead.
         self._claim_request()
         if self._personal_context is None:
             return authorize_explicit_memory_action(self._conversation, action)
@@ -600,6 +686,8 @@ class MemoryAgentTools:
             )
         turn = self._latest_user_turn()
         activity_epoch = self._conversation.user_activity_epoch
+        if not await self._speaker_verified(turn):
+            raise PermissionError("This request was not verified as the owner's voice")
 
         def validate_recall_source():
             if (
@@ -629,6 +717,7 @@ class MemoryAgentTools:
             }
         if decision.evidence is None:
             raise RuntimeError("semantic recall released without trusted evidence")
+        validate_recall_source()
         record = decision.evidence.assertion
         LOGGER.info(
             "Semantic memory recall released | turn_id=%s | predicate=%s | "
@@ -638,6 +727,7 @@ class MemoryAgentTools:
             record.sensitivity.value,
             decision.reason_code,
         )
+        self._mark_disclosed()
         return {
             "ok": True,
             "operation": "semantic_recall",
@@ -658,7 +748,12 @@ class MemoryAgentTools:
             ExplicitMemoryAction.INSPECT,
         )
         _require_grounded_target(turn, predicate)
+        activity_epoch = self._conversation.user_activity_epoch
+        if not await self._speaker_verified(turn):
+            raise PermissionError("This request was not verified as the owner's voice")
         result = await self._service.inspect_exact(predicate=predicate)
+        if not self._read_current(turn, activity_epoch):
+            raise PermissionError("The original memory request changed before release")
         record = result.record
         if record.sensitivity is Sensitivity.LOCAL_ONLY:
             LOGGER.info(
@@ -675,6 +770,7 @@ class MemoryAgentTools:
                     "configured realtime provider."
                 ),
             }
+        self._mark_disclosed()
         LOGGER.info(
             "Explicit memory inspect hit | predicate=%s | sensitivity=%s | "
             "verification=%s",
@@ -718,11 +814,13 @@ class MemoryAgentTools:
         or implicit candidate promotion.
         """
         context.disallow_interruptions()
-        return await self._call_tool(
-            self.remember(
-                predicate=predicate,
-                value=value,
-                sensitivity=sensitivity,
+        return self._record(
+            await self._call_tool(
+                self.remember(
+                    predicate=predicate,
+                    value=value,
+                    sensitivity=sensitivity,
+                )
             )
         )
 
@@ -747,12 +845,14 @@ class MemoryAgentTools:
         Without personal context, the legacy exact-command rules still apply.
         """
         context.disallow_interruptions()
-        return await self._call_tool(
-            self.correct(
-                predicate=predicate,
-                value=value,
-                catalog_id=catalog_id,
-                facet_index=facet_index,
+        return self._record(
+            await self._call_tool(
+                self.correct(
+                    predicate=predicate,
+                    value=value,
+                    catalog_id=catalog_id,
+                    facet_index=facet_index,
+                )
             )
         )
 
@@ -773,11 +873,79 @@ class MemoryAgentTools:
         personal context, legacy exact-command rules still apply.
         """
         context.disallow_interruptions()
-        return await self._call_tool(
-            self.forget(
-                predicate=predicate, catalog_id=catalog_id, facet_index=facet_index
+        return self._record(
+            await self._call_tool(
+                self.forget(
+                    predicate=predicate, catalog_id=catalog_id, facet_index=facet_index
+                )
             )
         )
+
+    @function_tool()
+    async def memory_status(self, context: RunContext) -> dict[str, object]:
+        """What memory verifiably did for the owner's recent turns.
+
+        Call this only when the owner asks whether a recent request of
+        theirs was saved, noted, updated or forgotten, and speak its say
+        sentence exactly as given. Never describe a memory change in your own
+        words. It is not an answer about stored facts: for "what is my ...",
+        "what did I save about ..." or any question about what memory holds,
+        use the personal context tools instead. It waits
+        briefly for automatic learning of those turns to finish. It reads no
+        other stored facts and changes nothing.
+        """
+        del context
+        return await self.verified_memory_status()
+
+    async def verified_memory_status(self, wait: float = 6.0) -> dict[str, object]:
+        from jarvis.memory.memory_receipts import RECENT_TURNS
+
+        activity_epoch = self._conversation.user_activity_epoch
+        owner_turns = [
+            t
+            for t in reversed(self._conversation.turns)
+            if t.role is ConversationRole.USER
+        ][:RECENT_TURNS]
+        from jarvis.memory.memory_receipts import NOTHING_SAVED, SPEAKER_NOT_VERIFIED
+
+        if owner_turns and not await self._speaker_verified(owner_turns[0]):
+            # Receipt labels name owner facts: an unverified speaker gets a
+            # fixed sentence that names none.
+            if self._receipts is not None:
+                self._receipts.issue(
+                    self._conversation.session_id,
+                    SPEAKER_NOT_VERIFIED,
+                    owner_turns[0].turn_id,
+                )
+            return {
+                "say": SPEAKER_NOT_VERIFIED,
+                "turns": [],
+                "rule": "Speak the say sentence exactly as given.",
+            }
+        if self._receipts is None or not owner_turns:
+            return {
+                "say": NOTHING_SAVED,
+                "turns": [],
+                "rule": "Speak the say sentence exactly as given.",
+            }
+        session = self._conversation.session_id
+        # The latest turn is the one being answered: its learning is held
+        # until this reply is over, so waiting for it would only delay the
+        # answer; it is reported as still being saved.
+        await self._receipts.wait_learning(
+            session, tuple(t.turn_id for t in owner_turns[1:]), wait
+        )
+        if not self._read_current(owner_turns[0], activity_epoch):
+            return {
+                "say": SPEAKER_NOT_VERIFIED,
+                "turns": [],
+                "rule": "Speak the say sentence exactly as given.",
+            }
+        view = self._receipts.view(session, [t.turn_id for t in owner_turns])
+        self._receipts.issue(session, view["say"], owner_turns[0].turn_id)
+        if any(entry["operations"] for entry in view["turns"]):
+            self._receipts.mark_disclosed(session)
+        return view
 
     @function_tool()
     async def recall_memory(
@@ -817,6 +985,19 @@ class MemoryAgentTools:
             return await operation
         except _EXPECTED_MEMORY_ERRORS as exc:
             raise ToolError(str(exc)) from exc
+
+
+def _label_of(record) -> dict:
+    value = getattr(record, "value", None)
+    if isinstance(value, dict) and value.get("label"):
+        return {"label": str(value["label"])}
+    return {}
+
+
+def _receipt_label(result) -> str:
+    """What the spoken receipt names: the fact's label, else its key in
+    words ("home_city" -> "home city")."""
+    return str(result.get("label") or str(result["predicate"]).replace("_", " "))
 
 
 _HARD_SEPARATORS = re.compile(r"\s*[,;]\s*")

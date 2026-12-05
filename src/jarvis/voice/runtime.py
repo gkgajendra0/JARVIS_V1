@@ -23,7 +23,11 @@ from livekit.agents.llm import ChatMessage
 from livekit.agents.voice.io import PlaybackFinishedEvent
 
 from jarvis.config import JarvisConfig
-from jarvis.conversation import ConversationSession, ConversationStatus
+from jarvis.conversation import (
+    ConversationRole,
+    ConversationSession,
+    ConversationStatus,
+)
 from jarvis.dev_control import DevControlClient, parse_explicit_update_decision
 from jarvis.identity.active_speaker import (
     ActiveSpeakerVisualBuffer,
@@ -55,6 +59,7 @@ from jarvis.voice.livekit_session import (
 from jarvis.voice.local_status_speech import LocalStatusSpeech
 from jarvis.voice.observed_audio import ObservedSessionAudioInput
 from jarvis.voice.paired_audio import PairedAudioRuntime
+from jarvis.voice.request_audio import RequestAudioBook
 from jarvis.voice.scripted_speech import ScriptedSpeech
 from jarvis.voice.standby_tools import StandbyAgentTools
 from jarvis.voice.startup_greeting import select_startup_greeting
@@ -124,6 +129,23 @@ def restrict_tools(tools: list, allowlist: frozenset[str] | None) -> list:
     return kept
 
 
+def canonical_user_turn_id(conversation, item) -> str | None:
+    """The accepted canonical USER turn a Gemini user item belongs to: the
+    same external item id, else the latest USER turn with the same text."""
+    if conversation is None:
+        return None
+    item_id = getattr(item, "id", None)
+    text = item.text_content.strip()
+    for candidate in reversed(conversation.turns):
+        if candidate.role is not ConversationRole.USER:
+            continue
+        if item_id and candidate.external_item_id == item_id:
+            return candidate.turn_id
+        if candidate.text == text:
+            return candidate.turn_id
+    return None
+
+
 class VoiceRuntimeController:
     """Own wake, activation, active-session, recovery, and shutdown truth."""
 
@@ -173,6 +195,7 @@ class VoiceRuntimeController:
         self._active_speaker_visual_buffer = active_speaker_visual_buffer
         self._active_speaker_provider = active_speaker_provider
         self._active_speaker_audio_capture = active_speaker_audio_capture
+        self._request_audio = None
         self._active_speaker_av_source = active_speaker_av_source
         self._speech_region_detector = speech_region_detector
         self._vision_tools = (
@@ -578,13 +601,27 @@ class VoiceRuntimeController:
             quality_accepted=quality.accepted,
         )
 
+    def _speaker_evidence_unavailable(
+        self, conversation_turn_id: str | None, reason: str
+    ) -> None:
+        """No speaker evidence can be produced for this turn (base: no-op)."""
+        del conversation_turn_id, reason
+
+    async def _inspect_grouped_shadow_turn(self, parts, *, conversation_turn_id):
+        # Only the canonical identity runtime can publish a grouped verdict.
+        self._speaker_evidence_unavailable(
+            conversation_turn_id, "group_scoring_unavailable"
+        )
+
     async def _inspect_shadow_turn(
         self,
         turn: SpeakerTurnAudio,
         *,
         audio_turn_id: str,
         active_speaker_turn: SpeakerTurnAudio | None = None,
+        conversation_turn_id: str | None = None,
     ) -> None:
+        del conversation_turn_id
         analysis_turn = turn
         speech_segments = 0
         speaker_region_available = True
@@ -912,6 +949,7 @@ class VoiceRuntimeController:
     ) -> None:
         async with self._speech_ownership:
             self._follow_up_listening = False
+            short_retry_used = False
             try:
                 while not self._shutdown.is_set():
                     self._follow_up_requested_after = None
@@ -923,6 +961,13 @@ class VoiceRuntimeController:
                         completion_predicate=completion_predicate,
                         completion_label=completion_label,
                     )
+                    if (
+                        not short_retry_used
+                        and not self._standby_requested
+                        and initial_instructions is None
+                        and completion_predicate is None
+                    ):
+                        short_retry_used = await self._recover_short_voice_request()
                     requested = self._follow_up_requested_after
                     if (
                         requested is None
@@ -943,6 +988,10 @@ class VoiceRuntimeController:
 
     def _session_audio_output(self, bridge, output):
         return output
+
+    async def _recover_short_voice_request(self) -> bool:
+        """Optional fresh-context recovery after a conversation has closed."""
+        return False
 
     async def _before_conversation_session(self) -> str | None:
         """Hook before an owner conversation session; returns a notice to speak."""
@@ -994,6 +1043,15 @@ class VoiceRuntimeController:
             if self.config.speaker_shadow_enabled
             else None
         )
+        request_audio = (
+            RequestAudioBook(
+                turn_capture, frozen=getattr(session, "_jarvis_integrated_lab", False)
+            )
+            if turn_capture is not None
+            else None
+        )
+        self._request_audio = request_audio
+        bridge._jarvis_request_audio = request_audio
         paired_turn_capture = self._active_speaker_audio_capture
         if paired_turn_capture is not None:
             paired_turn_capture.clear()
@@ -1040,21 +1098,64 @@ class VoiceRuntimeController:
         session.output.audio = session_output
         has_user_turn = False
 
-        def submit_shadow_turn() -> None:
+        shadow_submitted = set()
+
+        def submit_shadow_turn(
+            conversation_turn_id: str | None = None, input_id=None
+        ) -> None:
             if turn_capture is None:
                 return
-            turn = turn_capture.snapshot_recent_audio()
+            if getattr(session, "_jarvis_integrated_lab", False):
+                if (
+                    conversation_turn_id is None
+                    or conversation_turn_id in shadow_submitted
+                ):
+                    return
+                shadow_submitted.add(conversation_turn_id)
+            # The transcript of a request Gemini already answered arrives only
+            # with turn_complete, possibly after its speech left the rolling
+            # capture: score that request's own kept audio.
+            parts = (
+                request_audio.segments_for_input(input_id)
+                if request_audio is not None and request_audio.frozen
+                else ()
+            )
+            settled, turn = (
+                request_audio.settle(input_id=input_id)
+                if request_audio is not None
+                else (False, None)
+            )
+            if settled:
+                turn_capture.discard_before(request_audio.floor)
+            else:
+                turn = turn_capture.snapshot_recent_audio()
             if turn is None:
+                self._speaker_evidence_unavailable(conversation_turn_id, "no_audio")
                 return
+            record_audio = getattr(session, "_jarvis_record_request_audio", None)
+            if record_audio is not None:
+                record_audio(conversation_turn_id, input_id, turn)
             active_speaker_turn = (
                 paired_turn_capture.snapshot_recent_audio()
                 if paired_turn_capture is not None
                 else None
             )
             audio_turn_id = str(uuid.uuid4())
-            if paired_turn_capture is None:
+            if len(parts) > 1:
                 task = asyncio.create_task(
-                    self._inspect_shadow_turn(turn, audio_turn_id=audio_turn_id),
+                    self._inspect_grouped_shadow_turn(
+                        parts,
+                        conversation_turn_id=conversation_turn_id,
+                    ),
+                    name=f"jarvis-speaker-group-{audio_turn_id[:8]}",
+                )
+            elif paired_turn_capture is None:
+                task = asyncio.create_task(
+                    self._inspect_shadow_turn(
+                        turn,
+                        audio_turn_id=audio_turn_id,
+                        conversation_turn_id=conversation_turn_id,
+                    ),
                     name=f"jarvis-speaker-shadow-{audio_turn_id[:8]}",
                 )
             else:
@@ -1063,11 +1164,44 @@ class VoiceRuntimeController:
                         turn,
                         audio_turn_id=audio_turn_id,
                         active_speaker_turn=active_speaker_turn,
+                        conversation_turn_id=conversation_turn_id,
                     ),
                     name=f"jarvis-speaker-shadow-{audio_turn_id[:8]}",
                 )
             shadow_tasks.add(task)
             task.add_done_callback(shadow_tasks.discard)
+
+        if getattr(session, "_jarvis_integrated_lab", False):
+            # An independently finalized transcript is already canonical. Do
+            # not wait for the SDK's later conversation_item_added to verify it.
+            if request_audio is None:
+                raise RuntimeError("integrated voice lab requires request PCM")
+            bridge.user_turn_activity_for_input = request_audio.epoch_for_input
+            bridge.lab_input_ready = request_audio.acceptable_input
+            bridge.lab_input_waiting = request_audio.waiting_boundary
+
+            def reject_input():
+                request_audio.close()
+                end_private = getattr(self, "_end_private_wake", None)
+                if end_private is not None:
+                    end_private(session, "input_identity_or_audio_unresolved")
+                else:
+                    session._jarvis_private_wake_closing = True
+                    output.clear_buffer()
+                    active_end.set()
+
+            bridge.lab_input_rejected = reject_input
+
+            def verify_accepted(turn):
+                nonlocal has_user_turn
+                if turn.role is ConversationRole.USER and not exit_in_progress:
+                    note_owner_activity()
+                    has_user_turn = True
+                    self._note_committed_user_turn()
+                    self._cancel_timeout()
+                    submit_shadow_turn(turn.turn_id, turn.external_item_id)
+
+            bridge.add_accepted_turn_observer(verify_accepted)
 
         standby_ack_observed = False
         standby_playback_finished = False
@@ -1276,11 +1410,16 @@ class VoiceRuntimeController:
             if exit_in_progress:
                 LOGGER.info("Late user turn ignored during standby transition")
                 return
+            if getattr(session, "_jarvis_integrated_lab", False):
+                return  # only canonical accepted-turn observer may submit lab PCM
             note_owner_activity()
             has_user_turn = True
             self._note_committed_user_turn()
             self._cancel_timeout()
-            submit_shadow_turn()
+            submit_shadow_turn(
+                canonical_user_turn_id(getattr(bridge, "conversation", None), item),
+                getattr(item, "id", None),
+            )
 
         def on_playback_finished(event: PlaybackFinishedEvent) -> None:
             nonlocal standby_playback_finished, session_success_observed
@@ -1363,6 +1502,13 @@ class VoiceRuntimeController:
                     tools=tools,
                     default_media_target=self.config.default_media_target,
                     personal_learning_mode=self.config.personal_learning_mode,
+                    project_request_first=bool(
+                        getattr(
+                            getattr(self, "_project_turns", None),
+                            "request_first",
+                            False,
+                        )
+                    ),
                 )
                 if handoff is not None:
                     handoff.guard = lambda: self._validate_gemini_handoff(bridge)
@@ -1397,7 +1543,11 @@ class VoiceRuntimeController:
                     prompt_handle,
                     label=initial_prompt_label,
                 )
-            if pre_roll_after_monotonic is not None and not self._follow_up_listening:
+            if (
+                pre_roll_after_monotonic is not None
+                and not self._follow_up_listening
+                and not getattr(session, "_jarvis_lab_quiet_wake", False)
+            ):
                 wake_ack_task = asyncio.create_task(
                     maybe_acknowledge_wake(),
                     name="jarvis-wake-acknowledgement",
@@ -1442,6 +1592,8 @@ class VoiceRuntimeController:
                 output.off("playback_started", on_transport_playback_started)
                 handoff.close()
             self.audio.deactivate_session()
+            if getattr(session, "_jarvis_integrated_lab", False):
+                bridge._clear_lab_pending()
             await session.aclose()
             if bridge.conversation.status is ConversationStatus.FAILED:
                 self._follow_up_requested_after = None
@@ -1449,6 +1601,9 @@ class VoiceRuntimeController:
                 session_output.detach()
             if epoch_output is not None:
                 epoch_output.detach()
+            self._request_audio = None
+            if request_audio is not None:
+                request_audio.close()
             if shadow_tasks:
                 await asyncio.gather(*tuple(shadow_tasks), return_exceptions=True)
             if turn_capture is not None:

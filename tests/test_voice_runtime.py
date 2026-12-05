@@ -616,6 +616,30 @@ async def test_wake_only_pause_gets_one_brief_realtime_acknowledgement(
 
 
 @pytest.mark.asyncio
+async def test_quiet_wake_lab_skips_only_the_automatic_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, session, _, audio, _ = runtime_with_session(initial_timeout=1)
+    session._jarvis_lab_quiet_wake = True
+    monkeypatch.setattr("jarvis.voice.runtime._WAKE_ACK_GRACE_SECONDS", 0.01)
+
+    task = asyncio.create_task(runtime._run_one_session(pre_roll_after_monotonic=42.0))
+    try:
+        await session.started.wait()
+        await asyncio.sleep(0.05)
+        assert session.generated_replies == []
+        assert audio.pre_roll_after_monotonic == 42.0
+        assert audio.activated
+        assert runtime.state is VoiceRuntimeState.ACTIVE
+        session.emit("user_state_changed", SimpleNamespace(new_state="speaking"))
+        session.emit("user_state_changed", SimpleNamespace(new_state="listening"))
+        assert session.generated_replies == []
+    finally:
+        runtime.request_shutdown()
+        await asyncio.wait_for(task, timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_immediate_owner_speech_suppresses_wake_acknowledgement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1046,8 +1070,10 @@ async def test_speaker_shadow_submits_only_after_committed_user_item() -> None:
     submitted = asyncio.Event()
     observed_turns = []
 
-    async def inspect_shadow_turn(turn, *, audio_turn_id: str) -> None:
-        del audio_turn_id
+    async def inspect_shadow_turn(
+        turn, *, audio_turn_id: str, conversation_turn_id=None
+    ) -> None:
+        del audio_turn_id, conversation_turn_id
         observed_turns.append(turn)
         submitted.set()
 
@@ -1214,8 +1240,9 @@ async def test_active_speaker_shadow_uses_separate_paired_audio_window() -> None
         *,
         audio_turn_id: str,
         active_speaker_turn=None,
+        conversation_turn_id=None,
     ) -> None:
-        del audio_turn_id
+        del audio_turn_id, conversation_turn_id
         observed.append((turn, active_speaker_turn))
         submitted.set()
 
