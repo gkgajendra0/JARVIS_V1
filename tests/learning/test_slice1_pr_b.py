@@ -391,12 +391,17 @@ async def test_d3_explicit_list_split_under_one_approval_and_legacy_untouched(le
         ConversationRole.USER, "Remember my devices are a Dell XPS and an iPad Air."
     )
     approvals = []
+    read_checks = []
 
     class Personal:
         def reserve_mutation(self, operation):
             pass
 
+        async def prepare_target_resolution(self):
+            read_checks.append("read")
+
         async def authorize_mutation(self, operation, predicate, value=None, **kw):
+            assert read_checks == ["read", "read"]
             approvals.append((operation, predicate, value))
 
         def validate_mutation_commit(self):
@@ -1060,11 +1065,16 @@ def test_explicit_list_split_only_at_unambiguous_boundaries(
 class _Approvals:
     def __init__(self):
         self.approvals = []
+        self.read_checks = []
 
     def reserve_mutation(self, operation):
         pass
 
+    async def prepare_target_resolution(self):
+        self.read_checks.append("read")
+
     async def authorize_mutation(self, operation, predicate, value=None, **kw):
+        assert self.read_checks == ["read", "read"]
         self.approvals.append((operation, predicate, value))
 
     def validate_mutation_commit(self):
@@ -1105,6 +1115,7 @@ async def test_ambiguous_list_asks_and_saves_nothing(learning, value, reason):
     assert receipt["status"] == "clarification_required"
     assert receipt["reason"] == reason and receipt["saved"] == []
     assert personal.approvals == []  # no Windows Hello prompt for a guess
+    assert personal.read_checks == []
     assert await rows(learning) == before
 
 
