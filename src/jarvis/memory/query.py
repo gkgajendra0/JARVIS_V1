@@ -54,6 +54,37 @@ def _learning_current_scoped_sync(connection, scopes=None):
         "SELECT 1 FROM personal_learning_receipt r JOIN semantic_assertion h ON h.assertion_id=r.target_id WHERE "
         + registration
     )
+    wanted = None if scopes is None else frozenset(scopes)
+    scope_filter = ""
+    scope_values = ()
+    if wanted is not None:
+        keys = tuple(sorted(wanted & SUPPRESSION_KEYS))
+        if not keys:
+            return ()
+        legacy = tuple(k for k, v in LEGACY_FACETS.items() if v in wanted)
+        legacy_marks = ",".join("?" for _ in legacy) or "NULL"
+        wanted_marks = ",".join("?" for _ in keys)
+        # Filter before the ceiling, preserving legacy precedence and the
+        # unique registered category rule for explicit text corrections.
+        scope_filter = (
+            f" AND (a.predicate IN ({legacy_marks}) OR ("
+            f"a.predicate NOT IN ({marks}) AND ("
+            "CASE json_extract(a.value_json,'$.category')"
+            " WHEN 'owned_item' THEN 'owned_item.'||json_extract(a.value_json,'$.kind')"
+            " ELSE json_extract(a.value_json,'$.category') END"
+            f" IN ({wanted_marks}) OR (a.value_type='text' AND ("
+            "SELECT CASE WHEN COUNT(DISTINCT r.category)=1 THEN MIN(r.category) END"
+            " FROM personal_learning_receipt r JOIN semantic_assertion h ON h.assertion_id=r.target_id WHERE "
+            + registration
+            + f") IN ({wanted_marks})))))"
+        )
+        scope_values = (
+            *legacy,
+            *LEGACY_FACETS,
+            *keys,
+            *registration_values,
+            *keys,
+        )
     rows = connection.execute(
         "SELECT "
         + ", ".join("a." + c.strip() for c in SEMANTIC_ASSERTION_COLUMNS_SQL.split(","))
@@ -70,17 +101,18 @@ def _learning_current_scoped_sync(connection, scopes=None):
         " (json_extract(a.value_json,'$.category')='goal' AND substr(a.predicate,1,5)='goal_') OR"
         " (json_extract(a.value_json,'$.category') IN ('personal_fact','activity','event','plan') AND instr(a.predicate,json_extract(a.value_json,'$.category')||'_')=1)))"
         " OR (a.value_type='text' AND EXISTS (" + registered_exists + ")))"
-        " ORDER BY a.predicate, a.assertion_id LIMIT ?",
+        + scope_filter
+        + " ORDER BY a.predicate, a.assertion_id LIMIT ?",
         (
             *LEGACY_FACETS,
             POLICY_VERSION,
             *registration_values,
+            *scope_values,
             SCOPED_READ_CEILING + 1,
         ),
     ).fetchall()
     if len(rows) > SCOPED_READ_CEILING:
         raise ValueError("learning_scope_too_large")
-    wanted = None if scopes is None else frozenset(scopes)
     scoped = []
     for row in rows:
         record = semantic_assertion_record_from_row(row)
