@@ -44,6 +44,7 @@ async def test_owned_list_duplicate_result_is_protected_by_read_authority(learni
 @pytest.mark.asyncio
 async def test_owned_list_lookup_rejects_a_replaced_request(learning, monkeypatch):
     async with context_session(learning, QUESTION) as (s, c, _):
+
         async def lookup():
             c.accept_turn(ConversationRole.USER, "A different question.")
             return {"dell xps", "ipad air"}
