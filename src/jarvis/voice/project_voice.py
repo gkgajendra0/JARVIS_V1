@@ -273,6 +273,8 @@ class VoiceProjectMetrics:
     delivered: int = 0
     clarifications: int = 0
     not_saved: int = 0
+    # Later turns kept out of history on non-owner speaker evidence.
+    speaker_not_owner: int = 0
     failed: int = 0
     duplicate_calls: int = 0
     false_claims: int = 0
@@ -346,6 +348,16 @@ class _Outcome:
     previous: str | None = None
     question: str = ""
     reason: str = ""
+
+
+def _lab_speaker_denied(outcome) -> bool:
+    # Clarifications and legitimate not-saved results are user-facing outcomes,
+    # not evidence failures. Existing consent and output gates remain in charge.
+    return bool(
+        outcome is not None
+        and outcome.status == "not_saved"
+        and outcome.reason in {"speaker_not_owner", "speaker_unverified"}
+    )
 
 
 @dataclass
@@ -699,6 +711,16 @@ def source_attribution(titles) -> str:
     return f"In your {', '.join(names[:-1])} and {names[-1]} projects"
 
 
+# A request whose speaker was not verified as the owner reads no archive.
+_SPEAKER_NOT_VERIFIED = {
+    "status": "denied",
+    "reason": "speaker_not_verified",
+    "guidance": "This request was not verified as the owner's voice, so no saved "
+    "project history was read. Do not answer from memory; the owner can ask "
+    "again.",
+}
+
+
 def _preload_rows(sources, *, exclude) -> list:
     """Newest-first selection of whole rows within the preload budget.
 
@@ -793,6 +815,12 @@ class VoiceProjectTurns:
         self._fallback_key: tuple | None = None
         self._repair_attempts: dict[tuple, int] = {}
         self._repairing: set[tuple] = set()
+        # (audible segments when armed, loop deadline): a re-requested answer
+        # is expected until it is heard or the watchdog falls back.
+        self._repair_watch: tuple[int, float] | None = None
+        # Runtime hook: loop deadline for the provider's final transcript of
+        # an activity whose reply has already started (None when not awaited).
+        self.final_input_deadline = lambda _epoch: None
         self._speech = None
         self._corrected: set[str] = set()
         self._correction_watch = None  # (speech handle, owner epoch)
@@ -810,6 +838,8 @@ class VoiceProjectTurns:
         self._partials: dict[int, str] = {}
         self._partial_event = asyncio.Event()
         self._fast_epochs: dict[int, str] = {}
+        self._verified_fast_turns: set[str] = set()
+        self._model_live_turns: set[str] = set()
         self._preload_task = None
         self._response_epoch = None  # activity epoch of the last played response
         self._tool_epochs: set[int] = set()
@@ -818,6 +848,11 @@ class VoiceProjectTurns:
         self._canonical_forget_epochs: set[int] = set()
         self._nudged_epochs: set[int] = set()
         self._retire = None
+        self._speaker_evidence = None
+        self._user_turn_seen = asyncio.Event()
+        # True once saved project history was given to the live model in this
+        # wake (preload or a tool result); see the private-disclosure guard.
+        self.private_released = False
         self._played = 0  # audible response segments allowed so far
         self._played_epochs: set[int] = set()
         # Grant renewal pending at wake: turns wait (bounded) for Hello.
@@ -879,17 +914,20 @@ class VoiceProjectTurns:
     # -- bridge observers (synchronous; they never answer) --------------------
 
     def observe_turn(self, turn) -> None:
+        if turn.role in {ConversationRole.USER, ConversationRole.ASSISTANT}:
+            self._model_live_turns.add(turn.turn_id)
         if turn.role is ConversationRole.USER:
             if turn.turn_id in self._seen_user:
                 return
             self._seen_user.add(turn.turn_id)
             self.metrics.user_turns += 1
-            if turn.user_activity_epoch in self._fast_epochs:
+            if not self.request_first and turn.user_activity_epoch in self._fast_epochs:
                 # Answered on the fast path from context Gemini already held.
                 self._delivered_turns.add(turn.turn_id)
             # Durable capture does not wait for, or depend on, the model.
             self._outcome_future(turn)
             self._turn_ready.set()
+            self._user_turn_seen.set()
             return
         if turn.role is not ConversationRole.ASSISTANT or self._closed:
             return
@@ -929,13 +967,19 @@ class VoiceProjectTurns:
             self._after_forget_reply(epoch)
             return
         delivered = self._delivered
-        if epoch in self._fast_epochs and (
-            delivered is None or delivered.turn.user_activity_epoch != epoch
+        verified_fast = (
+            latest_user is not None and latest_user.turn_id in self._verified_fast_turns
+        )
+        if verified_fast or (
+            epoch in self._fast_epochs
+            and (delivered is None or delivered.turn is not latest_user)
         ):
             # A played fast-path answer: recorded after its question is saved.
             self._recorded_assistant.add(turn.turn_id)
             self._owner.spawn(
-                self._record_fast_reply(turn, epoch),
+                self._record_fast_reply(
+                    turn, epoch, source=latest_user if verified_fast else None
+                ),
                 name="jarvis-project-voice-fast-reply",
             )
             return
@@ -1045,6 +1089,9 @@ class VoiceProjectTurns:
     # -- provider / transport handoff (Gemini paid fallback, fresh session) ----
 
     def _remember_delivered(self, identities, items) -> None:
+        if identities:
+            # Saved project history is now in the live model context.
+            self.private_released = True
         for identity, item in zip(identities, items, strict=False):
             self._delivered_ids[identity] = None
             role = item.get("role")
@@ -1104,6 +1151,15 @@ class VoiceProjectTurns:
         ]
 
     def observe_transport_switch(self, items) -> None:
+        if self.request_first:
+            # The new transport receives a bounded replay, not every turn
+            # heard by the old model. Require exact context delivery again
+            # for any rows not retained in _delivered_ids by the handoff.
+            self._model_live_turns.clear()
+            self._verified_fast_turns.clear()
+            self._delivered_turns.clear()
+            self._delivered = None
+            self._delivered_epoch = None
         if items:
             self.metrics.handoff_restores += 1
             self._diag("context_restored_after_handoff", rows=len(self._delivered_rows))
@@ -1155,6 +1211,10 @@ class VoiceProjectTurns:
             return
         self._closed = True
         self._turn_ready.set()
+        self._user_turn_seen.set()
+        task = self._preload_task
+        if task is not None and task.get_name() == "jarvis-project-preload-wait":
+            task.cancel()
         for user in self._user_turns():
             if user.turn_id not in self._delivered_turns:
                 self.metrics.undelivered_user_turns += 1
@@ -1226,6 +1286,36 @@ class VoiceProjectTurns:
 
     async def _prepare_turn(self, turn, future) -> None:
         owner = self._owner
+        evidence_book = self._speaker_evidence
+        if evidence_book is not None and evidence_book.enforcing:
+            # Every turn, the opening one included, waits (bounded) for its
+            # speaker evidence. Only positive owner evidence for this turn
+            # saves it to project history or gives it project context:
+            # unknown (short, unscored, timed out) and non-owner never do.
+            evidence = await evidence_book.wait(turn.turn_id)
+            if not evidence_book.authorizes_owner(evidence, turn.turn_id):
+                reason = (
+                    "speaker_not_owner"
+                    if evidence.status.value == "non_owner"
+                    else "speaker_unverified"
+                )
+                owner.metrics.speaker_not_owner += 1
+                if not future.done():
+                    future.set_result(_Outcome("not_saved", reason=reason))
+                LOGGER.info(
+                    "Project voice turn not saved | reason=%s | score=%s | turn_id=%s",
+                    reason,
+                    "n/a" if evidence.score is None else f"{evidence.score:.4f}",
+                    turn.turn_id,
+                )
+                self._diag(
+                    "prepared",
+                    epoch=turn.user_activity_epoch,
+                    turn_id=turn.turn_id,
+                    status="not_saved",
+                    reason=reason,
+                )
+                return
         if not await self._ready():
             # Paused: nothing is saved without a current grant.
             if not future.done():
@@ -1425,6 +1515,7 @@ class VoiceProjectTurns:
 
     async def prepare(self) -> dict:
         activity = self._conversation.user_activity_epoch
+        reply_diagnostics.note("request_preparation_started", self._speech)
         self._tool_epochs.add(activity)
         self._diag("tool_called", epoch=activity)
         try:
@@ -1434,14 +1525,23 @@ class VoiceProjectTurns:
         except TimeoutError:
             source = None
         if source is None:
+            reply_diagnostics.note("request_preparation_no_input", self._speech)
             self._mark_delivered(activity, None)
             return {"status": "unavailable", "reason": "no_current_request"}
+        if self._latest_user() is not source:
+            reply_diagnostics.note("request_preparation_superseded", self._speech)
+            return {"status": "unavailable", "reason": "request_changed"}
         delivered = self._delivered
         if delivered is not None and delivered.turn is source:
             self.metrics.duplicate_calls += 1
             return delivered.result
         outcome = await asyncio.shield(self._outcome_future(source))
-        if not self._active() or self._conversation.user_activity_epoch != activity:
+        if (
+            not self._active()
+            or self._conversation.user_activity_epoch != activity
+            or self._latest_user() is not source
+        ):
+            reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         result, new_ids = model_view(outcome, self._delivered_ids)
         self._remember_delivered(new_ids, result.get("history", ()))
@@ -1466,6 +1566,7 @@ class VoiceProjectTurns:
             ],
         )
         self.metrics.delivered += 1
+        reply_diagnostics.note("request_preparation_delivered", self._speech)
         self.metrics.delivered_bytes.append(
             len(json.dumps(result, ensure_ascii=False).encode())
         )
@@ -1563,13 +1664,7 @@ class VoiceProjectTurns:
                     await asyncio.wait_for(asyncio.shield(handle.wait_for_playout()), 5)
                 except Exception:  # noqa: BLE001 - only a pacing wait
                     LOGGER.debug("Blocked response did not finish within 5 s")
-            source = None
-            try:
-                source = await asyncio.wait_for(
-                    self._wait_source(epoch), timeout=_SOURCE_WAIT_SECONDS
-                )
-            except TimeoutError:
-                source = None
+            source = await self._wait_source_while_expected(epoch)
             if not self._still(epoch):
                 return
             if source is not None:
@@ -1584,6 +1679,13 @@ class VoiceProjectTurns:
             key = (epoch, source.turn_id if source is not None else None)
             if not self._still(epoch) or self._is_delivered(key):
                 return
+            if (
+                getattr(self._session, "_jarvis_integrated_lab", False)
+                and source is not None
+            ):
+                outcome = self._outcome_if_done(source)
+                if _lab_speaker_denied(outcome):
+                    return  # denied input must not launch a replacement generation
             attempts = self._repair_attempts.get(key, 0)
             self._repair_attempts[key] = attempts + 1
             if source is None:
@@ -1611,6 +1713,62 @@ class VoiceProjectTurns:
                 self._fallback(key, FALLBACK_INSTRUCTIONS)
         finally:
             self._repairing.discard(blocked_key)
+
+    async def _wait_source_while_expected(self, epoch):
+        """The held request's accepted turn, or None once it is no longer
+        expected: after the short fixed wait, and after the provider's final
+        input for this activity stopped being awaited (it arrived, Gemini's
+        turn ended without one, or its bound passed)."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        task = asyncio.ensure_future(self._wait_source(epoch))
+        try:
+            while True:
+                limit = started + _SOURCE_WAIT_SECONDS
+                try:
+                    deadline = self.final_input_deadline(epoch)
+                except Exception:  # noqa: BLE001 - hook unavailable: fixed wait
+                    deadline = None
+                if deadline is not None:
+                    limit = max(limit, deadline)
+                remaining = limit - loop.time()
+                if remaining <= 0:
+                    # Acceptance clears the provider deadline synchronously;
+                    # the Event waiter may not have resumed yet. Check that
+                    # exact canonical source before treating this as timeout.
+                    source = self._latest_user()
+                    return (
+                        source
+                        if (
+                            self._still(epoch)
+                            and source is not None
+                            and source.user_activity_epoch == (epoch or None)
+                        )
+                        else None
+                    )
+                done, _ = await asyncio.wait({task}, timeout=min(remaining, 0.25))
+                if task in done:
+                    return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+
+    def reply_pending(self) -> bool:
+        """A held-back answer is being repaired or its re-requested answer is
+        still expected (bounded by the repair waits and the repair watchdog):
+        the wake is not idle."""
+        if self._closed:
+            return False
+        if self._repairing:
+            return True
+        watch = self._repair_watch
+        if watch is None:
+            return False
+        played, deadline = watch
+        if self._played != played or asyncio.get_running_loop().time() >= deadline:
+            self._repair_watch = None
+            return False
+        return True
 
     @staticmethod
     def _repair_answer_request(source, result) -> str:
@@ -1698,6 +1856,7 @@ class VoiceProjectTurns:
         except RuntimeError:
             return
         played = self._played
+        self._repair_watch = (played, loop.time() + REPAIR_RESPONSE_SECONDS)
         loop.call_later(REPAIR_RESPONSE_SECONDS, self._repair_watchdog, key, played)
 
     def _repair_watchdog(self, key, played) -> None:
@@ -1894,15 +2053,85 @@ class VoiceProjectTurns:
 
     def start_preload(self) -> None:
         """Begin the one-time session preload (runs once the agent is attached)."""
-        if not self._owner.fast_path:
+        if not self._owner.fast_path or self.request_first:
             return  # tool-only mode: every request goes through the tool
         if self._preload_task is None and self._session is not None:
             try:
-                self._preload_task = self._owner.spawn(
-                    self._preload_when_agent_ready(), name="jarvis-project-preload"
-                )
+                book = self._speaker_evidence
+                if book is not None and book.enforcing:
+                    # Waiting for verified owner speech is not saving work:
+                    # it never holds up drain/shutdown (untracked, cancelled
+                    # on close); the preload itself is tracked once it starts.
+                    self._preload_task = asyncio.get_running_loop().create_task(
+                        self._preload_after_owner_speech(),
+                        name="jarvis-project-preload-wait",
+                    )
+                    # With no history to preload, a first answer plays at once
+                    # (as before Memory V1); see _prepare_fast_path.
+                    self._owner.spawn(
+                        self._prepare_fast_path(), name="jarvis-project-fast-path"
+                    )
+                else:
+                    self._preload_task = self._owner.spawn(
+                        self._preload_when_agent_ready(),
+                        name="jarvis-project-preload",
+                    )
             except RuntimeError:  # no running loop: the tool path still works
                 LOGGER.warning("Project voice preload not started")
+
+    async def _prepare_fast_path(self) -> None:
+        """Speaker enforcement: answer at once when there is nothing to preload.
+
+        Before Memory V1 the session preload made the fast path ready at wake,
+        so a first answer played at once. With enforcement the history preload
+        waits for verified owner speech, which needs the final transcript, and
+        Gemini sends that only after its (unheard) early answer would have
+        finished. When the current project has no history to preload (no
+        project yet, or an empty one), the preload would add nothing, so the
+        fast path is made ready now: only the catalog and selection are kept,
+        nothing reaches the model and private_released is unchanged. With
+        history, a first answer still waits for verification and the preload
+        (the repair path), so a question about the current project is never
+        answered without its history.
+        """
+        if self.request_first:
+            return
+        try:
+            if not await self._ready() or not self._active():
+                return
+            async with self._owner.prepare_lock:
+                catalog, entry, sources = await self._owner.coordinator.session_context(
+                    limit=1
+                )
+                if self._fast_ready or self._catalog is not None:
+                    return  # a full preload already made the fast path ready
+                if self._forget_epochs:
+                    return  # the live context still holds forgotten words
+                if entry is not None and sources:
+                    return  # history exists: it is given only after verification
+                selection = entry.selection if entry else None
+                self._committed_selection = selection
+            self._catalog = catalog
+            self._fast_selection = selection
+            self._fast_enabled = True
+            self._fast_ready = self._active()
+            self._diag(
+                "fast_path_ready_without_history",
+                epoch=self._conversation.user_activity_epoch,
+            )
+        except Exception as exc:  # noqa: BLE001 - the repair/tool path still works
+            LOGGER.warning(
+                "Project voice fast path not prepared | error=%s", type(exc).__name__
+            )
+
+    async def _preload_after_owner_speech(self) -> None:
+        try:
+            if await self._owner_spoke() and not self._closed:
+                self._owner.spawn(
+                    self._preload_when_agent_ready(), name="jarvis-project-preload"
+                )
+        except asyncio.CancelledError:
+            pass
 
     async def _preload_when_agent_ready(self) -> None:
         agent = None
@@ -1921,6 +2150,38 @@ class VoiceProjectTurns:
             return  # paused: no history is given to the model
         await self._safe_preload(agent)
 
+    async def _owner_spoke(self) -> bool:
+        """With speaker enforcement, history is given to the model only after
+        speech in this wake was positively scored as the owner's (a wake
+        word alone, or unscored speech, never preloads it). Until then every
+        request takes the tool path, which checks each request's speaker."""
+        book = self._speaker_evidence
+        if book is None or not book.enforcing:
+            return True
+        checked = set()
+        while not self._closed:
+            self._user_turn_seen.clear()
+            pending = [
+                t
+                for t in self._conversation.turns
+                if t.role is ConversationRole.USER and t.turn_id not in checked
+            ]
+            for turn in pending:
+                if not book.observed(turn.turn_id):
+                    continue  # its evidence entry is not open yet
+                checked.add(turn.turn_id)
+                if await book.owner_verified(turn.turn_id):
+                    LOGGER.info(
+                        "Project voice preload after verified owner speech | turn_id=%s",
+                        turn.turn_id,
+                    )
+                    return True
+            if not any(t.turn_id not in checked for t in pending):
+                await self._user_turn_seen.wait()
+            else:
+                await asyncio.sleep(0.05)
+        return False
+
     async def _safe_preload(self, agent) -> None:
         try:
             await self.preload(agent)
@@ -1932,9 +2193,18 @@ class VoiceProjectTurns:
 
     async def preload(self, agent) -> None:
         """Give Gemini the current project's bounded recent history once."""
+        if self.request_first:
+            return
         self._fast_enabled = True
         self._fast_ready = False
         started = monotonic()
+        source = self._latest_user()
+        source_epoch = self._conversation.user_activity_epoch
+        enforce = (
+            self._speaker_evidence is not None and self._speaker_evidence.enforcing
+        )
+        if enforce and (source is None or not await self._owner_verified(source)):
+            return
         live = {t.turn_id for t in self._conversation.turns}
         async with self._owner.prepare_lock:
             # One extra row tells whether older history exists.
@@ -1957,8 +2227,11 @@ class VoiceProjectTurns:
         text = _preload_message(
             entry.title if entry else None, rows, sources, decisions
         )
+        if enforce and not self._read_current(source, source_epoch):
+            return
         if text:
             await self._inject_closed_context(agent, text)
+            self.private_released = True
         given = [*decisions, *rows]
         self._remember_delivered(
             [row.event.event_id for row in given],
@@ -2005,6 +2278,8 @@ class VoiceProjectTurns:
         owner-side turn the very next generation answers; it is noted as
         Jarvis's own text so an echo of it is never spoken back or saved.
         """
+        # Saved project context is now in the live model context.
+        self.private_released = True
         from livekit.agents.llm import ChatContext, ChatMessage
 
         identity = uuid4().hex[:12]
@@ -2049,6 +2324,8 @@ class VoiceProjectTurns:
         return self._partials.get(epoch)
 
     def _fast_path_allows(self, epoch) -> bool:
+        if self.request_first:
+            return self._verified_context_allows(epoch)
         if (
             not self._fast_ready
             or self._catalog is None
@@ -2073,12 +2350,75 @@ class VoiceProjectTurns:
                     self._delivered_turns.add(turn.turn_id)
         return True
 
+    def _verified_context_allows(self, epoch) -> bool:
+        """Reuse only context this model already holds, for this verified turn.
+
+        Never use interim text, a previous owner's verdict, unknown archive
+        rows or a newly selected/referenced project to admit an answer.
+        """
+        source = self._latest_user()
+        book = self._speaker_evidence
+        if (
+            source is None
+            or source.user_activity_epoch != epoch
+            or book is None
+            or not book.authorizes_owner(book.current(source.turn_id), source.turn_id)
+            or not self._active()
+            or not self._owner._grant_current()
+            or self._forget_epochs
+            or self._canonical_forget_epochs
+            or self._forget_incomplete_epochs
+        ):
+            return False
+        outcome = self._outcome_if_done(source)
+        if outcome is None or outcome.status != "ready":
+            return False
+        packet, decision = outcome.packet, outcome.decision
+        if (
+            self._fast_selection is None
+            or packet.selection != self._fast_selection
+            or decision.action != "continued"
+            or decision.announcement
+            or decision.references
+            or decision.ambiguous_reference_titles
+            or not self._owner.coordinator.validate_current(packet)
+        ):
+            return False
+        context = json.loads(packet.context)
+        if context.get("personal", {}).get("facts") or context.get("retrieval"):
+            return False
+        known = set(self._delivered_ids) | self._model_live_turns
+        if not set(packet.source_ids) <= known:
+            return False
+        if source.turn_id not in self._delivered_turns:
+            self.metrics.fast_path_turns += 1
+            self._diag("verified_context_reused", epoch=epoch, turn_id=source.turn_id)
+        self._verified_fast_turns.add(source.turn_id)
+        self._delivered_turns.add(source.turn_id)
+        return True
+
     async def response_audio_allowed(self) -> bool:
         """Async gate entry: lets streaming recognition catch up briefly
         before deciding, rather than withholding an ordinary answer."""
         epoch = self._conversation.user_activity_epoch
         if epoch and self._renewal_deadline is not None:
             await self._ready()  # bounded wait for the fresh Hello grant
+        if self.request_first:
+            source = self._latest_user()
+            if source is not None and source.user_activity_epoch == epoch:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(self._outcome_future(source)),
+                        _REPAIR_WAIT_SECONDS,
+                    )
+                except TimeoutError:
+                    pass  # existing protected repair, never assume readiness
+                if self._latest_user() is not source or not self._still(epoch):
+                    return False
+                if getattr(self._session, "_jarvis_integrated_lab", False):
+                    outcome = self._outcome_if_done(source)
+                    if _lab_speaker_denied(outcome):
+                        return False
         if (
             epoch
             and self._fast_ready
@@ -2100,10 +2440,10 @@ class VoiceProjectTurns:
                 return turn
         return None
 
-    async def _record_fast_reply(self, reply, epoch) -> None:
+    async def _record_fast_reply(self, reply, epoch, *, source=None) -> None:
         """Record a fast-path reply after its question, in conversational order."""
         deadline = monotonic() + _FAST_REPLY_WAIT_SECONDS
-        user_turn = self._user_turn_for_epoch(epoch)
+        user_turn = source if source is not None else self._user_turn_for_epoch(epoch)
         while user_turn is None and monotonic() < deadline and not self._owner._closed:
             # The final transcript can commit just after the reply.
             self._turn_ready.clear()
@@ -2191,6 +2531,22 @@ class VoiceProjectTurns:
         """Ends this wake session, so forgotten words leave the model context."""
         self._retire = retire
 
+    def bind_speaker_evidence(self, evidence) -> None:
+        """Speaker evidence for this wake's accepted turns (or None)."""
+        self._speaker_evidence = evidence
+
+    @property
+    def request_first(self) -> bool:
+        """Finalize and verify each request through the existing blocking tool.
+
+        Initial context needs a tool result. Later requests may reuse known
+        context only after their own final transcript and owner verdict.
+        """
+        book = self._speaker_evidence
+        return bool(
+            book is not None and book.enforcing and self._owner._provider == "gemini"
+        )
+
     def _pending_forget_confirmation(self) -> int | None:
         """The forget epoch whose confirmation is due, if no newer request has
         been transcribed since the forget request."""
@@ -2227,6 +2583,43 @@ class VoiceProjectTurns:
             except Exception:  # noqa: BLE001 - the session also ends on its timer
                 LOGGER.warning("Project voice: session retire after forget failed")
 
+    def bind_request_binding(self, binding) -> None:
+        """The session's reply-chain tracker (jarvis.memory.reply_settlement)."""
+        self._request_binding = binding
+
+    def note_project_result(self, result) -> None:
+        """A project tool result carrying project context (rows, a project
+        title or names, a clarification) is in the live model context."""
+        if isinstance(result, dict) and result.get("status") not in {
+            None,
+            "unavailable",
+            "denied",
+            "no_match",
+        }:
+            self.private_released = True
+
+    def note_tool_call(self) -> None:
+        binding = getattr(self, "_request_binding", None)
+        if binding is not None:
+            binding.tool_started()
+
+    def _read_current(self, turn, epoch) -> bool:
+        return (
+            self._active()
+            and turn is not None
+            and self._latest_user() is turn
+            and self._conversation.user_activity_epoch == epoch
+        )
+
+    async def _owner_verified(self, turn) -> bool:
+        """Archive reads and history changes act for the owner only: with
+        speaker enforcement, the request turn needs positive owner evidence
+        (checked before any archive access, whatever the turn's outcome)."""
+        book = self._speaker_evidence
+        if book is None or not book.enforcing:
+            return True
+        return await book.owner_verified(getattr(turn, "turn_id", None))
+
     async def _current_source(self):
         activity = self._conversation.user_activity_epoch
         try:
@@ -2248,6 +2641,8 @@ class VoiceProjectTurns:
         epoch, turn = await self._current_source()
         if turn is None:
             return {"status": "unavailable", "reason": "no_current_request"}
+        if not await self._owner_verified(turn):
+            return _SPEAKER_NOT_VERIFIED
         # The reply reports this operation; like standby it needs no project
         # context, so the gate lets it play (it is never saved, see observe_turn).
         self._control_epochs.add(epoch)
@@ -2384,6 +2779,8 @@ class VoiceProjectTurns:
         epoch, turn = await self._current_source()
         if turn is None:
             return {"status": "unavailable", "reason": "no_current_request"}
+        if not await self._owner_verified(turn):
+            return _SPEAKER_NOT_VERIFIED
         used = self._searches.get(epoch, 0)
         if used >= SEARCHES_PER_UTTERANCE:
             return {"status": "denied", "reason": "search_budget_exhausted"}
@@ -2398,6 +2795,11 @@ class VoiceProjectTurns:
             )
         except TimeoutError:
             outcome = None
+        if outcome is not None and outcome.reason in {
+            "speaker_not_owner",
+            "speaker_unverified",
+        }:
+            return _SPEAKER_NOT_VERIFIED
         exclude = (
             outcome.packet.request_id
             if outcome is not None and outcome.status == "ready"
@@ -2461,6 +2863,8 @@ class VoiceProjectTurns:
                 item["interrupted"] = True
             rows.append(item)
             given.append(event.event_id)
+        if not self._read_current(turn, epoch):
+            return _SPEAKER_NOT_VERIFIED
         self._remember_delivered(given, rows)
         elapsed = round((monotonic() - started) * 1000, 1)
         if status == "no_match_in_named_project" and not rows and not already:
@@ -2542,8 +2946,23 @@ class VoiceProjectTools:
 
     @property
     def tools(self) -> list:
+        prepare = self.prepare_project_turn
+        if getattr(self._turns, "request_first", False):
+            prepare = function_tool(
+                prepare,
+                raw_schema={
+                    **prepare.info.raw_schema,
+                    "description": (
+                        "Call before the first answer, a project change, another "
+                        "project, or missing context. Ordinary follow-ups may use "
+                        "already-supplied context; the application verifies every "
+                        "request before playback. No arguments. Do not speak "
+                        "before a required preparation result."
+                    ),
+                },
+            )
         return [
-            self.prepare_project_turn,
+            prepare,
             self.search_project_history,
             self.forget_saved_history,
         ]
@@ -2562,7 +2981,10 @@ class VoiceProjectTools:
     async def prepare_project_turn(self, raw_arguments: dict[str, object]) -> dict:
         if raw_arguments not in ({}, None):
             return {"status": "denied", "reason": "no_arguments_accepted"}
-        return await self._turns.prepare()
+        self._turns.note_tool_call()
+        result = await self._turns.prepare()
+        self._turns.note_project_result(result)
+        return result
 
     @function_tool(
         raw_schema={
@@ -2585,7 +3007,10 @@ class VoiceProjectTools:
         query = (raw_arguments or {}).get("query")
         if not isinstance(query, str) or len(query) > 200:
             return {"status": "denied", "reason": "short_query_text_required"}
-        return await self._turns.search_history(query)
+        self._turns.note_tool_call()
+        result = await self._turns.search_history(query)
+        self._turns.note_project_result(result)
+        return result
 
     @function_tool(
         raw_schema={
@@ -2609,6 +3034,7 @@ class VoiceProjectTools:
         words = (raw_arguments or {}).get("words")
         if not isinstance(words, str) or len(words) > 200:
             return {"status": "denied", "reason": "short_words_text_required"}
+        self._turns.note_tool_call()
         return await self._turns.forget_history(words)
 
 

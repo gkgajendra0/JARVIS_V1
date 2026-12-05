@@ -376,8 +376,12 @@ def test_no_first_told_for_the_same_telling():
 
 
 @pytest.mark.asyncio
-async def test_released_jimny_carries_told_dates_quotes_and_recorded_at(learning):
-    from test_slice1_pr_b import Owner, item
+async def test_released_jimny_carries_told_dates_quotes_and_recorded_at(
+    learning, monkeypatch
+):
+    from test_slice1_pr_b import Owner, item, pin_owner_clock
+
+    pin_owner_clock(monkeypatch)
 
     from jarvis.memory.personal_context_projection import (
         parse_context_requests,

@@ -9,6 +9,7 @@ measured in the isolated text acceptance, not here). Fictional data only.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 
@@ -150,6 +151,24 @@ D1 = (
     "I have a Royal Enfield Classic 350 from 2021, a Tata Tigor I bought in "
     "March 2017, and last month I got a Jimny."
 )
+
+
+def pin_owner_clock(monkeypatch, when=None):
+    """Accept fictional turns on a fixed date (these scenarios were written in
+    November 2026: "last month" is October). Without it they changed meaning
+    on 1 Dec 2026 and failed on the unchanged base commit as well."""
+    import functools
+
+    import jarvis.conversation as conversation_module
+
+    fixed = when or datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    real = conversation_module.ConversationTurn
+    monkeypatch.setattr(
+        conversation_module,
+        "ConversationTurn",
+        functools.partial(real, accepted_at=fixed),
+    )
+    return fixed
 
 
 async def seed_d1(h):
@@ -651,7 +670,8 @@ async def test_d11_cancellation(learning):
 
 
 @pytest.mark.asyncio
-async def test_d12_correction_retracts_rather_than_refines(learning):
+async def test_d12_correction_retracts_rather_than_refines(learning, monkeypatch):
+    pin_owner_clock(monkeypatch)
     owner, _ = await seed_d1(learning)
     before = labelled(await rows(learning), "Jimny")[0]
     plan, *_ = await owner.say(
