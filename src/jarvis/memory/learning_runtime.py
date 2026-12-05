@@ -6,15 +6,29 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from time import monotonic, perf_counter
 
+from jarvis.provider_retry import decide_retry
+
+from .learning_clarification import (
+    ALTERNATIVES,
+    ClarificationBoard,
+    alternatives_questions,
+    answer_candidate,
+    answers_the_question,
+    chosen_values,
+    clarification_for,
+    has_statement,
+    stated_details,
+)
 from .learning_contracts import AcceptedLearningSource, LearningBatch
 from .learning_controls import category_veto, suppression_binding
 from .learning_diagnostics import log_learning
 from .learning_limits import INFERENCE_TIMEOUT, PROCESSING_BUDGET
-from .learning_policy import LearningPolicy
+from .learning_policy import LearningPolicy, ground_plan_label
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +44,21 @@ class LearningRuntimeStatus:
     reason: str
 
 
+def _already_held(note, entry) -> bool:
+    """Skip alternatives already confirmed for this resolved plan."""
+    if entry is None or note.kind != ALTERNATIVES:
+        return False
+    try:
+        slots = json.loads(entry.value).get("slots") or {}
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return all(
+        {o.casefold() for o in (slots.get(name) or {}).get("options") or ()}
+        == {o.casefold() for o in options}
+        for name, options in note.choices
+    )
+
+
 class PersonalLearningRuntime:
     def __init__(
         self,
@@ -42,10 +71,22 @@ class PersonalLearningRuntime:
         clock=monotonic,
         status_observer=None,
         diagnostics=False,
+        retry_observer=None,
+        sleep=asyncio.sleep,
+        rng=random.random,
+        clarification_observer=None,
     ):
         self.authority, self.service = authority, service
         self.extractor, self.resolver, self.reconciler = extractor, resolver, reconciler
         self.clock, self.status_observer = clock, status_observer
+        # Content-free record of every provider attempt that failed and what
+        # the bounded retry policy decided (jarvis.provider_retry).
+        self.retry_observer = retry_observer
+        self._sleep, self._rng = sleep, rng
+        # "Meaning unclear" outcomes for the reply path (learning_clarification):
+        # session-bound, offered once per detail, cleared on invalidation.
+        self.clarifications = ClarificationBoard()
+        self.clarification_observer = clarification_observer
         self.diagnostics = diagnostics
         self._stage = "source_validation"
         self._queue = asyncio.Queue(maxsize=32)
@@ -200,10 +241,12 @@ class PersonalLearningRuntime:
         in flight) and keep it out of later sources' context. The learning
         authority refuses any write from it independently of this."""
         self._vetoed.add(turn_id)
-        self.invalidate_sources(turn_id=turn_id)
+        self.invalidate_sources(turn_id=turn_id, keep_clarifications=True)
         self._report("explicit_request")
 
-    def invalidate_sources(self, category=None, turn_id=None):
+    def invalidate_sources(
+        self, category=None, turn_id=None, keep_clarifications=False
+    ):
         inflight = self._pending.get(self._inflight_receipt)
         inflight_matches = turn_id is None or (
             inflight is not None
@@ -212,6 +255,8 @@ class PersonalLearningRuntime:
                 or any(t.turn_id == turn_id for t in inflight[0].turns)
             )
         )
+        if not keep_clarifications:
+            self.clarifications.clear()
         if turn_id is None:
             self._window_cutoff = datetime.now(UTC)
         for receipt, (source, grant) in tuple(self._pending.items()):
@@ -255,30 +300,101 @@ class PersonalLearningRuntime:
             raise PermissionError("Learning source no longer registered")
         self._require(source.receipt_id, source, item[1])
 
-    async def _infer(self, source, operation):
-        remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
-        if remaining <= 0:
-            raise TimeoutError("source processing budget exhausted")
-        timeout = min(INFERENCE_TIMEOUT, remaining)
-        started = perf_counter()
-        log_learning(
-            self.diagnostics,
-            source,
-            self._stage,
-            "started",
-            timeout_seconds=round(timeout, 3),
-            source_age_ms=round((self.clock() - source.created_monotonic) * 1000, 1),
-        )
-        try:
-            return await asyncio.wait_for(operation(), timeout)
-        finally:
+    async def _infer(self, source, operation, receipt=None, grant=None):
+        """Run one provider stage inside the source's existing processing budget.
+
+        This runtime is the single retry owner for direct provider calls: a
+        temporary provider failure (503/500/lost connection) may be retried at
+        most twice, after a growing randomized wait, only when the wait plus a
+        useful attempt still fits in the remaining budget. Source validity and
+        the learning grant are rechecked before every retry. Each attempt's
+        timeout is the smaller of INFERENCE_TIMEOUT and the remaining budget, so
+        retries never extend the budget or the 30-second source lease. A stall
+        (no response before the timeout) is never retried. Failures from the
+        model router are not retried here: the router owns its retries.
+        """
+        from .learning_extractors import LearningProviderUnavailable
+
+        attempt = 0
+        while True:
+            attempt += 1
+            remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
+            if remaining <= 0:
+                raise TimeoutError("source processing budget exhausted")
+            timeout = min(INFERENCE_TIMEOUT, remaining)
+            started = perf_counter()
             log_learning(
                 self.diagnostics,
                 source,
                 self._stage,
-                "finished_wait",
-                elapsed_ms=round((perf_counter() - started) * 1000, 1),
+                "started",
+                attempt=attempt,
+                timeout_seconds=round(timeout, 3),
+                source_age_ms=round(
+                    (self.clock() - source.created_monotonic) * 1000, 1
+                ),
             )
+            try:
+                return await asyncio.wait_for(operation(), timeout)
+            except LearningProviderUnavailable as exc:
+                failure = exc.failure
+                remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
+                if exc.retry_owner != "runtime":
+                    decision_reason, delay, retry = "retry_owned_by_router", 0.0, False
+                else:
+                    decision = decide_retry(
+                        failure, attempt=attempt, remaining=remaining, rng=self._rng
+                    )
+                    decision_reason = decision.reason
+                    delay, retry = decision.delay, decision.retry
+                self._observe_retry(
+                    source,
+                    attempt=attempt,
+                    failure=failure,
+                    decision=decision_reason,
+                    delay=delay,
+                    remaining=remaining,
+                )
+                if not retry:
+                    raise
+            finally:
+                log_learning(
+                    self.diagnostics,
+                    source,
+                    self._stage,
+                    "finished_wait",
+                    attempt=attempt,
+                    elapsed_ms=round((perf_counter() - started) * 1000, 1),
+                )
+            await self._sleep(delay)
+            # The wait may have outlived a revocation, a privacy control or the
+            # session: recheck before dispatching again.
+            self._require(receipt, source, grant)
+
+    def _observe_retry(self, source, *, attempt, failure, decision, delay, remaining):
+        kind = getattr(getattr(failure, "kind", None), "value", None)
+        status = getattr(failure, "status_code", None)
+        record = {
+            "stage": self._stage,
+            "attempt": attempt,
+            "failure_kind": kind,
+            "status": status if type(status) is int else None,
+            "decision": decision,
+            "delay_seconds": delay,
+            "remaining_seconds": round(remaining, 3),
+        }
+        log_learning(
+            self.diagnostics,
+            source,
+            self._stage,
+            "attempt_failed",
+            **{k: v for k, v in record.items() if k != "stage"},
+        )
+        if self.retry_observer is not None:
+            try:
+                self.retry_observer(record)
+            except Exception:
+                LOGGER.debug("learning retry observer failed", exc_info=True)
 
     async def _process(self, receipt, source, grant):
         self._stage = "source_validation"
@@ -293,14 +409,48 @@ class PersonalLearningRuntime:
             self._report("category_suppressed")
             return
         self._stage = "extraction"
-        batch = await self._infer(source, lambda: self.extractor.extract(source))
+        window = {t.turn_id for t in source.turns}
+        open_questions = [
+            n
+            for n in self.clarifications.pending(source.session_id)
+            if n.turn_id in window and n.turn_id != source.turn_id
+        ]
+        if open_questions:
+            views = [n.model_view() for n in open_questions]
+            batch = await self._infer(
+                source,
+                lambda: self.extractor.extract(source, open_questions=views),
+                receipt,
+                grant,
+            )
+        else:
+            batch = await self._infer(
+                source, lambda: self.extractor.extract(source), receipt, grant
+            )
         self._require(receipt, source, grant)
+        answered, answers, replaced = self._answered(source, batch, open_questions)
         self._stage = "eligibility"
         suppression = await self.service.learning_suppression()
         self._require(receipt, source, grant)
         eligible = []
-        grounded_count = len(batch.candidates)
-        for index, candidate in enumerate(batch.candidates):
+        notes, confirmation_questions = [], {}
+        proposals = [
+            (candidate, ())
+            for index, candidate in enumerate(batch.candidates)
+            if index not in replaced
+        ] + answers
+        grounded_count = len(proposals)
+        for index, (candidate, questions) in enumerate(proposals):
+            grounded = ground_plan_label(source, candidate)
+            if grounded is not candidate:
+                log_learning(
+                    self.diagnostics,
+                    source,
+                    "eligibility",
+                    "label_from_value",
+                    grounded_index=index,
+                )
+                candidate = grounded
             decision = LearningPolicy().evaluate(
                 source, candidate, suppression.suppressed
             )
@@ -317,7 +467,19 @@ class PersonalLearningRuntime:
                 fact=candidate.model_dump(mode="json"),
             )
             if decision.status == "eligible":
+                ordinal = len(eligible)
                 eligible.append(candidate)
+                if questions:
+                    confirmation_questions[ordinal] = questions
+                if note := clarification_for(source, candidate):
+                    notes.append((ordinal, note))
+                notes.extend(
+                    (ordinal, note)
+                    for note in alternatives_questions(source, candidate)
+                )
+            elif decision.reason == "meaning_unclear":
+                if note := clarification_for(source, candidate, dropped_unclear=True):
+                    notes.append((None, note))
         batch = LearningBatch(candidates=eligible)
         if not batch.candidates:
             log_learning(
@@ -329,10 +491,18 @@ class PersonalLearningRuntime:
                 if grounded_count == 0
                 else "all_candidates_rejected",
             )
+            self._publish(source, (note for _, note in notes), (), answered)
             self._report("no_eligible_fact")
             return
         self._stage = "catalog"
-        catalog = await self.reconciler.catalog(source, batch, grant)
+        targets = {
+            i: questions[0].plan_predicate
+            for i, questions in confirmation_questions.items()
+            if questions[0].plan_predicate is not None
+        }
+        catalog = await self.reconciler.catalog(
+            source, batch, grant, targets=tuple(targets.values())
+        )
         log_learning(
             self.diagnostics, source, "catalog", "loaded", count=len(catalog.entries)
         )
@@ -340,7 +510,10 @@ class PersonalLearningRuntime:
         catalog = catalog.model_copy(update={"suppression_epochs": suppression.epochs})
         self._stage = "resolution"
         resolutions = await self._infer(
-            source, lambda: self.resolver.resolve(source, batch, catalog)
+            source,
+            lambda: self.resolver.resolve(source, batch, catalog),
+            receipt,
+            grant,
         )
         self._require(receipt, source, grant)
         log_learning(
@@ -351,49 +524,234 @@ class PersonalLearningRuntime:
             decisions=resolutions.model_dump(mode="json")["resolutions"],
         )
         self._stage = "reconciliation"
-        plan = self.reconciler.plan(source, batch, catalog, resolutions)
-        if not plan.mutations:
+        plan = self.reconciler.plan(
+            source,
+            batch,
+            catalog,
+            resolutions,
+            confirmation_targets=targets,
+        )
+        committed = {}
+        if not plan.mutations and not plan.outcomes:
             log_learning(self.diagnostics, source, "reconciliation", "no_change")
-            self._report("no_change")
-            return
-        settlement = self._settlements.get(source.session_id)
-        if settlement is not None and plan.mutations:
-            # Hold the write until the reply to this turn is over, so an
-            # explicit memory request in it claims the turn first.
-            self._stage = "reply_settlement"
-            remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
-            if not await settlement.wait(source.turn_id, remaining):
-                log_learning(self.diagnostics, source, "storage", "reply_not_settled")
-                self._report("reply_not_settled")
-                return
-            self._require(receipt, source, grant)
-            claimed = getattr(self.authority, "explicitly_claimed", None)
-            if claimed is not None and claimed(source):
-                log_learning(self.diagnostics, source, "storage", "explicit_request")
-                self._report("explicit_request")
-                return
-        self._stage = "storage"
-        permit = self.authority.issue_child(grant, plan.binding())
-        result = await self.service.admit_learning(plan, permit)
-        if result.status == "committed":
-            self._committed += len(result.assertion_ids)
+            status = "no_change"
+        else:
+            settlement = self._settlements.get(source.session_id)
+            if settlement is not None and plan.mutations:
+                # Hold the write until the reply to this turn is over, so an
+                # explicit memory request in it claims the turn first.
+                self._stage = "reply_settlement"
+                remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
+                if not await settlement.wait(source.turn_id, remaining):
+                    log_learning(
+                        self.diagnostics, source, "storage", "reply_not_settled"
+                    )
+                    self._report("reply_not_settled")
+                    return
+                self._require(receipt, source, grant)
+                claimed = getattr(self.authority, "explicitly_claimed", None)
+                if claimed is not None and claimed(source):
+                    log_learning(
+                        self.diagnostics, source, "storage", "explicit_request"
+                    )
+                    self._report("explicit_request")
+                    return
+            self._stage = "storage"
+            permit = self.authority.issue_child(grant, plan.binding())
+            result = await self.service.admit_learning(plan, permit)
+            status = result.status
+            if status == "committed":
+                self._committed += len(result.assertion_ids)
+                committed = {
+                    m.ordinal: m.predicate
+                    for m in plan.mutations
+                    if m.draft is not None
+                }
+            log_learning(
+                self.diagnostics,
+                source,
+                "storage",
+                status,
+                assertion_ids=list(result.assertion_ids),
+                skipped=[
+                    {"candidate_index": o.ordinal, "reason": o.reason}
+                    for o in plan.outcomes
+                ],
+                mutations=[
+                    {
+                        "action": m.action,
+                        "predicate": m.predicate,
+                        "expected_assertion_id": m.expected_assertion_id,
+                        "stored_value": m.draft.value if m.draft else None,
+                    }
+                    for m in plan.mutations
+                ],
+            )
+
+        if status == "committed":
+            # A plan that ended (cancelled, completed or withdrawn) leaves
+            # nothing to ask about it.
+            for mutation in plan.mutations:
+                value = mutation.draft.value if mutation.draft is not None else None
+                if mutation.action == "retract" or (
+                    isinstance(value, dict)
+                    and value.get("state") in {"cancelled", "completed"}
+                ):
+                    for note in self.clarifications.pending(source.session_id):
+                        if note.plan_predicate == mutation.predicate:
+                            self.clarifications.close(note)
+        by_id = {entry.assertion_id: entry for entry in catalog.entries}
+        matched = {i: by_id[aid] for i, aid in plan.matched_plan_ids}
+        predicates = {i: entry.predicate for i, entry in matched.items()} | committed
+        skipped = {o.ordinal for o in plan.outcomes} | {
+            m.ordinal for m in plan.mutations if m.ordinal not in committed
+        }
+        settled = [
+            (eligible[i], predicate)
+            for i, predicate in predicates.items()
+            if i not in skipped
+        ]
+        for i, questions in confirmation_questions.items():
+            answered.extend(
+                question
+                for question in questions
+                if i in committed or _already_held(question, matched.get(i))
+            )
+        self._publish(
+            source,
+            (
+                replace(note, plan_predicate=predicates.get(i))
+                for i, note in notes
+                if not _already_held(note, matched.get(i))
+            ),
+            settled,
+            answered,
+        )
+        self._report(status)
+
+    def _answered(self, source, batch, open_questions):
+        """The owner's answers to open questions, as the extractor read them.
+
+        Code decides what each allows. Confirmed alternatives and checked
+        choices become one proposal per plan, from the question's own identity
+        and the owner's original words plus the current turn
+        (:func:`answer_candidate`); it must then reconcile to the question's
+        canonical plan. The extractor's own proposal of the same answer is
+        replaced (``replaced``: its batch indices), so a paraphrased name or a
+        missing earlier citation cannot block or duplicate it. An answer code
+        cannot check stores nothing and leaves its question open.
+
+        Returns ``(answered, [(candidate, questions)], replaced)``."""
+        by_id = {n.question_id: n for n in open_questions}
+        current = next(
+            (t.text for t in source.turns if t.turn_id == source.turn_id), ""
+        )
+        answered, confirmed, chosen = [], [], []
+        for answer in batch.answers:
+            note = by_id.pop(answer.question_id, None)
+            if note is None:
+                continue
+            log_learning(
+                self.diagnostics,
+                source,
+                "clarification",
+                "answered",
+                question=note.kind,
+                answer=answer.answer,
+                details=list(note.details),
+            )
+            if answer.answer in {"confirmed", "chosen"} and not has_statement(current):
+                # A question back is not an answer, whatever the reading.
+                self._unusable(source, note, "question_not_answer")
+            elif answer.answer == "confirmed" and note.kind == ALTERNATIVES:
+                confirmed.append(note)
+            elif answer.answer == "chosen" and note.details:
+                chosen.append(note)
+            else:
+                answered.append(note)
+        values, refused = chosen_values(source, chosen, batch.candidates)
+        for note, reason in refused:
+            self._unusable(source, note, reason)
+        replaced = {
+            index
+            for index, candidate in enumerate(batch.candidates)
+            if answers_the_question(source, candidate, chosen, values)
+        }
+        groups: dict[object, tuple[list, list]] = {}
+
+        def group(note):
+            key = note.plan_predicate or ("proposal", id(note.candidate))
+            return groups.setdefault(key, ([], []))
+
+        for note in confirmed:
+            group(note)[0].append(note)
+        for note in chosen:
+            if note.question_id in values:
+                group(note)[1].append((note, values[note.question_id]))
+        answers = []
+        room = 8 - len(batch.candidates) + len(replaced)
+        for confirms, picks in groups.values():
+            questions = [*confirms, *(n for n, _ in picks)]
+            candidate, reason = answer_candidate(source, confirms, picks)
+            if candidate is not None and len(answers) >= room:
+                candidate, reason = None, "too_many_proposals"
+            if candidate is None:
+                for note in questions:
+                    self._unusable(source, note, reason)
+                continue
+            answers.append((candidate, questions))
+        return answered, answers, replaced
+
+    def _unusable(self, source, note, reason):
+        """An answer that stores nothing: recorded, never claimed; the question
+        stays open in its conversation."""
         log_learning(
             self.diagnostics,
             source,
-            "storage",
-            result.status,
-            assertion_ids=list(result.assertion_ids),
-            mutations=[
-                {
-                    "action": m.action,
-                    "predicate": m.predicate,
-                    "expected_assertion_id": m.expected_assertion_id,
-                    "stored_value": m.draft.value if m.draft else None,
-                }
-                for m in plan.mutations
-            ],
+            "clarification",
+            "answer_not_used",
+            question=note.kind,
+            details=list(note.details),
+            reason=reason,
         )
-        self._report(result.status)
+
+    def _publish(self, source, notes, settled, answered=()):
+        """After the turn's learning completed: answered questions close;
+        details stated clearly settle earlier questions about them; new
+        questions go to the reply path. Nothing here is a storage receipt."""
+        closed = set()
+        for note in answered:
+            self.clarifications.close(note)
+            closed.add(note.key)
+        for candidate, predicate in settled:
+            details = stated_details(candidate)
+            if details:
+                self.clarifications.resolve(
+                    source.session_id,
+                    candidate.category,
+                    candidate.label or candidate.value,
+                    details,
+                    plan_predicate=predicate,
+                )
+        for note in notes:
+            if note.key in closed or not self.clarifications.offer(note):
+                continue
+            log_learning(
+                self.diagnostics,
+                source,
+                "clarification",
+                "offered",
+                category=note.category,
+                details=list(note.details),
+            )
+            if self.clarification_observer is not None:
+                try:
+                    self.clarification_observer(note)
+                except Exception as exc:  # noqa: BLE001 - reply path never breaks learning
+                    LOGGER.warning(
+                        "Learning clarification observer failed | error=%s",
+                        type(exc).__name__,
+                    )
 
     async def _run(self):
         while not self._closed:

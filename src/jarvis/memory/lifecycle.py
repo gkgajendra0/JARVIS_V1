@@ -12,11 +12,36 @@ from .storage_rows import (
     SEMANTIC_ASSERTION_COLUMNS_SQL,
     semantic_assertion_record_from_row,
 )
-from .types import AssertionState, MemoryOperationType, VerificationState
+from .types import (
+    AssertionState,
+    AuthorityClass,
+    MemoryOperationType,
+    MemorySourceClass,
+    Sensitivity,
+    VerificationState,
+)
 from .worker import SerialConnectionWorker
 
 T = TypeVar("T")
 _REASON_CODE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
+
+
+LEARNING_QUOTE_CEILING = 500
+
+
+def learning_quote_allowed(source: MemorySource) -> bool:
+    """The single evidence-retention rule, enforced at storage."""
+    text = source.evidence_text
+    return (
+        isinstance(text, str)
+        and 0 < len(text) <= LEARNING_QUOTE_CEILING
+        and text == text.strip()
+        and source.source_class is MemorySourceClass.OWNER_DIRECT
+        and source.authority_class is AuthorityClass.OWNER_DIRECT
+        and source.sensitivity is Sensitivity.STANDARD
+        and source.canonical_ref.startswith("conversation:")
+        and ":turn:" in source.canonical_ref
+    )
 
 
 class MemoryLifecycleError(RuntimeError):
@@ -112,11 +137,18 @@ class MemoryLifecycleService:
         replacement: SemanticAssertionDraft,
         source: MemorySource,
         *,
-        effective_at: datetime,
+        effective_at: datetime | None,
         reason_code: str | None = None,
     ) -> SemanticAssertionRecord:
+        """A real-world change. ``effective_at=None`` means the owner did not
+        say when it happened (or said it only to week/month/year precision):
+        the old row leaves the current view by state, both validity boundaries
+        stay unknown (NULL), and when Jarvis learned it is the source's
+        ``observed_at`` - never written as the event time."""
         target = self._assertion_id(assertion_id)
-        effective = _utc(effective_at, name="effective_at")
+        effective = (
+            None if effective_at is None else _utc(effective_at, name="effective_at")
+        )
         reason = _reason_code(reason_code)
         return await self._writer.run(
             lambda connection: self._historical_change_sync(
@@ -126,6 +158,62 @@ class MemoryLifecycleService:
                 source,
                 effective,
                 reason,
+            )
+        )
+
+    async def create_many(
+        self,
+        drafts: tuple[SemanticAssertionDraft, ...],
+        sources: tuple[MemorySource, ...],
+        *,
+        reason_code: str | None = None,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> tuple[SemanticAssertionRecord, ...]:
+        """Create several independent facts from one approved owner statement
+        in a single transaction (all or nothing). Each fact has its own source
+        (same turn reference and times), so forgetting one fact removes only
+        its own provenance."""
+        reason = _reason_code(reason_code)
+        if len(sources) != len(drafts) or len(
+            {source.source_id for source in sources}
+        ) != len(sources):
+            raise MemoryLifecycleError("one distinct source per fact required")
+
+        def run(connection):
+            def mutation():
+                return tuple(
+                    self._create_sync(
+                        connection, draft, source, reason, True, join_existing=True
+                    )
+                    for draft, source in zip(drafts, sources, strict=True)
+                )
+
+            return self._transaction(connection, mutation, commit_guard)
+
+        return await self._writer.run(run)
+
+    async def refine(
+        self,
+        assertion_id: str,
+        replacement: SemanticAssertionDraft,
+        source: MemorySource,
+        *,
+        reason_code: str | None = None,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> SemanticAssertionRecord:
+        """Replace a true-but-less-complete fact with a more detailed one.
+
+        Only Jarvis's belief changes (system time): the earlier row becomes
+        ``superseded`` with its ``valid_from``/``valid_to`` untouched and is
+        never ``retracted``, so it is neither presented as wrong (``correct``)
+        nor as a former state of the world (``historical_change``). The
+        replacement keeps the same identity and inherits ``valid_from`` unless
+        the draft states one (a newly given day-precision date)."""
+        target = self._assertion_id(assertion_id)
+        reason = _reason_code(reason_code)
+        return await self._writer.run(
+            lambda connection: self._refine_sync(
+                connection, target, replacement, source, reason, commit_guard
             )
         )
 
@@ -327,12 +415,25 @@ class MemoryLifecycleService:
                         join_existing=True,
                     )
                 elif m.action == "change":
+                    # When the owner said it happened, at day precision, the
+                    # plan carries it; otherwise the effective time is
+                    # unknown. When Jarvis was told stays the source's
+                    # observed_at and is never written as the event time.
                     record = self._historical_change_sync(
                         connection,
                         m.expected_assertion_id,
                         m.draft,
                         m.source,
-                        m.source.observed_at,
+                        m.effective_at,
+                        "automatic_learning",
+                        join_existing=True,
+                    )
+                elif m.action == "refine":
+                    record = self._refine_sync(
+                        connection,
+                        m.expected_assertion_id,
+                        m.draft,
+                        m.source,
                         "automatic_learning",
                         join_existing=True,
                     )
@@ -361,7 +462,23 @@ class MemoryLifecycleService:
                         record.assertion_id,
                     ),
                 )
-            return LearningAdmissionResult("committed" if ids else "noop", tuple(ids))
+            recorded_at = _db_time(self._clock_utc())
+            for outcome in plan.outcomes:
+                connection.execute(
+                    "INSERT OR IGNORE INTO personal_learning_outcome VALUES"
+                    " (?,?,?,?,?,?)",
+                    (
+                        plan.source.receipt_id,
+                        f"conversation:{plan.source.session_id}:turn:{plan.source.turn_id}",
+                        outcome.ordinal,
+                        outcome.category_key,
+                        outcome.reason,
+                        recorded_at,
+                    ),
+                )
+            if ids:
+                return LearningAdmissionResult("committed", tuple(ids))
+            return LearningAdmissionResult("recorded" if plan.outcomes else "noop")
 
         with authority.commit_scope(permit):
             return self._transaction(connection, mutation, guard)
@@ -421,7 +538,7 @@ class MemoryLifecycleService:
         assertion_id: str,
         replacement: SemanticAssertionDraft,
         source: MemorySource,
-        effective_at: datetime,
+        effective_at: datetime | None,
         reason_code: str | None,
         join_existing: bool = False,
     ) -> SemanticAssertionRecord:
@@ -429,7 +546,11 @@ class MemoryLifecycleService:
             now = self._clock_utc()
             self._ensure_source(connection, source)
             current = self._require_current(connection, assertion_id)
-            if current.valid_from is not None and effective_at < current.valid_from:
+            if (
+                effective_at is not None
+                and current.valid_from is not None
+                and effective_at < current.valid_from
+            ):
                 raise MemoryLifecycleError(
                     "historical change effective_at precedes current valid_from"
                 )
@@ -472,6 +593,68 @@ class MemoryLifecycleService:
             return self._require_record(connection, replacement_id)
 
         return self._transaction(connection, mutation, join_existing=join_existing)
+
+    def _refine_sync(
+        self,
+        connection: Any,
+        assertion_id: str,
+        replacement: SemanticAssertionDraft,
+        source: MemorySource,
+        reason_code: str | None,
+        commit_guard: Callable[[], None] | None = None,
+        join_existing: bool = False,
+    ) -> SemanticAssertionRecord:
+        def mutation() -> SemanticAssertionRecord:
+            now = self._clock_utc()
+            self._ensure_source(connection, source)
+            current = self._require_current(connection, assertion_id)
+            if (
+                replacement.subject_scope != current.subject_scope
+                or replacement.subject != current.subject
+                or replacement.predicate != current.predicate
+            ):
+                raise MemoryLifecycleError(
+                    "refine must keep the same subject and predicate"
+                )
+            replacement_id = self._fresh_assertion_id()
+            connection.execute(
+                """
+                UPDATE semantic_assertion
+                SET system_to = ?,
+                    state = 'superseded',
+                    updated_at = ?
+                WHERE assertion_id = ?
+                """,
+                (_db_time(now), _db_time(now), assertion_id),
+            )
+            self._insert_assertion(
+                connection,
+                assertion_id=replacement_id,
+                draft=replacement,
+                source_id=source.source_id,
+                valid_from=(
+                    replacement.valid_from
+                    if replacement.valid_from is not None
+                    else current.valid_from
+                ),
+                system_from=now,
+                supersedes_id=assertion_id,
+                created_at=now,
+            )
+            self._insert_operation(
+                connection,
+                operation_type=MemoryOperationType.REFINE,
+                target_id=replacement_id,
+                source_id=source.source_id,
+                occurred_at=now,
+                reason_code=reason_code,
+                result_state=AssertionState.ACTIVE.value,
+            )
+            return self._require_record(connection, replacement_id)
+
+        return self._transaction(
+            connection, mutation, commit_guard, join_existing=join_existing
+        )
 
     def _correct_sync(
         self,
@@ -812,6 +995,9 @@ class MemoryLifecycleService:
         ).fetchall()
         ids = tuple(r[0] for r in rows)
         marks = ",".join("?" for _ in ids)
+        from .forget_residuals import collect_forget_targets, scrub_forgotten_evidence
+
+        forgotten_terms, forgotten_refs = collect_forget_targets(connection, ids)
         categories = {
             r[0]
             for r in connection.execute(
@@ -872,6 +1058,9 @@ class MemoryLifecycleService:
                 "DELETE FROM memory_source WHERE source_id=? AND NOT EXISTS(SELECT 1 FROM semantic_assertion WHERE source_id=?) AND NOT EXISTS(SELECT 1 FROM memory_operation WHERE source_id=?)",
                 (source_id, source_id, source_id),
             )
+        scrub_forgotten_evidence(
+            connection, forgotten_terms, forgotten_refs, _db_time(now)
+        )
         self._insert_operation(
             connection,
             operation_type=MemoryOperationType.FORGET,
@@ -884,7 +1073,10 @@ class MemoryLifecycleService:
         return True
 
     def _ensure_source(self, connection: Any, source: MemorySource) -> None:
-        if source.evidence_text is not None:
+        if source.evidence_text is not None and not learning_quote_allowed(source):
+            # docs/policy/personal-memory-evidence-retention.md: only the
+            # minimum supporting owner quote of an automatically learned
+            # standard fact; every other source keeps no copied text.
             raise MemoryLifecycleError(
                 "canonical semantic memory must not copy raw source evidence text"
             )
@@ -895,7 +1087,7 @@ class MemoryLifecycleService:
             _db_time(source.observed_at),
             source.authority_class.value,
             source.sensitivity.value,
-            None,
+            source.evidence_text,
             source.evidence_hash,
             source.external_ref,
             _db_time(source.created_at),

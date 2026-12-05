@@ -18,7 +18,15 @@ def _text(value: str, *, name: str) -> str:
     return normalized
 
 
-def _learning_current_scoped_sync(connection):
+# Slice 1 PR C: reads are paged by the projection, so the scoped read has no
+# 32-row failure. This ceiling bounds one read's memory and latency; reaching
+# it is an explicit failure, never a silently shortened list. A bounded
+# first-release choice with measured limits:
+# docs/policy/personal-memory-paging-limits.md.
+SCOPED_READ_CEILING = 2000
+
+
+def _learning_current_scoped_sync(connection, scopes=None):
     from jarvis.personal_learning_scope import (
         LEGACY_FACETS,
         POLICY_VERSION,
@@ -46,6 +54,37 @@ def _learning_current_scoped_sync(connection):
         "SELECT 1 FROM personal_learning_receipt r JOIN semantic_assertion h ON h.assertion_id=r.target_id WHERE "
         + registration
     )
+    wanted = None if scopes is None else frozenset(scopes)
+    scope_filter = ""
+    scope_values = ()
+    if wanted is not None:
+        keys = tuple(sorted(wanted & SUPPRESSION_KEYS))
+        if not keys:
+            return ()
+        legacy = tuple(k for k, v in LEGACY_FACETS.items() if v in wanted)
+        legacy_marks = ",".join("?" for _ in legacy) or "NULL"
+        wanted_marks = ",".join("?" for _ in keys)
+        # Filter before the ceiling, preserving legacy precedence and the
+        # unique registered category rule for explicit text corrections.
+        scope_filter = (
+            f" AND (a.predicate IN ({legacy_marks}) OR ("
+            f"a.predicate NOT IN ({marks}) AND ("
+            "CASE json_extract(a.value_json,'$.category')"
+            " WHEN 'owned_item' THEN 'owned_item.'||json_extract(a.value_json,'$.kind')"
+            " ELSE json_extract(a.value_json,'$.category') END"
+            f" IN ({wanted_marks}) OR (a.value_type='text' AND ("
+            "SELECT CASE WHEN COUNT(DISTINCT r.category)=1 THEN MIN(r.category) END"
+            " FROM personal_learning_receipt r JOIN semantic_assertion h ON h.assertion_id=r.target_id WHERE "
+            + registration
+            + f") IN ({wanted_marks})))))"
+        )
+        scope_values = (
+            *legacy,
+            *LEGACY_FACETS,
+            *keys,
+            *registration_values,
+            *keys,
+        )
     rows = connection.execute(
         "SELECT "
         + ", ".join("a." + c.strip() for c in SEMANTIC_ASSERTION_COLUMNS_SQL.split(","))
@@ -61,12 +100,21 @@ def _learning_current_scoped_sync(connection):
         " (json_extract(a.value_json,'$.category')='routine' AND substr(a.predicate,1,8)='routine_') OR"
         " (json_extract(a.value_json,'$.category')='goal' AND substr(a.predicate,1,5)='goal_') OR"
         " (json_extract(a.value_json,'$.category') IN ('personal_fact','activity','event','plan') AND instr(a.predicate,json_extract(a.value_json,'$.category')||'_')=1)))"
-        " OR (a.value_type='text' AND EXISTS (" + registered_exists + ")))"
-        " ORDER BY a.predicate, a.assertion_id LIMIT 33",
-        (*LEGACY_FACETS, POLICY_VERSION, *registration_values),
+        " OR (a.value_type='text' AND EXISTS ("
+        + registered_exists
+        + ")))"
+        + scope_filter
+        + " ORDER BY a.predicate, a.assertion_id LIMIT ?",
+        (
+            *LEGACY_FACETS,
+            POLICY_VERSION,
+            *registration_values,
+            *scope_values,
+            SCOPED_READ_CEILING + 1,
+        ),
     ).fetchall()
-    if len(rows) > 32:
-        raise ValueError("learning_catalog_overflow")
+    if len(rows) > SCOPED_READ_CEILING:
+        raise ValueError("learning_scope_too_large")
     scoped = []
     for row in rows:
         record = semantic_assertion_record_from_row(row)
@@ -81,9 +129,50 @@ def _learning_current_scoped_sync(connection):
             ).fetchall()
             if len(registered) == 1:
                 scope = registered[0][0]
-        if scope is not None:
+        if scope is not None and (wanted is None or scope in wanted):
             scoped.append((record, scope))
     return tuple(scoped)
+
+
+_LINEAGE_DEPTH = 64
+
+
+def _provenance_sync(connection, assertion_ids):
+    """How each current fact was learned, read in the snapshot transaction.
+
+    For each assertion: its own source (class, when the owner said it, the
+    retained minimal quote) and the sources of the rows it supersedes
+    (corrections, refines and changes of the same item), nearest first.
+    Returns ((assertion_id, ((source_class, observed_at, evidence_text), ...)),
+    ...) with the fact's own source first. Forgotten lineage is already gone."""
+    rows = []
+    ids = list(dict.fromkeys(assertion_ids))
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        rows += connection.execute(
+            "WITH RECURSIVE chain(root, aid, sid, sup, depth) AS ("
+            " SELECT assertion_id, assertion_id, source_id, supersedes_id, 0"
+            " FROM semantic_assertion WHERE assertion_id IN ("
+            + ",".join("?" for _ in chunk)
+            + ") UNION ALL"
+            " SELECT c.root, a.assertion_id, a.source_id, a.supersedes_id,"
+            " c.depth + 1 FROM semantic_assertion a JOIN chain c"
+            " ON a.assertion_id = c.sup WHERE c.depth < ?)"
+            " SELECT c.root, c.depth, s.source_class, s.observed_at,"
+            " s.evidence_text FROM chain c JOIN memory_source s"
+            " ON s.source_id = c.sid ORDER BY c.root, c.depth",
+            [*chunk, _LINEAGE_DEPTH],
+        ).fetchall()
+    lineage = {}
+    for root, _depth, source_class, observed_at, evidence in rows:
+        lineage.setdefault(str(root), []).append(
+            (
+                str(source_class),
+                None if observed_at is None else str(observed_at),
+                evidence if isinstance(evidence, str) and evidence else None,
+            )
+        )
+    return tuple((root, tuple(chain)) for root, chain in sorted(lineage.items()))
 
 
 class CanonicalMemoryReader:
@@ -107,12 +196,16 @@ class CanonicalMemoryReader:
     async def learning_current(self):
         return tuple(record for record, _ in await self.learning_current_scoped())
 
-    async def learning_current_scoped(self):
-        """Bounded standard owner snapshot; caller must hold learning read authority."""
-        return await self._reader.run(_learning_current_scoped_sync)
+    async def learning_current_scoped(self, scopes=None):
+        """Standard owner snapshot, optionally limited to some scopes; caller
+        must hold learning read authority."""
+        return await self._reader.run(
+            lambda connection: _learning_current_scoped_sync(connection, scopes)
+        )
 
-    async def learning_context_snapshot(self):
-        """Read current scoped facts and suppression in one coherent read transaction."""
+    async def learning_context_snapshot(self, scopes=None):
+        """Read current scoped facts and suppression in one coherent read
+        transaction, optionally limited to the requested scopes."""
         from jarvis.personal_learning_scope import SUPPRESSION_KEYS
 
         from .personal_context_projection import ScopedContextSnapshot
@@ -120,7 +213,7 @@ class CanonicalMemoryReader:
         def query(connection):
             connection.execute("SAVEPOINT personal_context_snapshot")
             try:
-                entries = _learning_current_scoped_sync(connection)
+                entries = _learning_current_scoped_sync(connection, scopes)
                 rows = connection.execute(
                     "SELECT category,epoch,suppressed FROM personal_learning_suppression"
                 ).fetchall()
@@ -144,6 +237,9 @@ class CanonicalMemoryReader:
                         for k in sorted(SUPPRESSION_KEYS)
                     ),
                     tuple((str(a), str(b)) for a, b in sources),
+                    _provenance_sync(
+                        connection, [record.assertion_id for record, _ in entries]
+                    ),
                 )
                 connection.execute("RELEASE personal_context_snapshot")
                 return snapshot
