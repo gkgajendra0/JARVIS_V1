@@ -59,10 +59,13 @@ class PersonalLearningRuntime:
         self._inflight_receipt = None
         self._closed = False
         self._grant = None
+        self._settlements = {}
         self._processed = self._committed = self._dropped = 0
         self._reason = "ready"
         self._unavailable_reported = False
         service.bind_learning_invalidator(self.invalidate_sources)
+        if hasattr(service, "bind_learning_turn_claim"):
+            service.bind_learning_turn_claim(self.explicit_request_claimed)
         for adapter in {id(extractor): extractor, id(resolver): resolver}.values():
             binder = getattr(adapter, "bind_source_validator", None)
             if callable(binder):
@@ -93,8 +96,10 @@ class PersonalLearningRuntime:
         if self.status_observer:
             self.status_observer(self.status())
 
-    def bind(self, conversation, grant):
+    def bind(self, conversation, grant, *, reply_settlement=None):
         self._grant = grant
+        if reply_settlement is not None:
+            self._settlements[conversation.session_id] = reply_settlement
         return lambda turn: self.observe_turn(conversation, turn, grant)
 
     def observe_turn(self, conversation, turn, grant):
@@ -190,7 +195,23 @@ class PersonalLearningRuntime:
                 self._run(), name="jarvis-personal-learning"
             )
 
+    def explicit_request_claimed(self, turn_id):
+        """An explicit memory request owns this turn: drop its sources (also
+        in flight) and keep it out of later sources' context. The learning
+        authority refuses any write from it independently of this."""
+        self._vetoed.add(turn_id)
+        self.invalidate_sources(turn_id=turn_id)
+        self._report("explicit_request")
+
     def invalidate_sources(self, category=None, turn_id=None):
+        inflight = self._pending.get(self._inflight_receipt)
+        inflight_matches = turn_id is None or (
+            inflight is not None
+            and (
+                inflight[0].turn_id == turn_id
+                or any(t.turn_id == turn_id for t in inflight[0].turns)
+            )
+        )
         if turn_id is None:
             self._window_cutoff = datetime.now(UTC)
         for receipt, (source, grant) in tuple(self._pending.items()):
@@ -213,6 +234,7 @@ class PersonalLearningRuntime:
         if (
             self._inflight
             and not self._inflight.done()
+            and inflight_matches
             and (self._closed or self._inflight_receipt not in self._controls)
         ):
             self._inflight.cancel()
@@ -334,6 +356,26 @@ class PersonalLearningRuntime:
             log_learning(self.diagnostics, source, "reconciliation", "no_change")
             self._report("no_change")
             return
+        settlement = self._settlements.get(source.session_id)
+        if settlement is not None and plan.mutations:
+            # Hold the write until the reply to this turn is over, so an
+            # explicit memory request in it claims the turn first.
+            self._stage = "reply_settlement"
+            remaining = source.created_monotonic + PROCESSING_BUDGET - self.clock()
+            if not await settlement.wait(source.turn_id, remaining):
+                log_learning(
+                    self.diagnostics, source, "storage", "reply_not_settled"
+                )
+                self._report("reply_not_settled")
+                return
+            self._require(receipt, source, grant)
+            claimed = getattr(self.authority, "explicitly_claimed", None)
+            if claimed is not None and claimed(source):
+                log_learning(
+                    self.diagnostics, source, "storage", "explicit_request"
+                )
+                self._report("explicit_request")
+                return
         self._stage = "storage"
         permit = self.authority.issue_child(grant, plan.binding())
         result = await self.service.admit_learning(plan, permit)
