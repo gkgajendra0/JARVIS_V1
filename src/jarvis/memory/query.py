@@ -100,7 +100,9 @@ def _learning_current_scoped_sync(connection, scopes=None):
         " (json_extract(a.value_json,'$.category')='routine' AND substr(a.predicate,1,8)='routine_') OR"
         " (json_extract(a.value_json,'$.category')='goal' AND substr(a.predicate,1,5)='goal_') OR"
         " (json_extract(a.value_json,'$.category') IN ('personal_fact','activity','event','plan') AND instr(a.predicate,json_extract(a.value_json,'$.category')||'_')=1)))"
-        " OR (a.value_type='text' AND EXISTS (" + registered_exists + ")))"
+        " OR (a.value_type='text' AND EXISTS ("
+        + registered_exists
+        + ")))"
         + scope_filter
         + " ORDER BY a.predicate, a.assertion_id LIMIT ?",
         (
