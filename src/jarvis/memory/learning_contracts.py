@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from jarvis.conversation import (
     ConversationRole,
@@ -80,6 +81,33 @@ class EvidenceSpan(BaseModel):
     end: int = Field(gt=0, strict=True)
 
 
+ShortText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+]
+
+
+class SlotValue(BaseModel):
+    """One detail of a plan: a decided value, or the alternatives still open.
+
+    Options are alternatives the owner is weighing for this detail only; they
+    never say whether the plan itself will happen (``plan_status`` does)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+    value: str | None = Field(default=None, min_length=1, max_length=240)
+    options: list[ShortText] = Field(default_factory=list, max_length=4)
+    certainty: Literal["confirmed", "tentative", "uncertain"] = "confirmed"
+
+
+class PlanSlots(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    destination: SlotValue | None = None
+    when: SlotValue | None = None
+    vehicle: SlotValue | None = None
+    stay: SlotValue | None = None
+    companions: SlotValue | None = None
+    other: SlotValue | None = None
+
+
 class LearningCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
     category: Category
@@ -94,7 +122,15 @@ class LearningCandidate(BaseModel):
         "standard"
     )
     state: Literal[
-        "owned", "not_owned", "active", "completed", "planned", "cancelled"
+        "owned",
+        "not_owned",
+        "sold",
+        "gave_away",
+        "lost",
+        "active",
+        "completed",
+        "planned",
+        "cancelled",
     ] = "active"
     certainty: Literal["confirmed", "tentative", "uncertain"] = "confirmed"
     time_expression: str | None = Field(default=None, min_length=1, max_length=240)
@@ -104,6 +140,26 @@ class LearningCandidate(BaseModel):
         Literal["diet_preference", "response_language", "response_style"] | None
     ) = None
     confidence: float = Field(default=0, ge=0, le=1)
+    # Personal memory slice 1 (all optional; absent means "not said").
+    aliases: list[ShortText] = Field(default_factory=list, max_length=4)
+    details: str | None = Field(default=None, min_length=1, max_length=240)
+    acquired_expression: str | None = Field(default=None, min_length=1, max_length=240)
+    disposed_expression: str | None = Field(default=None, min_length=1, max_length=240)
+    plan_status: Literal["considering", "planned", "cancelled", "done"] | None = None
+    slots: PlanSlots | None = None
+    # Plan details whose alternatives the OWNER confirmed in answer to Jarvis's
+    # question (learning_clarification). Set only by the learning runtime from
+    # an open question, never by a model: hidden from the provider schema and
+    # dropped from every dump. Without it, alternatives are not stored.
+    owner_confirmed: SkipJsonSchema[tuple[str, ...]] = Field(default=(), exclude=True)
+
+    @field_validator("owner_confirmed")
+    @classmethod
+    def _plan_detail_names(cls, names):
+        allowed = {"destination", "when", "vehicle", "stay", "companions", "other"}
+        if not set(names) <= allowed:
+            raise ValueError("owner_confirmed names plan details only")
+        return tuple(names)
 
     @property
     def suppression_key(self):
@@ -114,9 +170,19 @@ class LearningCandidate(BaseModel):
         )
 
 
+class QuestionAnswer(BaseModel):
+    """How the current turn answers one of Jarvis's open questions (the
+    extractor's reading of the owner's words; code decides what it allows)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    question_id: str = Field(min_length=1, max_length=64)
+    answer: Literal["confirmed", "chosen", "doesnt_matter"]
+
+
 class LearningBatch(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     candidates: list[LearningCandidate] = Field(default_factory=list, max_length=8)
+    answers: list[QuestionAnswer] = Field(default_factory=list, max_length=8)
 
 
 class LearningCatalogEntry(BaseModel):
@@ -131,8 +197,11 @@ class LearningCatalogEntry(BaseModel):
 
 class LearningCatalog(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    entries: list[LearningCatalogEntry] = Field(default_factory=list, max_length=32)
+    entries: list[LearningCatalogEntry] = Field(default_factory=list, max_length=96)
     suppression_epochs: dict[str, int] = Field(default_factory=dict)
+    # Proposal indices whose identity could not be resolved from a bounded
+    # page (PR C). Never sent to the model; each is skipped and recorded.
+    page_ambiguous: list[int] = Field(default_factory=list, exclude=True)
 
 
 class LearningResolution(BaseModel):
