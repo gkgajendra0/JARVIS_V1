@@ -260,7 +260,33 @@ class MemoryAgentTools:
         """One approval showing exactly the items that will be committed; one
         owned-item fact per item. Items already saved are left out before the
         review, and the write refuses if that changed after the review."""
+        # Membership in existing memory is itself owner information. Reuse
+        # the consent-bound target read, including its protected output gate,
+        # before examining the database or reporting an already-saved item.
+        activity_epoch = self._conversation.user_activity_epoch
+        if self._personal_context is not None:
+            await self._personal_context.prepare_target_resolution()
         existing = await self._service.current_owned_item_labels()
+        if self._personal_context is not None:
+            if (
+                self._conversation.status is not ConversationStatus.ACTIVE
+                or self._latest_user_turn().turn_id != turn.turn_id
+                or self._conversation.user_activity_epoch != activity_epoch
+            ):
+                self._personal_context.mutation_failed()
+                raise ExplicitMemoryAuthorizationError(
+                    "The memory request changed during target resolution"
+                )
+            await self._personal_context.prepare_target_resolution()
+            if (
+                self._conversation.status is not ConversationStatus.ACTIVE
+                or self._latest_user_turn().turn_id != turn.turn_id
+                or self._conversation.user_activity_epoch != activity_epoch
+            ):
+                self._personal_context.mutation_failed()
+                raise ExplicitMemoryAuthorizationError(
+                    "The memory request changed during target resolution"
+                )
         already = tuple(i for i in items if i.casefold() in existing)
         new_items = tuple(i for i in items if i.casefold() not in existing)
         if not new_items:
