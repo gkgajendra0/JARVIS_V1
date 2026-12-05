@@ -11,7 +11,6 @@ from jarvis.memory import query
 from jarvis.memory.explicit import ExplicitMemoryAuthorizationError
 from jarvis.voice.memory_tools import MemoryAgentTools
 
-
 QUESTION = "Remember my devices are a Dell XPS and an iPad Air."
 VALUE = "a Dell XPS and an iPad Air"
 
