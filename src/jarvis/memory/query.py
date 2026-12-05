@@ -5,6 +5,7 @@ from .storage_rows import (
     SEMANTIC_ASSERTION_COLUMNS_SQL,
     semantic_assertion_record_from_row,
 )
+from .types import MemorySourceClass
 from .worker import SerialConnectionWorker
 
 
@@ -170,6 +171,15 @@ class CanonicalMemoryReader:
             return semantic_assertion_record_from_row(row)
 
         return await self._reader.run(query)
+
+    async def get_source_class(self, source_id: str) -> MemorySourceClass | None:
+        target = _text(source_id, name="source_id")
+        row = await self._reader.run(
+            lambda connection: connection.execute(
+                "SELECT source_class FROM memory_source WHERE source_id = ?", (target,)
+            ).fetchone()
+        )
+        return MemorySourceClass(row[0]) if row is not None else None
 
     async def find_current_exact(
         self,

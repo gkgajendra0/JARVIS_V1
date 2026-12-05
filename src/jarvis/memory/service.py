@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from number_parser import parse as parse_number_words
 
@@ -286,6 +286,105 @@ class MemoryService:
         self._invalidate_learning()
         return ExplicitMemoryResult(predicate=key, record=record)
 
+    async def remember_personal_fact(
+        self,
+        *,
+        label: str,
+        value: str,
+        source: MemorySource,
+        commit_guard: Callable[[], None] | None = None,
+    ) -> ExplicitMemoryResult:
+        """An explicit standard owner fact ("my home city is Jaipur") in the
+        registered personal-learning shape, so the owner-memory reads of a
+        learning session (record_scope: category personal_fact) can find it,
+        and correction, forgetting and the personal_fact suppression apply to
+        it like any learned personal fact. Provenance stays owner-explicit.
+        Live voice 27 Nov: a plain-text "home_city" record was saved but
+        invisible to every later read."""
+        from uuid import uuid4
+
+        from jarvis.personal_learning_scope import POLICY_VERSION
+
+        label = _text_value(label)
+        text = _text_value(value)
+        self._validate_write_policy(
+            source, Sensitivity.STANDARD, FreshnessClass.CHANGEABLE
+        )
+        if any(
+            isinstance(r.value, dict)
+            and r.value.get("category") == "personal_fact"
+            and str(r.value.get("label", "")).casefold() == label.casefold()
+            for r in await self._reader.learning_current()
+        ):
+            raise MemoryAlreadyExistsError(
+                f"current memory already exists for {label!r}; use correction"
+            )
+        draft = SemanticAssertionDraft(
+            "personal",
+            "owner",
+            f"personal_fact_{uuid4().hex}",
+            ValueType.JSON,
+            {
+                "schema": POLICY_VERSION,
+                "category": "personal_fact",
+                "kind": "other",
+                "label": label,
+                "value": text,
+                "state": "active",
+            },
+            f"personal_fact: {label}; value={text}; state=active",
+            FreshnessClass.CHANGEABLE,
+            Sensitivity.STANDARD,
+        )
+        record = await self._lifecycle.create(
+            draft,
+            source,
+            reason_code="explicit_owner_remember",
+            require_absent_current=True,
+            commit_guard=commit_guard,
+        )
+        self._invalidate_learning()
+        return ExplicitMemoryResult(predicate=draft.predicate, record=record)
+
+    async def _structured_correction(
+        self, current: SemanticAssertionRecord, draft: SemanticAssertionDraft
+    ) -> SemanticAssertionDraft:
+        from jarvis.personal_learning_scope import LEGACY_FACETS, record_scope
+
+        scope = record_scope(current)
+        if (
+            current.value_type is not ValueType.JSON
+            or scope is None
+            or current.predicate in LEGACY_FACETS
+        ):
+            return draft
+
+        if scope.startswith("owned_item."):
+            source_class = await self._reader.get_source_class(current.source_id)
+            # Learned items retain their scope through the admission receipt.
+            # An explicitly saved list item needs its own typed registration.
+            if source_class is not MemorySourceClass.OWNER_EXPLICIT:
+                return draft
+
+        # Free text supplies no structured update for the old metadata such
+        # as dates, locations, details, or status. Keep the selected identity
+        # and prior certainty, with a neutral state for the current record.
+        old = current.value
+        value = {
+            field: old[field]
+            for field in ("schema", "category", "kind", "label", "certainty")
+            if field in old
+        }
+        value.update(value=draft.value, state="active")
+        return replace(
+            draft,
+            value_type=ValueType.JSON,
+            value=value,
+            normalized_text=(
+                f"{scope}: {value.get('label', '')}; value={draft.value}; state=active"
+            ),
+        )
+
     async def correct_text(
         self,
         *,
@@ -310,14 +409,16 @@ class MemoryService:
         resolved_sensitivity = sensitivity or current.sensitivity
         resolved_freshness = freshness_class or current.freshness_class
         self._validate_write_policy(source, resolved_sensitivity, resolved_freshness)
+        draft = self._draft(
+            predicate=key,
+            value=text,
+            sensitivity=resolved_sensitivity,
+            freshness_class=resolved_freshness,
+        )
+        draft = await self._structured_correction(current, draft)
         record = await self._lifecycle.correct(
             current.assertion_id,
-            self._draft(
-                predicate=key,
-                value=text,
-                sensitivity=resolved_sensitivity,
-                freshness_class=resolved_freshness,
-            ),
+            draft,
             source,
             reason_code="explicit_owner_correction",
             commit_guard=commit_guard,
