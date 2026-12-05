@@ -370,7 +370,6 @@ async def test_on_demand_personal_keeps_native_audio_and_existing_authority(
         "unbounded",
         "no_memory",
         "parallel",
-        "acoustic",
         "tool_only",
     ],
 )
@@ -394,7 +393,6 @@ async def test_on_demand_personal_rejects_incompatible_modes(tmp_path, invalid):
         "no_personal": {"personal": False},
         "no_diagnostics": {"diagnostics": None},
         "parallel": {"parallel_input": True},
-        "acoustic": {"acoustic_evidence": True},
         "tool_only": {"fast_path": False},
     }
     if invalid in changes:
@@ -419,3 +417,108 @@ async def test_on_demand_personal_rejects_incompatible_modes(tmp_path, invalid):
 
     with pytest.raises(ValueError, match="On-demand personal"):
         await run_voice_lab(config, tmp_path, runtime_builder=forbidden_builder, **args)
+
+
+@pytest.mark.asyncio
+async def test_native_acoustic_evidence_and_quiet_wake_are_independent_of_parallel_input(
+    tmp_path, monkeypatch
+):
+    from livekit import rtc
+
+    from jarvis.voice.project_voice_lab import run_voice_lab, voice_lab_config
+
+    config = voice_lab_config(
+        JarvisConfig(ai_provider="gemini"),
+        personal=True,
+        speaker_evidence=True,
+    )
+    recorded = []
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Native evidence must not create a transcription client")
+
+    monkeypatch.setattr(
+        "jarvis.voice.livekit_session.create_free_input_transcriber", forbidden
+    )
+
+    class Diagnostics:
+        def attach(self, session, bridge):
+            pass
+
+        def audio_tap(self, bridge):
+            return None
+
+        def record_request_audio(self, *args):
+            pass
+
+        def record_acoustic_trace(self, snapshot):
+            recorded.append(snapshot)
+
+        async def aclose(self):
+            pass
+
+    def builder(config, **kwargs):
+        class Runtime:
+            audio = SimpleNamespace()
+
+            async def run(self):
+                assert not hasattr(self.audio, "_integrated_lab_output")
+                trace = self.audio._lab_acoustic_trace
+                session = rtc.EventEmitter()
+                bridge = _FakeBridge(ConversationSession())
+                bridge.livekit_session = session
+                kwargs["voice_session_observer"](session, bridge)
+                assert session._jarvis_lab_quiet_wake is True
+                assert not hasattr(session, "_jarvis_integrated_lab")
+                assert callable(session._jarvis_record_request_audio)
+                tap = kwargs["session_audio_tap"](bridge)
+                frame = rtc.AudioFrame(bytes(960), 48000, 1, 480)
+                tap(frame, 1.0)
+                trace._record("raw", frame, 1.0)
+                callbacks = []
+                session.emit(
+                    "speech_created",
+                    SimpleNamespace(
+                        speech_handle=SimpleNamespace(
+                            add_done_callback=callbacks.append
+                        )
+                    ),
+                )
+                callbacks[0](SimpleNamespace(interrupted=True))
+                trace._record("raw", frame, 2.0)
+                for close in bridge.closers:
+                    close()
+                # A late callback cannot record after this scope closes.
+                callbacks[0](SimpleNamespace(interrupted=True))
+                assert trace._current_scope() is None
+
+        return Runtime()
+
+    await run_voice_lab(
+        config,
+        tmp_path,
+        baseline=False,
+        personal=True,
+        diagnostics=Diagnostics(),
+        on_demand_personal=True,
+        acoustic_evidence=True,
+        quiet_wake=True,
+        runtime_builder=builder,
+    )
+    assert len(recorded) == 2
+    assert [at for at, _ in recorded[0].frames["raw"]] == [1.0]
+    assert [at for at, _ in recorded[1].frames["raw"]] == [1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_quiet_wake_cannot_change_an_existing_lab_mode(tmp_path):
+    from jarvis.voice.project_voice_lab import run_voice_lab
+
+    with pytest.raises(ValueError, match="Quiet wake"):
+        await run_voice_lab(
+            JarvisConfig(ai_provider="gemini"),
+            tmp_path,
+            baseline=True,
+            quiet_wake=True,
+            runtime_builder=lambda *_args, **_kwargs: pytest.fail("built runtime"),
+        )

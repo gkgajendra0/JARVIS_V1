@@ -616,6 +616,30 @@ async def test_wake_only_pause_gets_one_brief_realtime_acknowledgement(
 
 
 @pytest.mark.asyncio
+async def test_quiet_wake_lab_skips_only_the_automatic_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, session, _, audio, _ = runtime_with_session(initial_timeout=1)
+    session._jarvis_lab_quiet_wake = True
+    monkeypatch.setattr("jarvis.voice.runtime._WAKE_ACK_GRACE_SECONDS", 0.01)
+
+    task = asyncio.create_task(runtime._run_one_session(pre_roll_after_monotonic=42.0))
+    try:
+        await session.started.wait()
+        await asyncio.sleep(0.05)
+        assert session.generated_replies == []
+        assert audio.pre_roll_after_monotonic == 42.0
+        assert audio.activated
+        assert runtime.state is VoiceRuntimeState.ACTIVE
+        session.emit("user_state_changed", SimpleNamespace(new_state="speaking"))
+        session.emit("user_state_changed", SimpleNamespace(new_state="listening"))
+        assert session.generated_replies == []
+    finally:
+        runtime.request_shutdown()
+        await asyncio.wait_for(task, timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_immediate_owner_speech_suppresses_wake_acknowledgement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

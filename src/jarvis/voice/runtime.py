@@ -1543,7 +1543,11 @@ class VoiceRuntimeController:
                     prompt_handle,
                     label=initial_prompt_label,
                 )
-            if pre_roll_after_monotonic is not None and not self._follow_up_listening:
+            if (
+                pre_roll_after_monotonic is not None
+                and not self._follow_up_listening
+                and not getattr(session, "_jarvis_lab_quiet_wake", False)
+            ):
                 wake_ack_task = asyncio.create_task(
                     maybe_acknowledge_wake(),
                     name="jarvis-wake-acknowledgement",

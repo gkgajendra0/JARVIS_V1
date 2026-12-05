@@ -11,11 +11,13 @@ param(
     [switch]$Baseline,
     # Isolated native voice with protected personal tools, no project context.
     [switch]$OnDemandPersonal,
+    # With -OnDemandPersonal: isolate the automatic wake-acknowledgement race.
+    [switch]$QuietWake,
     # Lab only: keep DPAPI-sealed post-wake audio + per-turn records in this lab.
     [switch]$RecordDiagnostics,
     # Opt-in restricted speaker-evidence lab: bounded Free parallel transcription.
     [switch]$ParallelInput,
-    # With -ParallelInput: bounded sealed raw/processed/render evidence; no tuning.
+    # With -ParallelInput or -OnDemandPersonal: sealed acoustic evidence; no tuning.
     [switch]$AcousticEvidence,
     # A/B only: no session preload; every request calls prepare_project_turn.
     [switch]$ToolOnlyMemory,
@@ -111,6 +113,7 @@ try {
     if ($ResumeLab) { $arguments += "--resume-lab" }
     if ($Baseline) { $arguments += "--baseline" }
     if ($OnDemandPersonal) { $arguments += "--on-demand-personal" }
+    if ($QuietWake) { $arguments += "--quiet-wake" }
     if ($RecordDiagnostics) { $arguments += "--record-diagnostics" }
     if ($ParallelInput) { $arguments += "--parallel-input" }
     if ($AcousticEvidence) { $arguments += "--acoustic-evidence" }

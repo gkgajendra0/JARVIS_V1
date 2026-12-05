@@ -98,3 +98,51 @@ and learning separately with fictional facts. No physical or provider
 acceptance is inferred from the construction regressions. The next stage
 requires a proven, request-bound routing/retirement contract, not prompt-only
 classification, and a safe strategy for sensitive live conversation history.
+
+
+## Stage A reliability isolation (December 5)
+
+Owner run at 72f4273d, diagnostics 20261205T064007Z-c21ec0: native
+general conversation reported 906 ms median (six playback starts, including
+one restart), successful vehicle lookup 1532 ms and Gokarna advice 1938 ms.
+The first vehicle request failed without playback. At 06:42:14.707 UTC the
+automatic wake acknowledgement was scheduled, speech cancelled it at
+06:42:15.016, then a generation with a tool call and no logged input words
+preceded another generation with the vehicle transcript at 06:42:17.052.
+The speaker verdict was no_audio, not a failed retrieval. The native book
+opens on a provider reply and drops wordless completed entries at the next
+generation, advancing its floor. This is consistent with the lost request
+audio, but the log does not prove which native generation owned the PCM.
+Do not restore a discarded owner's PCM to a different generation or lower
+the threshold to make this pass.
+
+Implement optional `-QuietWake` with `-OnDemandPersonal` only: do not
+schedule the competing automatic spoken wake acknowledgement. Preserve
+the normal default and standby acknowledgement, wake detector, input path,
+native provider interruptions, exact request authority and private gates.
+This prevents the specific overlap by construction, not a permanent fix
+to the cancelled-ack provider/PCM identity contract. Spoken wake-only
+acknowledgement is intentionally absent in this comparison.
+
+At 06:41:18.074, while the owner reports silence, local VAD began speech
+during Snowflake output; Gemini reported server_interrupted 17 ms later.
+A new generation answered the recognized "more", later unverified
+(1.18 s speech). The acoustic cause is still unknown. Allow
+`-AcousticEvidence` alongside `-OnDemandPersonal` with no parallel
+transcription or alternate renderer. Preserve the existing gated trace,
+first two interrupted-handle windows per wake plus final rolling window,
+bounded diagnostic audio quota, exact request audio when available,
+and sealed storage. Retain snapshots in memory until wake close so disk
+and DPAPI do not block barge-in. No standby recording or acoustic tuning.
+Do not interpret interrupted-handle snapshots as proof of echo; genuine
+barge-in can produce the same event. Compare with user observations and
+callback timing. No new provider, paid lane, model or dependency.
+
+Acceptance: same fictional seed, native on-demand mode with QuietWake and
+AcousticEvidence. Test wake, wait longer than the old acknowledgement
+grace, ask vehicles once; then general questions, uninterrupted detailed
+Snowflake and deliberate barge-in. Existing private context is retired
+after its protected answer. Compare against prior runs, and use the
+bounded local acoustic evidence to establish the next change. No production
+or previous lab data changes; no claim that the underlying acoustic defect
+or the default wake-acknowledgement race is repaired by this comparison.

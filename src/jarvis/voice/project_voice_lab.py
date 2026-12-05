@@ -208,6 +208,7 @@ async def run_voice_lab(
     parallel_input: bool = False,
     acoustic_evidence: bool = False,
     on_demand_personal: bool = False,
+    quiet_wake: bool = False,
 ):
     """``learning`` (only with ``personal``) keeps production's automatic
     personal learning on, writing to this lab's memory only.
@@ -240,7 +241,6 @@ async def run_voice_lab(
         or not personal
         or not fast_path
         or parallel_input
-        or acoustic_evidence
         or config.ai_provider != "gemini"
         or not config.memory_enabled
         or config.personal_context_mode != "apply"
@@ -255,8 +255,10 @@ async def run_voice_lab(
             "On-demand personal needs the restricted diagnostic Gemini "
             "speaker-evidence lab without project preparation or parallel input"
         )
-    if acoustic_evidence and not parallel_input:
-        raise ValueError("acoustic evidence requires the integrated ParallelInput lab")
+    if quiet_wake and not on_demand_personal:
+        raise ValueError("Quiet wake requires the OnDemandPersonal lab")
+    if acoustic_evidence and not (parallel_input or on_demand_personal):
+        raise ValueError("acoustic evidence requires ParallelInput or OnDemandPersonal")
     if parallel_input and (
         baseline
         or not personal
@@ -286,19 +288,38 @@ async def run_voice_lab(
     def audio_tap(bridge):
         nonlocal transcriber
         tap = diagnostics.audio_tap(bridge) if diagnostics is not None else None
-        if not parallel_input:
+        if not (parallel_input or acoustic_evidence):
             return tap
-        if transcriber is None:
-            transcriber = create_free_input_transcriber(config, record_input_usage)
-        import asyncio
+        finalizer = None
+        if parallel_input:
+            if transcriber is None:
+                transcriber = create_free_input_transcriber(config, record_input_usage)
+            from jarvis.voice.parallel_input_finalizer import ParallelInputFinalizer
 
-        from jarvis.voice.parallel_input_finalizer import ParallelInputFinalizer
-
-        finalizer = ParallelInputFinalizer(bridge, transcriber)
-        input_finalizers.add(finalizer)
+            finalizer = ParallelInputFinalizer(bridge, transcriber)
+            input_finalizers.add(finalizer)
 
         evidence_scope = None
         input_closed = False
+        interrupted_traces = []
+
+        if acoustic_evidence and not parallel_input:
+            # Keep the first two interrupted-reply windows, even when a long
+            # subsequent answer would overwrite the 30 s rolling trace.
+            # Capture only an in-memory snapshot here; seal at wake close.
+            def speech_created(event):
+                def finished(handle):
+                    if (
+                        not input_closed
+                        and evidence_scope is not None
+                        and handle.interrupted
+                        and len(interrupted_traces) < 2
+                    ):
+                        interrupted_traces.append(trace.snapshot())
+
+                event.speech_handle.add_done_callback(finished)
+
+            bridge.livekit_session.on("speech_created", speech_created)
 
         def close_input():
             nonlocal input_closed
@@ -307,12 +328,18 @@ async def run_voice_lab(
             input_closed = True
             if trace is not None and evidence_scope is not None:
                 snapshot = trace.finish_scope(evidence_scope)
+                for interrupted in interrupted_traces:
+                    diagnostics.record_acoustic_trace(interrupted)
+                interrupted_traces.clear()
                 if snapshot is not None:
                     diagnostics.record_acoustic_trace(snapshot)
-            input_finalizers.discard(finalizer)
-            task = asyncio.create_task(finalizer.aclose())
-            input_cleanup.add(task)
-            task.add_done_callback(input_cleanup.discard)
+            if finalizer is not None:
+                import asyncio
+
+                input_finalizers.discard(finalizer)
+                task = asyncio.create_task(finalizer.aclose())
+                input_cleanup.add(task)
+                task.add_done_callback(input_cleanup.discard)
 
         bridge.add_close_observer(close_input)
 
@@ -325,7 +352,8 @@ async def run_voice_lab(
                 evidence_scope = trace.start_scope()
             if tap is not None:
                 tap(frame, observed_at)
-            finalizer.observe_frame(frame, observed_at)
+            if finalizer is not None:
+                finalizer.observe_frame(frame, observed_at)
 
         return observe
 
@@ -357,6 +385,10 @@ async def run_voice_lab(
         meter.attach(session, bridge)
         if diagnostics is not None:
             diagnostics.attach(session, bridge)
+        if quiet_wake:
+            session._jarvis_lab_quiet_wake = True
+        if acoustic_evidence:
+            session._jarvis_record_request_audio = diagnostics.record_request_audio
         if parallel_input:
             from jarvis.voice.gemini_input_finality import enable_lab_input_binding
 
@@ -402,7 +434,7 @@ async def run_voice_lab(
         **(
             {
                 "session_audio_tap": audio_tap
-                if parallel_input
+                if parallel_input or acoustic_evidence
                 else diagnostics.audio_tap
             }
             if diagnostics is not None or parallel_input
@@ -466,6 +498,12 @@ def main():
         "no project preload, project tools or parallel transcription.",
     )
     parser.add_argument(
+        "--quiet-wake",
+        action="store_true",
+        help="With --on-demand-personal: omit the automatic spoken wake "
+        "acknowledgement to isolate its generation race. Normal speech remains.",
+    )
+    parser.add_argument(
         "--tool-only-memory",
         action="store_true",
         help="Project memory without the session preload: every request calls "
@@ -492,8 +530,9 @@ def main():
     parser.add_argument(
         "--acoustic-evidence",
         action="store_true",
-        help="With --parallel-input: seal the last 30 seconds of aligned raw, "
-        "processed and actual render PCM at wake close. Diagnostic only.",
+        help="With --parallel-input or --on-demand-personal: seal bounded raw, "
+        "processed and render PCM. Native mode also keeps interruption windows. "
+        "Diagnostic only.",
     )
     parser.add_argument(
         "--personal-context",
@@ -533,14 +572,19 @@ def main():
         or args.speaker_evidence_observe
         or not args.record_diagnostics
         or args.parallel_input
-        or args.acoustic_evidence
         or args.tool_only_memory
     ):
         parser.error(
             "--on-demand-personal needs --personal-context, --speaker-evidence "
             "and --record-diagnostics; no baseline, qualification, project-only "
-            "or parallel/acoustic mode"
+            "or parallel input"
         )
+    if args.quiet_wake and not args.on_demand_personal:
+        parser.error("--quiet-wake needs --on-demand-personal")
+    if args.acoustic_evidence and not (
+        args.parallel_input or args.on_demand_personal
+    ):
+        parser.error("--acoustic-evidence needs --parallel-input or --on-demand-personal")
     if args.personal_context and args.baseline:
         parser.error("--personal-context needs project memory (no --baseline)")
     if args.personal_learning and not args.personal_context:
@@ -655,6 +699,11 @@ def main():
                     + ". Each transcript's status is logged as "
                     "'Speaker evidence | turn_id=...'."
                 )
+            if args.quiet_wake:
+                print(
+                    "QUIET WAKE comparison: no automatic spoken acknowledgement; "
+                    "ask your question normally. Standby and native barge-in are unchanged."
+                )
             if args.on_demand_personal:
                 print(
                     "Approve the existing personal learning session in Windows Hello. "
@@ -718,6 +767,7 @@ def main():
                     parallel_input=args.parallel_input,
                     acoustic_evidence=args.acoustic_evidence,
                     on_demand_personal=args.on_demand_personal,
+                    quiet_wake=args.quiet_wake,
                 )
             )
             if diagnostics is not None:
