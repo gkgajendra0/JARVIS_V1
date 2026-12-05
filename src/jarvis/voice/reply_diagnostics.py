@@ -27,6 +27,10 @@ Events:
   input_speech_started     Gemini reported the owner speaking
   tool_call                Gemini asked for a tool (closes that generation)
   tool_output_sent         tool results were handed back for an automatic reply
+  request_preparation_started / request_preparation_delivered
+                           canonical request verification/context wait
+  request_preparation_no_input / request_preparation_superseded
+                           preparation rejected absent or newer input
   speech_done / speech_done_interrupted
   reply_uncommitted        a reply ended without a committed assistant message
 """

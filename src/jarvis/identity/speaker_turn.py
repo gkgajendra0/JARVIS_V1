@@ -126,6 +126,34 @@ class InMemorySpeakerTurnCapture:
             end_monotonic=end_monotonic,
         )
 
+    def discard_before(self, monotonic: float | None) -> None:
+        """Drop audio that ended before ``monotonic`` (it belongs to a
+        settled request); keep later audio for the requests still pending."""
+        if monotonic is None:
+            self.clear()
+            return
+        with self._lock:
+            sample_rate = self._sample_rate
+            if sample_rate is None:
+                return
+            while self._chunks:
+                payload, samples, observed_at = self._chunks[0]
+                end = observed_at + samples / sample_rate
+                if end <= monotonic:
+                    self._chunks.popleft()
+                    self._buffered_samples -= samples
+                    continue
+                if observed_at < monotonic:
+                    cut = min(samples - 1, int((monotonic - observed_at) * sample_rate))
+                    if cut > 0:
+                        self._chunks[0] = (
+                            payload[cut * 2 :],
+                            samples - cut,
+                            observed_at + cut / sample_rate,
+                        )
+                        self._buffered_samples -= cut
+                break
+
     def _trim_to_limit(self) -> None:
         sample_rate = self._sample_rate
         if sample_rate is None:

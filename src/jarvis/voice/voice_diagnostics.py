@@ -75,6 +75,7 @@ class VoiceDiagnostics:
         max_utterances: int = 300,
         retention_days: float = 7.0,
         keep_runs: int = 5,
+        preserve_existing: bool = False,
     ) -> None:
         self.root = Path(lab) / _DIRECTORY
         self._protector = protector
@@ -83,7 +84,8 @@ class VoiceDiagnostics:
         self.group_gap_seconds = group_gap_seconds
         self._max_run_audio_bytes = max_run_audio_bytes
         self._max_utterances = max_utterances
-        prune(self.root, retention_days=retention_days, keep_runs=keep_runs)
+        if not preserve_existing:
+            prune(self.root, retention_days=retention_days, keep_runs=keep_runs)
         self.run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:6]
         self.run_dir = self.root / "runs" / self.run_id
         self.run_dir.mkdir(parents=True, exist_ok=False)
@@ -141,6 +143,54 @@ class VoiceDiagnostics:
             return False
         self.audio_bytes += size
         return True
+
+    def record_request_audio(self, turn_id, input_id, audio):
+        """Exact verification/transcription PCM and canonical identity, sealed."""
+        import hashlib
+
+        pcm = audio.samples.tobytes()
+        if not self.allow_audio(len(pcm)):
+            return
+        identity = {
+            "turn_id": turn_id,
+            "input_id": input_id,
+            "start_monotonic": audio.start_monotonic,
+            "end_monotonic": audio.end_monotonic,
+            "sample_rate": audio.sample_rate,
+            "samples": audio.samples.size,
+            "sha256": hashlib.sha256(pcm).hexdigest(),
+        }
+        name = "request-" + uuid4().hex
+        self.write(name + ".json", identity)
+        self.write(name + ".wav", _wav([pcm], audio.sample_rate, 1))
+        self.runtime_event("request_audio", **identity)
+
+    def record_acoustic_trace(self, trace):
+        snapshot = trace.snapshot()
+        size = sum(len(pcm) for frames in snapshot.frames.values() for _, pcm in frames)
+        if not self.allow_audio(size):
+            return
+        self.write(
+            "acoustic-" + uuid4().hex + ".json",
+            {
+                "sample_rate": 48000,
+                "channels": 1,
+                "sample_width": 2,
+                "clock": "callback_monotonic",
+                "diagnostic_only": True,
+                "truncated": snapshot.truncated,
+                "calls": snapshot.calls,
+                "errors": snapshot.errors,
+                "delay_ms": snapshot.delays,
+                "frames": {
+                    kind: [
+                        {"at": at, "pcm_base64": base64.b64encode(pcm).decode("ascii")}
+                        for at, pcm in frames
+                    ]
+                    for kind, frames in snapshot.frames.items()
+                },
+            },
+        )
 
     def _sealed(self, payload) -> bytes:
         data = (
