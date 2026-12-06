@@ -87,7 +87,9 @@ def _require_grounded_value(turn: ConversationTurn, value: str) -> None:
     if not grounded_value or grounded_value not in utterance:
         raise MemoryToolGroundingError(
             "the memory value must come directly from the latest user utterance; "
-            "do not infer or invent a durable value"
+            "this operation did not change memory. Copy the complete value "
+            "verbatim, including list separators and articles; do not infer or "
+            "invent a durable value"
         )
 
 
@@ -157,9 +159,24 @@ class MemoryAgentTools:
         if self._personal_context is not None:
             self._personal_context.reserve_mutation("remember")
         _require_grounded_target(turn, predicate)
-        _require_grounded_value(turn, value)
         resolved_sensitivity = parse_memory_sensitivity(sensitivity)
         reject_prohibited_secret(predicate=predicate, value=value)
+        try:
+            _require_grounded_value(turn, value)
+        except MemoryToolGroundingError:
+            quote = (
+                _restore_item_list_quote(predicate, value, turn.text)
+                if self._split_owned_item_lists
+                and resolved_sensitivity.value == "standard"
+                else None
+            )
+            if quote is None:
+                raise
+            # Validate and use the actual owner span, never the model's edited
+            # value. The normal secret check, parser and approval still apply.
+            value = quote
+            _require_grounded_value(turn, value)
+            reject_prohibited_secret(predicate=predicate, value=value)
         parsed = (
             _parse_item_list(predicate, value, turn.text)
             if self._split_owned_item_lists
@@ -712,9 +729,11 @@ class MemoryAgentTools:
         If explicit remember intent is absent or uncertain, do not call this tool.
 
         `predicate` must be a short target phrase directly named in the same latest
-        utterance, such as `home city` or `jimny tyre size`. `value` must also come
-        directly from that utterance. `sensitivity` may be `standard`, `private`, or
-        `local_only`. Never use this tool for credentials, secrets, inferred facts,
+        utterance, such as `home city` or `jimny tyre size`. Copy `value` verbatim
+        as one complete span from that utterance, retaining articles and list
+        separators. Do not paraphrase or abbreviate it. `sensitivity` may be
+        `standard`, `private`, or `local_only`. Never use this tool for credentials,
+        secrets, inferred facts,
         or implicit candidate promotion.
         """
         context.disallow_interruptions()
@@ -838,6 +857,51 @@ class _ItemList:
     items: tuple[str, ...] = ()
     kind: str = ""
     reason: str = ""
+
+
+def _restore_item_list_quote(predicate, value, turn_text):
+    """Recover one literal owner span after article-only model abbreviation.
+
+    This is not relaxed grounding: only existing plural possession predicates
+    may use it, only a/an at explicit list boundaries may be restored, and the
+    recovered source must pass the existing unambiguous list parser. No content
+    word, negation, identifier, translation or alias can be inserted or skipped.
+    """
+    if canonical_memory_predicate(predicate) not in _PLURAL_ITEM_PREDICATES:
+        return None
+    words = value.strip().strip(".").split()
+    if not words or len(value) > 1000 or len(words) > 128:
+        return None
+    # Bound optional branches; the canonical parser allows at most eight items.
+    boundaries = sum(
+        word.casefold() in {"and", "aur"} or word.endswith((",", ";"))
+        for word in words
+    )
+    if not 1 <= boundaries <= 7:
+        return None
+    pattern = r"(?<!\w)"
+    # Require a source-side initial article so a partial first item cannot
+    # become a recovered label. The last item must also end at the source's
+    # sentence boundary; do not recover a prefix of a longer name/list.
+    if words[0].casefold() not in {"a", "an"}:
+        pattern += r"(?:a|an)\s+"
+    pattern += re.escape(words[0])
+    for previous, word in zip(words[:-1], words[1:], strict=True):
+        pattern += r"\s+"
+        if (
+            previous.casefold() in {"and", "aur"} or previous.endswith((",", ";"))
+        ) and word.casefold() not in {"a", "an"}:
+            pattern += r"(?:(?:a|an)\s+)?"
+        pattern += re.escape(word)
+    matches = re.finditer(pattern + r"(?!\w)", turn_text, re.IGNORECASE)
+    match = next(matches, None)
+    if match is None or next(matches, None) is not None:
+        return None
+    if not re.match(r"\s*(?:[.!?।]|$)", turn_text[match.end() :]):
+        return None
+    quote = match.group()
+    parsed = _parse_item_list(predicate, quote, turn_text)
+    return quote if parsed.status == "items" else None
 
 
 def _parse_item_list(predicate, value, turn_text):

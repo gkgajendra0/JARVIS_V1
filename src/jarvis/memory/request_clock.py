@@ -38,7 +38,15 @@ class RequestClock:
             "Stored event dates are already anchored: never reinterpret their original relative expressions against today. "
             "Use canonical calendar text with its absolute year and precision; an inferred year must be described as inferred. "
             "Do not invent days, times or outcomes. Keep event dates separate from dates the owner told you. "
-            "A passed plan window does not establish that the plan happened. A later tool clock_context supersedes the initial session clock."
+            "When asked when a particular saved event occurred, give its date "
+            "and separately when the owner told you (told.date), or say the "
+            "telling date is unknown. When asked about the original telling, "
+            "use first_told if present. A passed plan window is not an outcome. "
+            "If the plan is still planned or considering and its window passed, "
+            "say it was planned for that time and explicitly say whether it "
+            "happened is unknown. Do not imply that it occurred. Preserve "
+            "explicit cancellation or completion. A later tool clock_context "
+            "supersedes the initial session clock."
         )
 
 
@@ -54,3 +62,34 @@ def calendar_evidence(value):
             and value.get("precision") != "unresolved"
         ),
     }
+
+
+def personal_calendar_guidance(facts):
+    """Answer obligations derived only from the already released evidence."""
+    guidance = []
+    if any(fact.get("calendar") and not fact.get("omitted") for fact in facts):
+        guidance.append(
+            "For a question asking when a particular saved event occurred, "
+            "report its canonical date and separately the owner's told.date "
+            "(or say the telling date is unknown). Do not use recorded_at "
+            "as either date."
+        )
+    elapsed = []
+    for fact in facts:
+        temporal = fact.get("temporal")
+        if (
+            not fact.get("omitted")
+            and fact.get("plan_status") in ("planned", "considering")
+            and isinstance(temporal, dict)
+            and temporal.get("date_status") == "passed_outcome_unknown"
+        ):
+            elapsed.append(fact["evidence_ref"])
+    if elapsed:
+        guidance.append(
+            f"Evidence refs {elapsed}: planned dates have passed, but the "
+            "outcome is unknown. If mentioned, explicitly say planned for "
+            "that date and whether it happened is unknown. Do not count "
+            "these as upcoming, completed or cancelled. Do not speak "
+            "internal evidence identifiers."
+        )
+    return guidance

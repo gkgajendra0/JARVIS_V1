@@ -65,7 +65,14 @@ def temporal_claim_issues(answer, facts, clock):
         if not label:
             continue
         name = label.group(1).strip().casefold()
-        for sentence in re.split(r"[.!?।\n]", text):
+        # A contrast or independent clause can report a different event for
+        # the same item. Bind dates only within the clause that names the
+        # entity and its event; do not resolve an elliptical/pronoun clause
+        # by borrowing a date or predicate from its neighbour. Such cases
+        # still require the original manual answer review.
+        for sentence in re.split(
+            r"[.!?।;\n]|(?:,\s*)?\b(?:but|whereas|however|although)\b", text
+        ):
             if not re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", sentence):
                 continue
             if (

@@ -159,3 +159,39 @@ async def test_a_released_fact_that_changed_mid_answer_is_refused(personal):
     predicate = next(p for p in {**VEHICLES, **PLANS} if p.replace(" ", "_") == first)
     await service.correct_text(predicate=predicate, value="changed", source=source("c"))
     assert (await session.read(catalog["catalog_id"], [0]))["status"] == "denied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [True, False])
+async def test_restored_list_still_requires_exact_owner_approval(personal, approved):
+    session, service, conversation, authority, _ = personal
+    conversation.accept_turn(
+        ConversationRole.USER, "Remember my devices are a Dell XPS and an iPad Air."
+    )
+    original_approve = authority.authorize_personal_context
+
+    def authorize(**kwargs):
+        if kwargs["operation"] == "remember" and not approved:
+            authority.calls.append(kwargs)
+            raise PermissionError("declined")
+        return original_approve(**kwargs)
+
+    authority.authorize_personal_context = authorize
+    tools = MemoryAgentTools(service, conversation, personal_context=session)
+    before = await service.current_owned_item_labels()
+    if approved:
+        receipt = await tools.remember(
+            predicate="devices", value="Dell XPS and iPad Air"
+        )
+        assert receipt["ok"] and receipt["saved"] == ["Dell XPS", "iPad Air"]
+        assert await service.current_owned_item_labels() == before | {
+            "dell xps",
+            "ipad air",
+        }
+    else:
+        with pytest.raises(PermissionError, match="consent was not granted"):
+            await tools.remember(predicate="devices", value="Dell XPS and iPad Air")
+        assert await service.current_owned_item_labels() == before
+    requests = [call for call in authority.calls if call["operation"] == "remember"]
+    assert len(requests) == 1
+    assert requests[0]["mutation"]["value"] == "Dell XPS; iPad Air"
