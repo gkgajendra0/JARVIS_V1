@@ -5,11 +5,12 @@ alternatives on the model's reading alone (learning_values.normalized_slots,
 LearningPolicy ``meaning_unclear``). This module turns those same structural
 conditions into an open question for the conversation:
 
-- ``unclear``: a proposal the extractor marked uncertain (whole fact), a plan
-  detail marked uncertain, or a lone option (a mention, not a choice);
-- ``confirm_alternatives``: a plan detail proposed as two or more options,
-  whatever certainty the model gave them. They stay pending here, never in
-  storage, until the owner confirms them.
+- ``unclear``: a proposal the extractor marked uncertain (whole fact), an
+  unresolved detail, or a lone option (a mention, not a choice);
+- ``confirm_alternatives``: a detail proposed as two or more options, including
+  a value-less proposal marked uncertain. The question checks the proposed
+  meaning; options stay pending until an owner answer is validated and the
+  canonical update commits. A conflicting uncertain value stays unclear.
 
 Nothing here interprets wording: the conditions are the proposal's own
 structure. Every other skip (duplicates, suppression, unsupported or unsaid
@@ -40,14 +41,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from .learning_values import SLOT_NAMES
+from .learning_values import SLOT_NAMES, slot_disposition, slot_options
 
 MAX_OPEN = 4
 UNCLEAR, ALTERNATIVES = "unclear", "confirm_alternatives"
 
 
 def _slot_parts(slot):
-    return [o for o in dict.fromkeys(slot.options or []) if o]
+    return list(slot_options(slot))
 
 
 def unclear_slot_names(slots) -> tuple[str, ...]:
@@ -60,10 +61,7 @@ def unclear_slot_names(slots) -> tuple[str, ...]:
         slot = getattr(slots, name)
         if slot is None:
             continue
-        options = _slot_parts(slot)
-        uncertain = slot.certainty == "uncertain" and (slot.value or options)
-        lone_mention = len(options) == 1 and not slot.value
-        if uncertain or lone_mention:
+        if slot_disposition(slot) == "unclear":
             names.append(name)
     return tuple(names)
 
@@ -79,9 +77,8 @@ def pending_alternatives(candidate) -> dict[str, tuple[str, ...]]:
         slot = getattr(slots, name)
         if slot is None or name in candidate.owner_confirmed:
             continue
-        options = _slot_parts(slot)
-        if len(options) >= 2 and slot.certainty != "uncertain":
-            out[name] = tuple(options)
+        if slot_disposition(slot) == "pending_alternatives":
+            out[name] = slot_options(slot)
     return out
 
 
@@ -91,9 +88,7 @@ def _known(candidate, skip) -> dict[str, str]:
     if slots is not None:
         for name in SLOT_NAMES:
             slot = getattr(slots, name)
-            if slot is None or name in skip or slot.certainty == "uncertain":
-                continue
-            if slot.value and len(_slot_parts(slot)) < 2:
+            if name not in skip and slot_disposition(slot) == "stated":
                 known[name] = slot.value
     return known
 
@@ -228,6 +223,26 @@ def _statement_sentences(text):
 def has_statement(text) -> bool:
     """Whether a turn says anything other than questions."""
     return bool(_statement_sentences(text))
+
+
+def clarification_answer_route(note, answer, current_text):
+    """Route a semantic answer proposal without granting it write authority.
+
+    Confirmation can resolve only a specific alternatives question, a
+    choice requires a specific detail and later value/evidence validation,
+    and an explicit dismissal may close without a write. An affirmative
+    answer to an unclear question establishes no value. Keep it open until
+    an eligible, committed detail settles it or the owner dismisses it.
+    """
+    if not has_statement(current_text):
+        return "unusable", "question_not_answer"
+    if answer == "confirmed" and note.kind == ALTERNATIVES and note.choices:
+        return "confirm", None
+    if answer == "chosen" and note.details:
+        return "choose", None
+    if answer == "doesnt_matter":
+        return "dismiss", None
+    return "unusable", "answer_does_not_resolve_question"
 
 
 def said_now(text, value):
@@ -540,10 +555,7 @@ def stated_details(candidate) -> set[str]:
     return {
         name
         for name in SLOT_NAMES
-        if (slot := getattr(slots, name)) is not None
-        and slot.value
-        and slot.certainty != "uncertain"
-        and len(_slot_parts(slot)) < 2
+        if slot_disposition(getattr(slots, name)) == "stated"
     }
 
 

@@ -20,8 +20,8 @@ from .learning_clarification import (
     answer_candidate,
     answers_the_question,
     chosen_values,
+    clarification_answer_route,
     clarification_for,
-    has_statement,
     stated_details,
 )
 from .learning_contracts import AcceptedLearningSource, LearningBatch
@@ -660,15 +660,15 @@ class PersonalLearningRuntime:
                 answer=answer.answer,
                 details=list(note.details),
             )
-            if answer.answer in {"confirmed", "chosen"} and not has_statement(current):
-                # A question back is not an answer, whatever the reading.
-                self._unusable(source, note, "question_not_answer")
-            elif answer.answer == "confirmed" and note.kind == ALTERNATIVES:
+            route, reason = clarification_answer_route(note, answer.answer, current)
+            if route == "confirm":
                 confirmed.append(note)
-            elif answer.answer == "chosen" and note.details:
+            elif route == "choose":
                 chosen.append(note)
-            else:
+            elif route == "dismiss":
                 answered.append(note)
+            else:
+                self._unusable(source, note, reason)
         values, refused = chosen_values(source, chosen, batch.candidates)
         for note, reason in refused:
             self._unusable(source, note, reason)

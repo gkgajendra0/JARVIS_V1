@@ -439,7 +439,7 @@ async def _rows(learning_reader):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("certainty", ["confirmed", "tentative"])
+@pytest.mark.parametrize("certainty", ["confirmed", "tentative", "uncertain"])
 async def test_alternatives_wait_for_the_owner_whatever_the_certainty(lab, certainty):
     lab.script.by_text[CHOICE] = _choice(certainty=certainty)
     await lab.say(CHOICE)
@@ -476,10 +476,11 @@ async def test_tentative_plans_and_stated_details_save_without_a_question(lab):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("certainty", ["confirmed", "tentative", "uncertain"])
 async def test_confirmation_saves_the_alternatives_undecided_on_the_same_plan(
-    lab, learning
+    lab, learning, certainty
 ):
-    lab.script.by_text[CHOICE] = _choice()
+    lab.script.by_text[CHOICE] = _choice(certainty=certainty)
     await lab.say(CHOICE)
     (question,) = lab.seen
     yes = "Yes, still deciding."
@@ -505,6 +506,32 @@ async def test_confirmation_saves_the_alternatives_undecided_on_the_same_plan(
     lab.resolver.targets[CHOICE] = "Spiti"
     await lab.say(CHOICE)
     assert len(lab.seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_affirmative_answer_without_a_resolved_detail_leaves_question_open(lab):
+    lab.script.by_text[FIRST] = _recorded(LAB6, "idiom-01")
+    await lab.say(FIRST)
+    (question,) = lab.seen
+    yes = "Yes."
+    lab.script.answers[yes] = [("confirmed", "vehicle")]
+    await lab.say(yes)
+    assert lab.runtime.clarifications.pending(question.session_id) == [question]
+    (plan,) = await lab.plans()
+    assert "vehicle" not in plan["slots"]
+
+
+@pytest.mark.asyncio
+async def test_question_back_cannot_dismiss_pending_detail(lab):
+    lab.script.by_text[CHOICE] = _choice()
+    await lab.say(CHOICE)
+    (question,) = lab.seen
+    question_back = "Does it matter?"
+    lab.script.answers[question_back] = [("doesnt_matter", "vehicle")]
+    await lab.say(question_back)
+    assert lab.runtime.clarifications.pending(question.session_id) == [question]
+    (plan,) = await lab.plans()
+    assert "vehicle" not in plan["slots"]
 
 
 @pytest.mark.asyncio

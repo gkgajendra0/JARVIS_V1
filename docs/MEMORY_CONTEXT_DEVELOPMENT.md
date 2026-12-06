@@ -311,3 +311,28 @@ protected promotion remain real gates.
   code lands. Current blockers: no direct access to local Windows repo,
   no integrated native provider/physical voice proof, no fresh live
   qualification. Do not claim anything was deployed or accepted.
+
+### S2a learning disposition checkpoint
+
+The shared structural classification lives in
+`src/jarvis/memory/learning_values.py`; the existing clarification runtime
+and canonical slot preparation now consume the same classification.
+Value-less multi-option proposals, regardless of model certainty, are
+pending questions about the proposed alternatives, not stored facts.
+An uncertain competing value remains unclear. The owner-confirmation path
+still uses original evidence, the existing trusted question, policy,
+canonical plan identity, reconciliation and an authorized commit.
+No option becomes a decided value. The unreachable second normalization
+loop is removed. `learning_clarification.py` supplies explicit answer
+routing: affirmative to an unclear question and choice without a detail
+cannot silently close it; a question-only reply cannot dismiss it.
+`learning_runtime.py` invokes this contract; existing commit and settlement
+paths remain authoritative. Added all-six-slot/all-certainty matrix tests
+and actual learning-runtime clarification regressions. The original
+model answer attribution is still probabilistic: note delivery vs mere
+offering, unrelated affirmative misattribution and semantic proposal quality
+need S3/S4 request/delivery work. No generic text keyword inference or
+expanded write permission. Exact-head CI and independent review remain
+pending; no native or paid run. Continue in order: verify S1/S2 software,
+then S3 shared project/request ownership and S4 delivery. No new broad
+vendor research.
