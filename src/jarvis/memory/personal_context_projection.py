@@ -748,6 +748,7 @@ def project_personal_context(
         identified = set()
         clarification = None
         for request in requests:
+            generic_target = False
             candidates = [
                 r for r, scope in snapshot.entries if scope == request.scope_key
             ]
@@ -787,6 +788,7 @@ def project_personal_context(
                         # Only a description of the category: not narrowed.
                         unclear = None
                         generic.append(request.scope_key)
+                        generic_target = True
                     elif (
                         not candidates
                         and not unclear
@@ -807,7 +809,7 @@ def project_personal_context(
             if (
                 request.purpose == "identify"
                 and len(candidates) == 1
-                and request.scope_key not in generic
+                and not generic_target
             ):
                 identified.add(candidates[0].assertion_id)
             for r in candidates:

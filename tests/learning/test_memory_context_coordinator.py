@@ -73,6 +73,21 @@ def test_named_evidence_precedes_inventory_and_survives_paging(reverse):
     assert len(seen) == 13
 
 
+def test_generic_scope_does_not_override_an_independent_named_request():
+    rows = [
+        (_plan("A different trip", "a"), "plan"),
+        (_plan("Glacier trip", "p"), "plan"),
+    ]
+    generic = {"scope_key": "plan", "target_quote": "trip"}
+    named = REQUESTS[1]
+    for requests in ([generic, named], [named, generic]):
+        page = _projection(rows, requests)
+        assert page.required_count == 1
+        assert page.selected[0].assertion_id == "p"
+    page = _projection(rows, [generic])
+    assert page.required_count == 0
+
+
 def test_ambiguous_named_scope_does_not_gain_priority_or_release():
     rows = [
         (record("Vehicle", "v"), "owned_item.vehicle"),
