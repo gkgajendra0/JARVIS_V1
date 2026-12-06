@@ -151,13 +151,24 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             options["conn_options"] = APIConnectOptions(max_retry=0)
             # A fresh model starts with no resumption handle from another project.
             options["session_resumption"] = google_types.SessionResumptionConfig()
+        from jarvis.memory.request_clock import RequestClock
+
+        clock_instructions = (
+            RequestClock.now().instructions()
+            if (
+                config.personal_learning_mode == "apply"
+                or config.personal_context_mode == "apply"
+            )
+            else ""
+        )
         model = google.realtime.RealtimeModel(
             model=config.gemini_realtime_model if target is None else target.model_id,
             voice=config.gemini_realtime_voice,
             api_key=api_key,
             instructions=build_instructions(
                 default_media_target=config.default_media_target
-            ),
+            )
+            + clock_instructions,
             input_audio_transcription={},
             output_audio_transcription={},
             **options,

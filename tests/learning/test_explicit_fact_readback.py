@@ -55,7 +55,9 @@ async def _scoped(learning):
 
 
 async def _read_named(learning, scope, label):
-    snapshot = await learning.service.canonical_reader.learning_context_snapshot()
+    snapshot = await learning.service.canonical_reader.learning_context_snapshot(
+        (scope,)
+    )
     return project_personal_context(
         snapshot,
         parse_context_requests(
@@ -124,7 +126,11 @@ async def test_an_explicit_personal_fact_is_read_corrected_and_forgotten(learnin
         (
             "plan",
             "I am considering a design review tomorrow at Atlas Hall due to the deadline.",
-            {"state": "planned", "time_expression": "tomorrow"},
+            {
+                "plan_status": "considering",
+                "time_expression": "tomorrow",
+                "slots": {"when": {"value": "tomorrow"}},
+            },
         ),
     ],
     ids=["event", "plan"],
@@ -163,7 +169,8 @@ async def test_history_correction_releases_replacement_without_stale_metadata(
     assert original.facts[0]["location"] == "Atlas Hall"
     assert original.facts[0]["reason"] == "the deadline"
     if scope == "plan":
-        assert original.facts[0]["state"] == "planned"
+        assert original.facts[0]["plan_status"] == "considering"
+        assert original.facts[0]["slots"]["when"]["value"] == "tomorrow"
 
     record = original.selected[0]
     new_text = "The design review was cancelled before a date was agreed."
@@ -189,6 +196,45 @@ async def test_history_correction_releases_replacement_without_stale_metadata(
         expected_assertion_id=corrected.record.assertion_id,
     )
     assert (await _read_named(learning, scope, label)).status == "no_match"
+
+
+@pytest.mark.asyncio
+async def test_explicit_split_item_correction_remains_readable_by_name(learning):
+    c = conversation()
+    item, other = await learning.service.remember_owned_items(
+        kind="device",
+        items=("Dell XPS", "iPad Air"),
+        source=_source(c, "Remember my devices are a Dell XPS and an iPad Air."),
+    )
+    assert await learning.count("personal_learning_receipt") == 0
+    scope = "owned_item.device"
+    original = await _read_named(learning, scope, "Dell XPS")
+    assert original.selected[0].assertion_id == item.assertion_id
+    assert original.facts[0]["state"] == "owned"
+
+    new_text = "The Dell XPS was sold last week."
+    corrected = await learning.service.correct_text(
+        predicate=item.predicate,
+        value=new_text,
+        source=_source(c, f"Correction: {new_text}"),
+        expected_assertion_id=item.assertion_id,
+    )
+    updated = await _read_named(learning, scope, "Dell XPS")
+    assert updated.status == "selected"
+    assert updated.selected[0].assertion_id == corrected.record.assertion_id
+    assert updated.selected[0].value["label"] == "Dell XPS"
+    assert updated.selected[0].value["value"] == new_text
+    assert updated.facts[0]["state"] == "active"
+    assert new_text in updated.facts[0]["text"]
+
+    await learning.service.forget_exact(
+        predicate=item.predicate,
+        source=_source(c, "Forget my Dell XPS."),
+        expected_assertion_id=corrected.record.assertion_id,
+    )
+    scoped = await _scoped(learning)
+    assert (item.predicate, scope) not in scoped
+    assert scoped[(other.predicate, scope)].assertion_id == other.assertion_id
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ Fixed: (1) a silently created empty project keeps the fast path current;
 """
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -50,7 +51,12 @@ async def test_first_turn_with_canonical_remember_is_heard_and_saved_once(
     voice = await lab.runtime()  # fresh lab: no project at all
     wake = FastWake(voice)
     await wake.preload()
-    assert wake.agent.injected() == []  # nothing to preload yet
+    # No project/history is preloaded in a fresh archive. The approved public
+    # calendar context is delivered even when there are no history rows.
+    (preload,) = wake.agent.injected()
+    assert preload.startswith("Application clock_context: ")
+    clock = json.loads(preload.removeprefix("Application clock_context: "))
+    assert set(clock) == {"request_at", "local_date"}
     wake.speech()
     wake.partial(FIRST)
     # Gemini finalises the transcript when it calls remember_memory (blocking).

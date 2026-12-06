@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import unicodedata
+from dataclasses import dataclass
+from itertools import pairwise
 
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import ToolError
@@ -85,7 +88,9 @@ def _require_grounded_value(turn: ConversationTurn, value: str) -> None:
     if not grounded_value or grounded_value not in utterance:
         raise MemoryToolGroundingError(
             "the memory value must come directly from the latest user utterance; "
-            "do not infer or invent a durable value"
+            "this operation did not change memory. Copy the complete value "
+            "verbatim, including list separators and articles; do not infer or "
+            "invent a durable value"
         )
 
 
@@ -100,6 +105,7 @@ class MemoryAgentTools:
         semantic_query_coordinator: ProviderVerifiedMemoryQueryCoordinator
         | None = None,
         personal_context=None,
+        split_owned_item_lists: bool = True,
         request_binding=None,
     ) -> None:
         if not isinstance(service, MemoryService):
@@ -114,6 +120,9 @@ class MemoryAgentTools:
             )
         self._service = service
         self._conversation = conversation
+        # False only for harnesses that reproduce runs recorded before lists
+        # were split (their stored state must match the recording).
+        self._split_owned_item_lists = split_owned_item_lists
         self._semantic_query_coordinator = semantic_query_coordinator
         self._personal_context = personal_context
         # Which owner turn a tool chain acts for (jarvis.memory.reply_settlement).
@@ -151,9 +160,54 @@ class MemoryAgentTools:
         if self._personal_context is not None:
             self._personal_context.reserve_mutation("remember")
         _require_grounded_target(turn, predicate)
-        _require_grounded_value(turn, value)
         resolved_sensitivity = parse_memory_sensitivity(sensitivity)
         reject_prohibited_secret(predicate=predicate, value=value)
+        try:
+            _require_grounded_value(turn, value)
+        except MemoryToolGroundingError:
+            quote = (
+                _restore_item_list_quote(predicate, value, turn.text)
+                if self._split_owned_item_lists
+                and resolved_sensitivity.value == "standard"
+                else None
+            )
+            if quote is None:
+                raise
+            # Validate and use the actual owner span, never the model's edited
+            # value. The normal secret check, parser and approval still apply.
+            value = quote
+            _require_grounded_value(turn, value)
+            reject_prohibited_secret(predicate=predicate, value=value)
+        parsed = (
+            _parse_item_list(predicate, value, turn.text)
+            if self._split_owned_item_lists
+            else _ItemList("not_a_list")
+        )
+        if parsed.status == "ambiguous":
+            # Never save guessed items: ask the owner to name each one.
+            LOGGER.info(
+                "Memory change | operation=remember_items | status=clarification_required"
+                " | reason=%s | turn_id=%s",
+                parsed.reason,
+                turn.turn_id,
+            )
+            return {
+                "ok": False,
+                "operation": "remember",
+                "status": "clarification_required",
+                "reason": parsed.reason,
+                "saved": [],
+                "message": (
+                    "Nothing was saved. The items in this list are not clearly"
+                    " separated. Ask the owner to name each item on its own, for"
+                    " example 'a <first item> and a <second item>'."
+                ),
+            }
+        if parsed.status == "items" and resolved_sensitivity.value == "standard":
+            # One approval showing exactly what will be committed.
+            return await self._remember_items(
+                turn, predicate, parsed.kind, parsed.items
+            )
         if self._personal_context is not None:
             await self._personal_context.authorize_mutation(
                 "remember",
@@ -205,6 +259,106 @@ class MemoryAgentTools:
             "predicate": result.predicate,
             "memory_id": result.record.assertion_id,
             "sensitivity": result.record.sensitivity.value,
+        }
+
+    def _readable_only_as_personal_fact(self, predicate, sensitivity) -> bool:
+        """In a session whose owner-memory reads see only registered
+        personal-learning records, a standard fact outside the registered
+        facets is stored as a personal_fact (owner-explicit provenance), so
+        it can be read back, corrected and forgotten through those reads."""
+        from jarvis.personal_learning_scope import LEGACY_FACETS
+
+        return (
+            bool(getattr(self._personal_context, "learning_scoped_reads", False))
+            and sensitivity.value == "standard"
+            and canonical_memory_predicate(predicate) not in LEGACY_FACETS
+        )
+
+    async def _remember_items(self, turn, predicate, kind, items):
+        """One approval showing exactly the items that will be committed; one
+        owned-item fact per item. Items already saved are left out before the
+        review, and the write refuses if that changed after the review."""
+        # Membership in existing memory is itself owner information. Reuse
+        # the consent-bound target read, including its protected output gate,
+        # before examining the database or reporting an already-saved item.
+        activity_epoch = self._conversation.user_activity_epoch
+        if self._personal_context is not None:
+            await self._personal_context.prepare_target_resolution()
+        existing = await self._service.current_owned_item_labels()
+        if self._personal_context is not None:
+            if (
+                self._conversation.status is not ConversationStatus.ACTIVE
+                or self._latest_user_turn().turn_id != turn.turn_id
+                or self._conversation.user_activity_epoch != activity_epoch
+            ):
+                self._personal_context.mutation_failed()
+                raise ExplicitMemoryAuthorizationError(
+                    "The memory request changed during target resolution"
+                )
+            await self._personal_context.prepare_target_resolution()
+            if (
+                self._conversation.status is not ConversationStatus.ACTIVE
+                or self._latest_user_turn().turn_id != turn.turn_id
+                or self._conversation.user_activity_epoch != activity_epoch
+            ):
+                self._personal_context.mutation_failed()
+                raise ExplicitMemoryAuthorizationError(
+                    "The memory request changed during target resolution"
+                )
+        already = tuple(i for i in items if i.casefold() in existing)
+        new_items = tuple(i for i in items if i.casefold() not in existing)
+        if not new_items:
+            return {
+                "ok": True,
+                "operation": "remember",
+                "items": list(items),
+                "saved": [],
+                "already_saved": list(already),
+                "memory_ids": [],
+                "sensitivity": "standard",
+            }
+        shown = "; ".join(new_items)
+        if self._personal_context is not None:
+            await self._personal_context.authorize_mutation(
+                "remember",
+                canonical_memory_predicate(predicate),
+                shown,
+                sensitivity="standard",
+            )
+        source = build_owner_explicit_source(
+            conversation=self._conversation,
+            turn=turn,
+            sensitivity=parse_memory_sensitivity("standard"),
+        )
+        try:
+            records = await self._service.remember_owned_items(
+                kind=kind, items=new_items, source=source, **self._commit_guard()
+            )
+        except (Exception, asyncio.CancelledError):
+            if self._personal_context is not None:
+                self._personal_context.mutation_failed()
+            LOGGER.info(
+                "Memory change | operation=remember_items | status=failed | turn_id=%s",
+                turn.turn_id,
+            )
+            raise
+        if self._personal_context is not None:
+            self._personal_context.mutation_committed()
+        LOGGER.info(
+            "Memory change | operation=remember_items | status=committed | items=%d"
+            " | saved=%d | turn_id=%s",
+            len(items),
+            len(records),
+            turn.turn_id,
+        )
+        return {
+            "ok": True,
+            "operation": "remember",
+            "items": list(items),
+            "saved": [r.value["label"] for r in records],
+            "already_saved": list(already),
+            "memory_ids": [r.assertion_id for r in records],
+            "sensitivity": "standard",
         }
 
     async def correct(
@@ -324,19 +478,6 @@ class MemoryAgentTools:
             "operation": "forget",
             "predicate": forgotten_predicate,
         }
-
-    def _readable_only_as_personal_fact(self, predicate, sensitivity) -> bool:
-        """In a session whose owner-memory reads see only registered
-        personal-learning records, a standard fact outside the registered
-        facets is stored as a personal_fact (owner-explicit provenance), so
-        it can be read back, corrected and forgotten through those reads."""
-        from jarvis.personal_learning_scope import LEGACY_FACETS
-
-        return (
-            bool(getattr(self._personal_context, "learning_scoped_reads", False))
-            and sensitivity.value == "standard"
-            and canonical_memory_predicate(predicate) not in LEGACY_FACETS
-        )
 
     def _change_turn(self, action):
         self._claim_request()
@@ -589,9 +730,11 @@ class MemoryAgentTools:
         If explicit remember intent is absent or uncertain, do not call this tool.
 
         `predicate` must be a short target phrase directly named in the same latest
-        utterance, such as `home city` or `jimny tyre size`. `value` must also come
-        directly from that utterance. `sensitivity` may be `standard`, `private`, or
-        `local_only`. Never use this tool for credentials, secrets, inferred facts,
+        utterance, such as `home city` or `jimny tyre size`. Copy `value` verbatim
+        as one complete span from that utterance, retaining articles and list
+        separators. Do not paraphrase or abbreviate it. `sensitivity` may be
+        `standard`, `private`, or `local_only`. Never use this tool for credentials,
+        secrets, inferred facts,
         or implicit candidate promotion.
         """
         context.disallow_interruptions()
@@ -694,3 +837,120 @@ class MemoryAgentTools:
             return await operation
         except _EXPECTED_MEMORY_ERRORS as exc:
             raise ToolError(str(exc)) from exc
+
+
+_HARD_SEPARATORS = re.compile(r"\s*[,;]\s*")
+# "and"/"aur" separates items only when the next word starts a new item.
+_ITEM_BOUNDARY = re.compile(
+    r"\s+(?:and|aur)\s+(?=(?:a|an|the|my|one|another|ek)\s)", re.IGNORECASE
+)
+_INNER_CONJUNCTION = re.compile(r"\b(?:and|aur)\b|&", re.IGNORECASE)
+_LEADING_CONJUNCTION = re.compile(r"^(?:and|aur)\s+", re.IGNORECASE)
+_LEADING_ARTICLE = re.compile(r"^(?:a|an|the|my|one|another|ek)\s+", re.IGNORECASE)
+# Wording shared with another item ("a red one", "HP ones") cannot stand alone.
+_SHARED_WORDING = re.compile(r"(?:^|\s)(?:one|ones|wala|wali|wale)$", re.IGNORECASE)
+_PLURAL_ITEM_PREDICATES = frozenset({"vehicles", "devices"})
+
+
+@dataclass(frozen=True)
+class _ItemList:
+    status: str  # "items" | "single" | "ambiguous" | "not_a_list"
+    items: tuple[str, ...] = ()
+    kind: str = ""
+    reason: str = ""
+
+
+def _restore_item_list_quote(predicate, value, turn_text):
+    """Recover one literal owner span after article-only model abbreviation.
+
+    This is not relaxed grounding: only existing plural possession predicates
+    may use it, only a/an at explicit list boundaries may be restored, and the
+    recovered source must pass the existing unambiguous list parser. No content
+    word, negation, identifier, translation or alias can be inserted or skipped.
+    """
+    if canonical_memory_predicate(predicate) not in _PLURAL_ITEM_PREDICATES:
+        return None
+    words = value.strip().strip(".").split()
+    if not words or len(value) > 1000 or len(words) > 128:
+        return None
+    # Bound optional branches; the canonical parser allows at most eight items.
+    boundaries = sum(
+        word.casefold() in {"and", "aur"} or word.endswith((",", ";")) for word in words
+    )
+    if not 1 <= boundaries <= 7:
+        return None
+    pattern = r"(?<!\w)"
+    # Require a source-side initial article so a partial first item cannot
+    # become a recovered label. The last item must also end at the source's
+    # sentence boundary; do not recover a prefix of a longer name/list.
+    if words[0].casefold() not in {"a", "an"}:
+        pattern += r"(?:a|an)\s+"
+    pattern += re.escape(words[0])
+    for previous, word in pairwise(words):
+        pattern += r"\s+"
+        if (
+            previous.casefold() in {"and", "aur"} or previous.endswith((",", ";"))
+        ) and word.casefold() not in {"a", "an"}:
+            pattern += r"(?:(?:a|an)\s+)?"
+        pattern += re.escape(word)
+    matches = re.finditer(pattern + r"(?!\w)", turn_text, re.IGNORECASE)
+    match = next(matches, None)
+    if match is None or next(matches, None) is not None:
+        return None
+    if not re.match(r"\s*(?:[.!?।]|$)", turn_text[match.end() :]):
+        return None
+    quote = match.group()
+    parsed = _parse_item_list(predicate, quote, turn_text)
+    return quote if parsed.status == "items" else None
+
+
+def _parse_item_list(predicate, value, turn_text):
+    """Split a newly supplied possessions list only at unambiguous item
+    boundaries. Conjunctions inside a name or description are kept ("a black
+    and white Vespa"); when the boundaries cannot be told apart ("a Thar and
+    Ather", "Dell and HP laptops"), nothing is guessed."""
+    from jarvis.memory.learning_values import has_identifier
+    from jarvis.personal_learning_scope import LEGACY_FACETS
+
+    canonical = canonical_memory_predicate(predicate)
+    facet = LEGACY_FACETS.get(canonical, "")
+    if not facet.startswith("owned_item."):
+        return _ItemList("not_a_list")
+    kind = facet.split(".", 1)[1]
+    plural = canonical in _PLURAL_ITEM_PREDICATES
+    items = []
+    inner = False
+    all_marked = True  # every item introduced by a/an/the/my/one/ek...
+    for segment in _HARD_SEPARATORS.split(value.strip().strip(".")):
+        segment = _LEADING_CONJUNCTION.sub("", segment.strip())
+        for part in _ITEM_BOUNDARY.split(segment):
+            part = part.strip()
+            item = _LEADING_ARTICLE.sub("", part).strip(" .")
+            if not item:
+                continue
+            all_marked = all_marked and item != part.strip(" .")
+            inner = inner or _INNER_CONJUNCTION.search(item) is not None
+            items.append(item)
+    items = list(dict.fromkeys(items))
+    # With every item explicitly introduced, an unmarked "and" belongs to a
+    # name ("a Bang and Olufsen speaker and an iPad Air"); otherwise it could
+    # be either, so nothing is guessed.
+    unclear = inner and not all_marked
+    if len(items) < 2:
+        # A plural memory ("vehicles") holding one phrase with an unmarked
+        # "and" could be one named item or two ("a Pulsar and Chetak").
+        if plural and inner:
+            return _ItemList("ambiguous", reason="one_or_several_items")
+        return _ItemList("single")
+    if unclear:
+        return _ItemList("ambiguous", reason="item_boundaries_unclear")
+    if any(_SHARED_WORDING.search(item) for item in items):
+        return _ItemList("ambiguous", reason="shared_wording")
+    if len(items) > 8:
+        return _ItemList("ambiguous", reason="too_many_items")
+    lowered = turn_text.casefold()
+    if any(len(item) > 120 or item.casefold() not in lowered for item in items):
+        return _ItemList("ambiguous", reason="items_not_in_request")
+    if any(has_identifier(item) for item in items):
+        return _ItemList("ambiguous", reason="identifier_not_allowed")
+    return _ItemList("items", tuple(items), kind)

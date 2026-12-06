@@ -44,6 +44,7 @@ from jarvis.memory.project_routing import (
     ProjectClarificationRequired,
     needs_project_routing,
 )
+from jarvis.memory.request_clock import RequestClock
 from jarvis.voice import reply_diagnostics
 from jarvis.voice.voice_output_safety import (
     note_generation_instructions,
@@ -658,6 +659,11 @@ def model_view(outcome: _Outcome, delivered_ids: dict) -> tuple[dict, tuple[str,
         "announcement": decision.announcement,
         "history": fresh,
         "earlier_history_already_provided": already,
+        **(
+            {"clock_context": context["clock_context"]}
+            if "clock_context" in context
+            else {}
+        ),
         "coverage": context.get("coverage"),
         "guidance": _GUIDANCE,
         "history_rules": HISTORY_RULES,
@@ -1934,6 +1940,7 @@ class VoiceProjectTurns:
         """Give Gemini the current project's bounded recent history once."""
         self._fast_enabled = True
         self._fast_ready = False
+        clock = RequestClock.now()
         started = monotonic()
         live = {t.turn_id for t in self._conversation.turns}
         async with self._owner.prepare_lock:
@@ -1957,8 +1964,9 @@ class VoiceProjectTurns:
         text = _preload_message(
             entry.title if entry else None, rows, sources, decisions
         )
-        if text:
-            await self._inject_closed_context(agent, text)
+        text = "Application clock_context: " + json.dumps(clock.as_dict()) + "\n" + text
+        await self._inject_closed_context(agent, text)
+        self._fast_calendar = (clock.at.date(), clock.at.utcoffset())
         given = [*decisions, *rows]
         self._remember_delivered(
             [row.event.event_id for row in given],
@@ -2049,6 +2057,12 @@ class VoiceProjectTurns:
         return self._partials.get(epoch)
 
     def _fast_path_allows(self, epoch) -> bool:
+        clock = RequestClock.now()
+        if getattr(self, "_fast_calendar", None) != (
+            clock.at.date(),
+            clock.at.utcoffset(),
+        ):
+            return False  # a changed calendar/zone requires fresh blocking delivery
         if (
             not self._fast_ready
             or self._catalog is None
