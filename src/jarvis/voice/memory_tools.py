@@ -874,8 +874,7 @@ def _restore_item_list_quote(predicate, value, turn_text):
         return None
     # Bound optional branches; the canonical parser allows at most eight items.
     boundaries = sum(
-        word.casefold() in {"and", "aur"} or word.endswith((",", ";"))
-        for word in words
+        word.casefold() in {"and", "aur"} or word.endswith((",", ";")) for word in words
     )
     if not 1 <= boundaries <= 7:
         return None
