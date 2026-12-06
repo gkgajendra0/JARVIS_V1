@@ -49,8 +49,7 @@ def _projection(rows, requests=REQUESTS, offset=0):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_named_evidence_precedes_inventory_and_survives_paging(reverse):
     rows = [
-        (record(f"Vehicle {i:02d}", f"v{i}"), "owned_item.vehicle")
-        for i in range(12)
+        (record(f"Vehicle {i:02d}", f"v{i}"), "owned_item.vehicle") for i in range(12)
     ]
     rows.append((_plan("Glacier trip", "p"), "plan"))
     requests = REQUESTS

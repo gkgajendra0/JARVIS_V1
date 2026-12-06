@@ -1,5 +1,7 @@
 # Memory context coordinator — incremental integration contract
 
+**Continuation:** [Memory and Context Development Charter](../MEMORY_CONTEXT_DEVELOPMENT.md) is the active workstream entry point. This file preserves the first-slice design.
+
 2026-12-07. Isolated candidate based on Release 4 `f8e3a7ae7aa95823692021732b2bbb495f2a2f7a`.
 Release 5 remains a separate pinned candidate; no merge, install, migration,
 provider call or activation is authorized by this change.
