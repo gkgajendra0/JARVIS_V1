@@ -16,6 +16,7 @@ from typing import get_args
 from livekit.agents import function_tool
 
 from jarvis.conversation import ConversationRole, ConversationStatus
+from jarvis.memory.context_coordinator import required_evidence_coverage
 from jarvis.memory.explicit import ExplicitMemoryAuthorizationError
 from jarvis.memory.personal_context_projection import (
     ScopeKey,
@@ -199,6 +200,7 @@ class PersonalContextSession:
         self._question_permit_key = None
         self._extra_pages = 0
         self._omitted_scopes = frozenset()
+        self._required_omitted = 0
         self._closed = False
         self.retirement_reason = None
         self._busy = False
@@ -840,9 +842,26 @@ class PersonalContextSession:
             for scope in relevant:
                 if scope in result["paging"]["scopes"]:
                     result["paging"]["scopes"][scope]["complete"] = False
+        coverage = required_evidence_coverage(
+            required=projection.required_count,
+            offset=projection.offset,
+            page_size=len(projection.facts),
+            omitted=self._required_omitted,
+            can_continue=token is not None,
+        )
+        if coverage is not None:
+            result["required_evidence"] = coverage
+            if coverage["remaining"] or coverage["omitted"]:
+                result["paging"]["list_rule"] += (
+                    " Named evidence is incomplete. If a next_page exists, "
+                    "continue with the original requests before answering from "
+                    "that evidence. Never claim missing or omitted details were "
+                    "checked; explain any remaining gap."
+                )
         return result
 
     def _note_page(self, projection):
+        self._required_omitted += projection.required_omitted
         self._released.update(
             {
                 MemoryFacetKey(r.subject_scope, r.subject, r.predicate): r.assertion_id
@@ -959,6 +978,7 @@ class PersonalContextSession:
                 self._released = {}
                 self._released_bytes = 0
                 self._omitted_scopes = frozenset()
+                self._required_omitted = 0
                 self._note_page(projection)
                 self._release_path = "query"
                 self._query_requests = parsed

@@ -1,0 +1,149 @@
+"""Coordinator contracts across named, ranked and inventory reads."""
+
+from dataclasses import replace
+
+import pytest
+from context_query_helpers import context_session
+from test_context_projection import record
+from test_slice1_pr_c import seed_plan, seed_vehicles
+
+from jarvis.memory.context_coordinator import required_evidence_coverage
+from jarvis.memory.personal_context_projection import (
+    PAGE_BYTES,
+    ScopedContextSnapshot,
+    parse_context_requests,
+    project_personal_context,
+)
+
+QUESTION = "Which of my vehicles should I take on the Glacier trip?"
+REQUESTS = [
+    {"scope_key": "owned_item.vehicle", "purpose": "list"},
+    {"scope_key": "plan", "purpose": "identify", "target_quote": "Glacier trip"},
+]
+
+
+def _plan(label, ident, **changes):
+    base = record(label, ident)
+    return replace(
+        base,
+        predicate="plan_" + ident,
+        value={
+            **base.value,
+            "category": "plan",
+            "kind": "other",
+            "state": "planned",
+        },
+        **changes,
+    )
+
+
+def _projection(rows, requests=REQUESTS, offset=0):
+    return project_personal_context(
+        ScopedContextSnapshot(tuple(rows), ()),
+        parse_context_requests(requests, question=QUESTION),
+        question=QUESTION,
+        offset=offset,
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_named_evidence_precedes_inventory_and_survives_paging(reverse):
+    rows = [
+        (record(f"Vehicle {i:02d}", f"v{i}"), "owned_item.vehicle")
+        for i in range(12)
+    ]
+    rows.append((_plan("Glacier trip", "p"), "plan"))
+    requests = REQUESTS
+    if reverse:
+        rows.reverse()
+        requests = list(reversed(requests))
+    page = _projection(rows, requests)
+    assert page.status == "selected"
+    assert page.facts[0]["scope_key"] == "plan"
+    assert page.required_count == 1
+    assert page.required_omitted == 0
+    assert page.total == 13
+    assert page.next_offset is not None
+    seen = {row.assertion_id for row in page.selected}
+    while page.next_offset is not None:
+        page = _projection(rows, requests, offset=page.next_offset)
+        assert seen.isdisjoint(row.assertion_id for row in page.selected)
+        seen.update(row.assertion_id for row in page.selected)
+        assert page.required_count == 1
+    assert len(seen) == 13
+
+
+def test_ambiguous_named_scope_does_not_gain_priority_or_release():
+    rows = [
+        (record("Vehicle", "v"), "owned_item.vehicle"),
+        (_plan("Glacier trip", "a"), "plan"),
+        (_plan("Glacier trip", "b"), "plan"),
+    ]
+    page = _projection(rows)
+    assert page.status == "selected"
+    assert dict(page.scope_results)["plan"] == "clarification_required"
+    assert page.required_count == 0
+    assert [f["scope_key"] for f in page.facts] == ["owned_item.vehicle"]
+
+
+def test_oversized_named_evidence_is_never_counted_as_prepared():
+    rows = [
+        (record("Vehicle", "v"), "owned_item.vehicle"),
+        (
+            _plan("Glacier trip", "p", normalized_text="x" * (PAGE_BYTES * 2)),
+            "plan",
+        ),
+    ]
+    page = _projection(rows)
+    assert page.facts[0]["scope_key"] == "plan"
+    assert "omitted" in page.facts[0]
+    assert page.required_omitted == 1
+
+
+@pytest.mark.parametrize(
+    ("offset", "page_size", "omitted", "can_continue", "status", "prepared"),
+    [
+        (0, 1, 0, True, "continuation_required", 1),
+        (0, 1, 0, False, "incomplete", 1),
+        (1, 1, 0, False, "prepared", 2),
+        (1, 1, 1, False, "incomplete", 1),
+        (2, 1, 1, False, "incomplete", 1),
+    ],
+)
+def test_coverage_is_not_selection_or_exhaustiveness(
+    offset, page_size, omitted, can_continue, status, prepared
+):
+    result = required_evidence_coverage(
+        required=2,
+        offset=offset,
+        page_size=page_size,
+        omitted=omitted,
+        can_continue=can_continue,
+    )
+    assert result["status"] == status
+    assert result["prepared_through"] == prepared
+
+
+@pytest.mark.asyncio
+async def test_authorized_session_prepares_named_plan_before_supporting_list(learning):
+    await seed_vehicles(learning, 12)
+    await seed_plan(learning, "Glacier trip")
+    async with context_session(learning, QUESTION) as (session, _, _):
+        first = await session.query_for_question(REQUESTS)
+        assert first["status"] == "selected"
+        assert first["facts"][0]["scope_key"] == "plan"
+        assert first["required_evidence"] == {
+            "status": "prepared",
+            "matched": 1,
+            "prepared_through": 1,
+            "remaining": 0,
+            "omitted": 0,
+        }
+        assert not first["paging"]["complete"]
+        token = first["paging"]["next_page"]
+        refused = await session.query_for_question(REQUESTS[:1], token)
+        assert refused["status"] == "invalid_page_token"
+        second = await session.query_for_question(REQUESTS, token)
+        assert second["status"] == "selected"
+        assert second["required_evidence"] == first["required_evidence"]
+        assert all(f["scope_key"] == "owned_item.vehicle" for f in second["facts"])

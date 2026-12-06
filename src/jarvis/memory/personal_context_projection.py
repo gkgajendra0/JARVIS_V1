@@ -20,6 +20,7 @@ from jarvis.personal_learning_scope import (
 )
 
 from .assertions import SemanticAssertionRecord
+from .context_coordinator import order_evidence
 from .types import AssertionState, FreshnessClass, Sensitivity, ValueType
 
 ScopeKey = Literal[
@@ -184,6 +185,9 @@ class ContextProjection:
     # nothing was narrowed and every item of that scope was considered.
     generic_targets: tuple[str, ...] = ()
     purposes: tuple[tuple[str, str], ...] = ()
+    # Resolved named evidence is a prefix of the stable page order.
+    required_count: int = 0
+    required_omitted: int = 0  # this page only; session tracks cumulative
 
     @property
     def selection(self):
@@ -680,7 +684,8 @@ def project_personal_context(
 ) -> ContextProjection:
     """One page of the requested scopes' current facts.
 
-    Facts are ordered by scope, label, then assertion ID; ``offset`` counts
+    Resolved named evidence precedes ranked evidence, then list items.
+    Within each group ordering is deterministic; ``offset`` counts
     facts already released for this question. The projection reports the
     total, how many this page holds, and the next offset, so a partial list is
     never presented as complete."""
@@ -740,6 +745,7 @@ def project_personal_context(
             )
             relevance_rank = {ident: index for index, ident in enumerate(ranked)}
         chosen = {}
+        identified = set()
         clarification = None
         for request in requests:
             candidates = [
@@ -798,6 +804,12 @@ def project_personal_context(
                     settle(request.scope_key, "clarification_required")
                     continue
             settle(request.scope_key, "selected" if candidates else "no_match")
+            if (
+                request.purpose == "identify"
+                and len(candidates) == 1
+                and request.scope_key not in generic
+            ):
+                identified.add(candidates[0].assertion_id)
             for r in candidates:
                 chosen[r.assertion_id] = (r, request.scope_key)
         chosen = {k: v for k, v in chosen.items() if outcome[v[1]] == "selected"}
@@ -805,15 +817,8 @@ def project_personal_context(
             if clarification:
                 return result("clarification_required", clarification)
             return result("no_match")
-        ordered = sorted(
-            chosen.values(),
-            key=lambda pair: (
-                0 if pair[1] in relevance_scopes else 1,
-                relevance_rank.get(pair[0].assertion_id, 0),
-                pair[1],
-                _sort_label(pair[0], pair[1]),
-                pair[0].assertion_id,
-            ),
+        ordered, required_count = order_evidence(
+            chosen, identified, relevance_rank, _sort_label
         )
         total = len(ordered)
         if offset >= total:
@@ -821,6 +826,7 @@ def project_personal_context(
         facts = []
         selected = []
         omitted = 0
+        required_omitted = 0
         for ordinal, (r, scope) in enumerate(ordered[offset:], start=offset + 1):
             if len(facts) >= PAGE_ITEMS:
                 break
@@ -836,6 +842,8 @@ def project_personal_context(
                 if _encoded_size([fact]) > PAGE_BYTES:
                     return result("unavailable", "storage_unavailable")
                 omitted += 1
+                if ordinal <= required_count:
+                    required_omitted += 1
             facts.append(fact)
             selected.append(r)
         released_through = offset + len(facts)
@@ -854,6 +862,8 @@ def project_personal_context(
             offset=offset,
             next_offset=released_through if released_through < total else None,
             omitted=omitted,
+            required_count=required_count,
+            required_omitted=required_omitted,
             scope_counts=tuple(
                 (scope, counts[0], counts[1])
                 for scope, counts in sorted(per_scope.items())
