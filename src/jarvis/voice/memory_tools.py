@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass
+from itertools import pairwise
 
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import ToolError
@@ -885,7 +886,7 @@ def _restore_item_list_quote(predicate, value, turn_text):
     if words[0].casefold() not in {"a", "an"}:
         pattern += r"(?:a|an)\s+"
     pattern += re.escape(words[0])
-    for previous, word in zip(words[:-1], words[1:], strict=True):
+    for previous, word in pairwise(words):
         pattern += r"\s+"
         if (
             previous.casefold() in {"and", "aur"} or previous.endswith((",", ";"))
