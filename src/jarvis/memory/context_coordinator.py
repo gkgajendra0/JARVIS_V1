@@ -7,14 +7,14 @@ question-bound session owns authorization, paging and audio retirement.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable, Mapping
 
 from .assertions import SemanticAssertionRecord
 
 
 def order_evidence(
     chosen: Mapping[str, tuple[SemanticAssertionRecord, str]],
-    identified: Set[str],
+    identified: set[str],
     relevance_rank: Mapping[str, int],
     sort_label: Callable[[SemanticAssertionRecord, str], str],
 ) -> tuple[list[tuple[SemanticAssertionRecord, str]], int]:

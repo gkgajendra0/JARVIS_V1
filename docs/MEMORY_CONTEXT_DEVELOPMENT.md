@@ -336,3 +336,7 @@ expanded write permission. Exact-head CI and independent review remain
 pending; no native or paid run. Continue in order: verify S1/S2 software,
 then S3 shared project/request ownership and S4 delivery. No new broad
 vendor research.
+
+### S1/S2 verification checkpoint
+
+Exact 9befec07 CI [47693514815](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47693514815) passed formatting of 1,401 files, failed Ruff PYI025 (ambiguous abstract Set import), and skipped all pytest/Windows jobs. Fix the annotation to the actual built-in set used by the projection. This is not a behavioral failure or a green verification result. R4/R5 original refs remain unchanged. S3/S4 investigation continues while hosted software checks run.
