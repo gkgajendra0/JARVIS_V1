@@ -942,7 +942,7 @@ def tool_descriptions(names):
         "read_personal_context_for_question": personal_context._QUESTION_QUERY_SCHEMA[
             "description"
         ]
-        + " Arguments: requests (one to four {scope_key, optional target_quote}); "
+        + " Arguments: requests (one to four {scope_key, optional purpose: identify/relevant/list, optional target_quote}); "
         + personal_context._QUESTION_QUERY_SCHEMA["parameters"]["properties"][
             "page_token"
         ]["description"],
@@ -1086,10 +1086,14 @@ class TextDriver:
             if self.pacer is not None:
                 self.pacer.note(1)  # the retry is a provider call too
 
-    def system_prompt(self):
+    def system_prompt(self, clock=None):
         from jarvis.voice.agent import PERSONAL_LEARNING_QUERY_INSTRUCTIONS
 
-        return DRIVER_PREAMBLE + PERSONAL_LEARNING_QUERY_INSTRUCTIONS
+        return (
+            DRIVER_PREAMBLE
+            + PERSONAL_LEARNING_QUERY_INSTRUCTIONS
+            + (clock.instructions() if clock is not None else "")
+        )
 
     async def reply(
         self,
@@ -1102,6 +1106,9 @@ class TextDriver:
         explicit,
         learning_notes=(),
     ):
+        from jarvis.memory.request_clock import RequestClock
+
+        clock = RequestClock.from_datetime(step.told_at)
         tools = ["read_personal_context_for_question"]
         if explicit:
             tools += [
@@ -1120,6 +1127,7 @@ class TextDriver:
             remaining = MAX_DRIVER_STEPS - index
             names = tools if remaining > 1 else []
             payload = {
+                "clock_context": clock.as_dict(),
                 "conversation": session_turns,
                 "latest_owner_utterance": step.text,
                 "tool_results": results,
@@ -1138,7 +1146,7 @@ class TextDriver:
 
             def request(payload=payload, names=names, index=index):
                 return self.client.parse_with_telemetry(
-                    system_prompt=self.system_prompt(),
+                    system_prompt=self.system_prompt(clock),
                     input_payload=payload,
                     response_model=_driver_model(names),
                     scope_id=f"{group}:{step.id}",
@@ -2049,6 +2057,7 @@ class _GroupContext:
         ]
         learning["clarification_notes"] = notes
         personal = PersonalContextSession(
+            clock=lambda: step.told_at,
             conversation=self.conversation,
             retrieval=self.memory.retrieval,
             authority=ConsentRecorder(self.deps.capability, log, self.group, step.id),
@@ -2082,6 +2091,7 @@ class _GroupContext:
                 ConversationRole.ASSISTANT, answer, step.told_at + timedelta(seconds=5)
             )
         self.replies[step.id] = {
+            "clock_context": personal.clock_context.as_dict(),
             "answer": answer,
             "tools": results,
             "learning": learning,
@@ -2092,6 +2102,7 @@ class _GroupContext:
                 "step_id": step.id,
                 "case": step.case,
                 "kind": "reply",
+                "clock_context": personal.clock_context.as_dict(),
                 "utterance": step.text,
                 "told_at": step.told_at.isoformat(),
                 "answer": answer,
@@ -3007,7 +3018,7 @@ async def check_d13(context, log):
 async def check_d14(context, log):
     # Graded against D1-A1 (amendment 1): the story states the Classic was
     # bought in 2021, so "Classic 2021" is expected exactly as frozen.
-    return [
+    checks = [
         _answer_check(
             context,
             "story-14",
@@ -3020,6 +3031,43 @@ async def check_d14(context, log):
             ),
         )
     ]
+
+    from jarvis.memory.request_clock import RequestClock
+    from jarvis.voice.temporal_grading import temporal_claim_issues
+
+    reply = _reply(context, "story-14")
+    clock_data = reply.get("clock_context")
+    facts = [
+        fact
+        for read in _reads(reply)
+        for fact in (read.get("result") or {}).get("facts", ())
+    ]
+    if not clock_data or not reply.get("answer") or not facts:
+        checks.append(
+            _untested(
+                "temporal calendar consistency",
+                "c",
+                "missing delivered clock, answer or canonical temporal evidence",
+            )
+        )
+    else:
+        clock = RequestClock.from_datetime(
+            datetime.fromisoformat(clock_data["request_at"])
+        )
+        issues = temporal_claim_issues(reply["answer"], facts, clock)
+        checks.append(
+            _check(
+                "temporal calendar consistency",
+                "c",
+                not issues,
+                {
+                    "issues": issues,
+                    "coverage": "recognized claims only; original answer requirements still require review",
+                },
+                review=not issues,
+            )
+        )
+    return checks
 
 
 _D15_CONTEXT_STEPS = ("story-14",)  # the conversation since the restart

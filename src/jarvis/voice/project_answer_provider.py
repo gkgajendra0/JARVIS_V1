@@ -48,7 +48,10 @@ class _ProjectPersonalRequest(PersonalContextRequest):
                 {
                     "type": "object",
                     "additionalProperties": False,
-                    "properties": {"scope_key": scope},
+                    "properties": {
+                        "scope_key": scope,
+                        "purpose": {"type": "string", "enum": ["relevant", "list"]},
+                    },
                     "required": ["scope_key"],
                 },
                 {
@@ -56,6 +59,7 @@ class _ProjectPersonalRequest(PersonalContextRequest):
                     "additionalProperties": False,
                     "properties": {
                         "scope_key": targeted_scope,
+                        "purpose": {"type": "string", "enum": ["identify"]},
                         "target_quote": {
                             "type": "string",
                             "minLength": 1,
@@ -180,6 +184,14 @@ Choose the next response by the information needed:
   does not mention them; general knowledge alone does not make the evidence sufficient.
   Use what returns to tailor the advice and explain trade-offs; if nothing returns,
   give general advice without inventing personal details.
+- Choose purpose identify for a quoted identity, relevant for distinguishing descriptive
+  evidence, and list for category enumeration. Use list for the possession inventory
+  needed by personalized advice or a choice, even when item descriptions do not repeat
+  the question's category words. Retrieve only applicable registered scopes and assess
+  returned ownership/status and suitability separately. Generic category words alone
+  do not establish descriptive relevance. A relevance miss must not silently widen
+  into an inventory; combine the needed list and descriptive requests in the one
+  allowed personal query. Respect paging and do not call a partial inventory complete.
 
 Return exactly one response object matching the schema: answer, search_query,
 source_ids, or personal_requests. source_ids means a deeper read of actual search-hit
@@ -207,9 +219,22 @@ class ProjectAnswerProvider:
         context = json.loads(packet.context)
         if not isinstance(context, dict):
             raise ValueError("project context must be a JSON object")  # noqa: TRY004
+        from datetime import datetime
+
+        from jarvis.memory.request_clock import RequestClock
+
+        clock = (
+            RequestClock.from_datetime(
+                datetime.fromisoformat(context["clock_context"]["request_at"])
+            )
+            if "clock_context" in context
+            else None
+        )
         result = await self.client.parse_with_telemetry(
-            system_prompt=PROJECT_ANSWER_PROMPT,
+            system_prompt=PROJECT_ANSWER_PROMPT
+            + (clock.instructions() if clock else ""),
             input_payload={
+                **({"clock_context": clock.as_dict()} if clock else {}),
                 "request_id": packet.request_id,
                 "context_revision": packet.revision,
                 "context": context,

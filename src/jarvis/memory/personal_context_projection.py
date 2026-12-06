@@ -35,6 +35,7 @@ ScopeKey = Literal[
     "event",
     "plan",
 ]
+SelectionPurpose = Literal["identify", "relevant", "list"]
 
 
 # A current question that refers back ("When did I sell it?") may name its
@@ -52,6 +53,7 @@ _REFERENCE_TURNS = 4
 class PersonalContextRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     scope_key: ScopeKey
+    purpose: SelectionPurpose = "list"
     target_quote: str | None = None
     # Set only by parse_context_requests (never by the model): the earlier
     # owner turns of the bound session that the target was quoted from.
@@ -60,6 +62,15 @@ class PersonalContextRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def validate_target(cls, value):
+        if isinstance(value, dict):
+            value = dict(value)
+            purpose = value.get(
+                "purpose", "identify" if "target_quote" in value else "list"
+            )
+            if (purpose == "identify") != ("target_quote" in value):
+                raise ValueError(
+                    "identify requires a target; list/relevant use the canonical question"
+                )
         if isinstance(value, dict) and "reference" in value:
             raise ValueError("invalid context request")
         if isinstance(value, dict) and "target_quote" in value:
@@ -72,6 +83,14 @@ class PersonalContextRequest(BaseModel):
             ):
                 raise ValueError("invalid context target")
         return value
+
+    @model_validator(mode="after")
+    def infer_legacy_purpose(self):
+        if "purpose" not in self.model_fields_set:
+            object.__setattr__(
+                self, "purpose", "identify" if self.target_quote is not None else "list"
+            )
+        return self
 
 
 def parse_context_requests(
@@ -93,12 +112,20 @@ def parse_context_requests(
         raise ValueError("context scope registry mismatch")
     parsed = []
     seen = set()
+    purposes = {}
     for item in requests:
         if isinstance(item, PersonalContextRequest):
             item = item.model_dump(exclude_unset=True)
         if isinstance(item, dict) and "reference" in item:
             raise ValueError("invalid context request")
         request = PersonalContextRequest.model_validate(item, strict=True)
+        if (
+            request.scope_key in purposes
+            and purposes[request.scope_key] != request.purpose
+            and "relevant" in {purposes[request.scope_key], request.purpose}
+        ):
+            raise ValueError("conflicting purposes for one scope")
+        purposes[request.scope_key] = request.purpose
         quote = request.target_quote
         if quote is not None and quote not in question:
             earlier = tuple(t for t in context if isinstance(t, str))[
@@ -156,6 +183,28 @@ class ContextProjection:
     # Scopes whose target_quote only described the category ("my bike"):
     # nothing was narrowed and every item of that scope was considered.
     generic_targets: tuple[str, ...] = ()
+    purposes: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def selection(self):
+        outcomes = dict(self.scope_results)
+        totals = {scope: total for scope, total, _ in self.scope_counts}
+        return {
+            scope: {
+                "purpose": purpose,
+                "requested_purposes": sorted(
+                    {p for key, p in self.purposes if key == scope}
+                ),
+                "identity_resolved": purpose == "identify"
+                and outcomes.get(scope) == "selected"
+                and scope not in self.generic_targets
+                and totals.get(scope) == 1,
+                "exhaustive": purpose == "list"
+                and outcomes.get(scope) == "selected"
+                and self.complete,
+            }
+            for scope, purpose in self.purposes
+        }
 
     @property
     def complete(self) -> bool:
@@ -299,9 +348,62 @@ _ARTICLES = frozenset({"the", "my", "our", "a", "an", "mera", "meri", "mere"})
 GENERIC_TARGET = "generic_target"
 
 
-def _word_reference(candidates, scope, quote):
-    """Conservative fallback after an exact-label miss, within one permitted
-    scope. Returns (items, None) or ([], reason).
+# Read-time features only. These are not aliases, mutation targets or a registry
+# of every stored detail. A shared vehicle can qualify an identity, not name one.
+_PLAN_IDENTITY_SLOTS = ("destination",)
+_PLAN_QUALIFIER_SLOTS = ("vehicle",)
+
+
+def _plan_attribute_match(record, scope, wanted, ignored):
+    """Match a current confirmed plan identity, optionally qualified by vehicle.
+
+    Display names remain separate. Never search options, arbitrary prose,
+    provenance or previous rows. Each identity is tested separately: words from
+    unrelated identities must not manufacture a name. The caller's canonical
+    snapshot and existing release checks still own authorization/currentness.
+    """
+    from .learning_catalog_page import name_words
+
+    if (
+        scope != "plan"
+        or _current_label(record, scope) is None
+        or record.state is not AssertionState.ACTIVE
+        or record.system_to is not None
+        or record.value.get("certainty") != "confirmed"
+    ):
+        return False
+    slots = record.value.get("slots")
+    if not isinstance(slots, dict):
+        return False
+
+    def confirmed(name):
+        slot = slots.get(name)
+        if (
+            not isinstance(slot, dict)
+            or slot.get("certainty") != "confirmed"
+            or slot.get("options") != []
+            or not isinstance(slot.get("value"), str)
+        ):
+            return set()
+        return name_words(slot["value"]) - ignored
+
+    identities = [confirmed(name) for name in _PLAN_IDENTITY_SLOTS]
+    # Existing names may also be qualified, but a generic head noun cannot
+    # turn the vehicle into the identity ("trip" + "Jimny" is not a name).
+    identities += [words - ignored for words in _name_words(record, scope)]
+    qualifiers = set().union(*(confirmed(name) for name in _PLAN_QUALIFIER_SLOTS))
+    return any(
+        bool(wanted & identity) and wanted <= identity | qualifiers
+        for identity in identities
+        if identity
+    )
+
+
+def _word_reference(candidates, scope, quote, *, exact=()):
+    """Conservative read matching within one permitted scope.
+
+    Exact plan names also check for conflicting structured identities.
+    Returns (items, None) or ([], reason).
 
     Words are compared whole (the same normalized words learning uses), never
     as substrings; articles and the scope's category words ("bike", "trip")
@@ -309,28 +411,56 @@ def _word_reference(candidates, scope, quote):
     is returned with GENERIC_TARGET (the category is not narrowed). Otherwise
     first an item whose name contains every quoted word ("Goa" -> "Goa plan",
     "Tigor" -> "Tata Tigor"); failing that, an item whose whole name is inside
-    the quote ("Goa plan" -> "Goa"). Exactly one item is released; two or more
-    ask which one was meant."""
+    the quote ("Goa plan" -> "Goa"). For plans every discriminating query word
+    must be covered by a name or its registered confirmed attributes: extra
+    words cannot silently discard a conflicting vehicle. Exactly one item is
+    released; two or more ask which one was meant."""
     from .learning_catalog_page import CATEGORY_HEAD_NOUNS, name_words
 
     ignored = _ARTICLES | CATEGORY_HEAD_NOUNS.get(scope, frozenset())
     words = name_words(quote)
     if not words:
-        return [], None  # nothing recognisable was quoted: names no item
+        return list(exact), None  # an exact name need not tokenize as words
     wanted = words - ignored
     if not wanted:
-        return list(candidates), GENERIC_TARGET
+        return (list(exact), None) if exact else (list(candidates), GENERIC_TARGET)
     names = {r.assertion_id: _name_words(r, scope) for r in candidates}
-    for test in (
-        lambda n: wanted <= n,
-        lambda n: bool(n - ignored) and (n - ignored) <= wanted,
-    ):
-        matched = [r for r in candidates if any(test(n) for n in names[r.assertion_id])]
-        if len(matched) > 1:
+    matched = list(exact)
+    if not matched:
+        for test in (
+            lambda n: wanted <= n,
+            lambda n: scope != "plan" and bool(n - ignored) and (n - ignored) <= wanted,
+        ):
+            matched = [
+                r for r in candidates if any(test(n) for n in names[r.assertion_id])
+            ]
+            if matched:
+                break
+    # Include attribute matches even after an exact display-name match; an
+    # equally supported different plan requires clarification, never priority.
+    selected = {r.assertion_id: r for r in matched}
+    selected.update(
+        (r.assertion_id, r)
+        for r in candidates
+        if _plan_attribute_match(r, scope, wanted, ignored)
+    )
+    if not selected and scope == "plan":
+        # Several incomplete names still mean "which one?", as before. This
+        # preserves clarification without releasing a plan whose qualifiers
+        # were ignored. A fully supported identity above needs no such guess.
+        partial = {
+            r.assertion_id
+            for r in candidates
+            if any(
+                bool(n - ignored) and (n - ignored) <= wanted
+                for n in names[r.assertion_id]
+            )
+        }
+        if len(partial) > 1:
             return [], "ambiguous_target"
-        if matched:
-            return matched, None
-    return [], None
+    if len(selected) > 1:
+        return [], "ambiguous_target"
+    return list(selected.values()), None
 
 
 def _referent(candidates, scope, quote, turns):
@@ -446,7 +576,7 @@ def _learned(chain):
     return learned
 
 
-def _released_fact(r, scope, ordinal, now, chain=None):
+def _released_fact(r, scope, ordinal, now, chain=None, clock_context=None):
     """One fact as released, or None when the stored row is not releasable."""
     from .personal_time import date_status
 
@@ -503,8 +633,23 @@ def _released_fact(r, scope, ordinal, now, chain=None):
             # nothing about whether the plan happened.
             fact["temporal"] = {
                 **temporal,
-                "date_status": date_status(temporal, _owner_today(temporal, now)),
+                "date_status": date_status(
+                    temporal,
+                    clock_context.at.date()
+                    if clock_context
+                    else _owner_today(temporal, now),
+                ),
             }
+    if clock_context is not None:
+        from .request_clock import calendar_evidence
+
+        calendar = {
+            key: calendar_evidence(fact[key])
+            for key in ("acquired", "disposed", "temporal")
+            if isinstance(fact.get(key), dict)
+        }
+        if calendar:
+            fact["calendar"] = calendar
     return fact
 
 
@@ -530,6 +675,8 @@ def project_personal_context(
     *,
     offset: int = 0,
     now: datetime | None = None,
+    question: str | None = None,
+    clock_context=None,
 ) -> ContextProjection:
     """One page of the requested scopes' current facts.
 
@@ -538,7 +685,7 @@ def project_personal_context(
     total, how many this page holds, and the next offset, so a partial list is
     never presented as complete."""
     scopes = tuple(sorted({r.scope_key for r in requests}))
-    now = now or datetime.now(UTC)
+    now = clock_context.at if clock_context else (now or datetime.now(UTC))
     provenance = dict(snapshot.provenance)
 
     outcome = {}
@@ -556,6 +703,7 @@ def project_personal_context(
             else tuple((scope, outcome[scope]) for scope in scopes if scope in outcome),
             **paging,
             generic_targets=tuple(sorted(set(generic))),
+            purposes=tuple(sorted({(r.scope_key, r.purpose) for r in requests})),
         )
 
     generic = []
@@ -574,13 +722,32 @@ def project_personal_context(
     try:
         if type(offset) is not int or offset < 0:
             return result("unavailable", "storage_unavailable")
+        relevance_scopes = {r.scope_key for r in requests if r.purpose == "relevant"}
+        relevance_rank = {}
+        if relevance_scopes:
+            if not isinstance(question, str) or not question.strip():
+                return result("unavailable", "missing_canonical_question")
+            from .personal_search import rank_current_records
+
+            ranked = rank_current_records(
+                [row for row, scope in snapshot.entries if scope in relevance_scopes],
+                question,
+                scopes={
+                    row.assertion_id: scope
+                    for row, scope in snapshot.entries
+                    if scope in relevance_scopes
+                },
+            )
+            relevance_rank = {ident: index for index, ident in enumerate(ranked)}
         chosen = {}
         clarification = None
         for request in requests:
             candidates = [
                 r for r, scope in snapshot.entries if scope == request.scope_key
             ]
-            if request.reference is not None:
+            if request.purpose == "relevant":
+                candidates = [r for r in candidates if r.assertion_id in relevance_rank]
+            elif request.reference is not None:
                 candidates, unclear = _referent(
                     candidates,
                     request.scope_key,
@@ -603,9 +770,12 @@ def project_personal_context(
                 unclear = None
                 if len(candidates) > 1:
                     unclear = "ambiguous_target"
-                elif not candidates:
+                elif not candidates or request.scope_key == "plan":
                     candidates, unclear = _word_reference(
-                        [r for r, _ in labels], request.scope_key, request.target_quote
+                        [r for r, _ in labels],
+                        request.scope_key,
+                        request.target_quote,
+                        exact=candidates,
                     )
                     if unclear == GENERIC_TARGET:
                         # Only a description of the category: not narrowed.
@@ -638,6 +808,8 @@ def project_personal_context(
         ordered = sorted(
             chosen.values(),
             key=lambda pair: (
+                0 if pair[1] in relevance_scopes else 1,
+                relevance_rank.get(pair[0].assertion_id, 0),
                 pair[1],
                 _sort_label(pair[0], pair[1]),
                 pair[0].assertion_id,
@@ -653,7 +825,7 @@ def project_personal_context(
             if len(facts) >= PAGE_ITEMS:
                 break
             fact = _released_fact(
-                r, scope, ordinal, now, provenance.get(r.assertion_id)
+                r, scope, ordinal, now, provenance.get(r.assertion_id), clock_context
             )
             if fact is None:
                 return result("unavailable", "storage_unavailable")

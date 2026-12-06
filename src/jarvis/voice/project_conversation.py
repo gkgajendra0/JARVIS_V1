@@ -45,7 +45,7 @@ class ProjectResponse:
 
 
 class ProjectConversationCoordinator:
-    def __init__(self, access, *, source_clearance, personal_factory=None):
+    def __init__(self, access, *, source_clearance, personal_factory=None, clock=None):
         self.access = access
         self.router = ProjectRouter(access)
         self.recorder = RequiredConversationRecorder(
@@ -54,6 +54,7 @@ class ProjectConversationCoordinator:
             grant=access.grant,
             source_clearance=source_clearance,
         )
+        self._clock = clock
         self.personal_factory = personal_factory
         self._activity = 0
         self._request = None
@@ -62,6 +63,7 @@ class ProjectConversationCoordinator:
         self._authorize = lambda: False
         self._personal = None
         self._decision = None
+        self._clock_context = None
         self._receipts = {}
         self._issued_responses = {}
         self._delivery_receipts = {}
@@ -136,6 +138,7 @@ class ProjectConversationCoordinator:
             personal=personal,
             retrieval=retrieval,
             routing=self._routing_outcome(),
+            clock_context=self._clock_context,
         )
         digest = hashlib.sha256(context.encode()).hexdigest()
         packet = PreparedProjectReply(
@@ -170,6 +173,12 @@ class ProjectConversationCoordinator:
         self.stage = "authorizing"
         if not callable(authorize) or authorize() is not True:
             raise PermissionError("current release authorization required")
+        from jarvis.memory.request_clock import RequestClock
+
+        request_clock = RequestClock.from_datetime(
+            self._clock() if self._clock is not None else turn.accepted_at.astimezone()
+        )
+        self._clock_context = request_clock.as_dict()
         self._authorize = authorize
         request_id, activity = self._request, self._activity
         self.stage = "routing"
@@ -249,6 +258,10 @@ class ProjectConversationCoordinator:
         self._personal = (
             self.personal_factory(conversation) if self.personal_factory else None
         )
+        if self._personal is not None and callable(
+            getattr(self._personal, "bind_request_clock", None)
+        ):
+            self._personal.bind_request_clock(request_clock)
         self.stage = "retrieving"
         return await self._build_packet(decision.selection, request_id=request_id)
 

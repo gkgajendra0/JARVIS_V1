@@ -16,7 +16,13 @@ def conservative_token_bound(text: str) -> int:
 
 
 def build_project_context(
-    snapshot, *, extra_sources=(), personal=None, retrieval=(), routing=None
+    snapshot,
+    *,
+    extra_sources=(),
+    personal=None,
+    retrieval=(),
+    routing=None,
+    clock_context=None,
 ):
     personal = personal or {"status": "not_requested", "facts": []}
     base = {
@@ -30,6 +36,7 @@ def build_project_context(
         "personal": personal,
         "retrieval": list(retrieval),
         "sources": [],
+        **({"clock_context": clock_context} if clock_context is not None else {}),
         **({"routing": dict(routing)} if routing is not None else {}),
         "omitted_source_ids": [],
     }

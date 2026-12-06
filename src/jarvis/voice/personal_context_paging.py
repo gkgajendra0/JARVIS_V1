@@ -23,7 +23,7 @@ _TOKEN_LIMIT = 512
 
 
 def _requests_digest(requests) -> str:
-    payload = [(r.scope_key, r.target_quote) for r in requests]
+    payload = [(r.scope_key, r.target_quote, r.purpose) for r in requests]
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     ).hexdigest()

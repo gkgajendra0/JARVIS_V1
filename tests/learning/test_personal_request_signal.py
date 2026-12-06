@@ -129,7 +129,16 @@ async def test_offline_step0_input_matches_the_live_run(
 ):
     seen = await step0_inputs(empty_access, authority_parts, tmp_path)
     for question_id, live in LIVE.items():
-        assert normalize(seen[question_id]["payload"]) == normalize(live), question_id
+        # Keep the recorded pre-clock input byte-for-byte after normalization.
+        # The sole approved wire addition is separately checked, not erased
+        # from the historical fixture or treated as a new acceptance outcome.
+        payload = dict(seen[question_id]["payload"])
+        context = dict(payload["context"])
+        clock = payload.pop("clock_context")
+        assert context.pop("clock_context") == clock
+        assert clock["local_date"] in seen[question_id]["system_prompt"]
+        payload["context"] = context
+        assert normalize(payload) == normalize(live), question_id
 
 
 @pytest.mark.asyncio
