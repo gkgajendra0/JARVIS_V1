@@ -326,6 +326,34 @@ async def test_oversized_item_is_marked_never_cut_and_never_an_empty_page(learni
         assert last["scopes"]["owned_item.vehicle"]["complete"] is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_omission", [True, False])
+async def test_selection_exhaustiveness_uses_cumulative_page_omissions(
+    learning, earlier_omission
+):
+    await seed_vehicles(
+        learning,
+        9,
+        details=lambda i: (
+            "x" * (PAGE_BYTES + 500) if earlier_omission and i == 0 else "ordinary"
+        ),
+    )
+    async with context_session(learning, "Which vehicles do I own?") as (s, _, _):
+        first = await s.query_for_question(VEHICLES)
+        pages = await page_through(s, VEHICLES, first)
+        assert len(pages) > 1
+        assert any("omitted" in fact for fact in first["facts"]) is earlier_omission
+        assert all("omitted" not in fact for fact in pages[-1]["facts"])
+        assert s._query_projection.complete  # the final page itself omitted nothing
+        for result in (*pages, await s.query_for_question(VEHICLES)):
+            assert (
+                result["selection"]["owned_item.vehicle"]["exhaustive"]
+                is result["paging"]["complete"]
+            )
+        assert pages[-1]["paging"]["complete"] is (not earlier_omission)
+        assert await s.allow_audio()
+
+
 def test_oversized_item_is_reduced_and_the_page_continues_past_it():
     from test_context_projection import record, snap
 
