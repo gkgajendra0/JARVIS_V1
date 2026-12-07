@@ -928,9 +928,7 @@ async def test_full_scripted_run_passes_every_automatic_check(lab):
     import hashlib
 
     steps = [
-        e
-        for e in events
-        if e.get("kind") == "driver_step" and e.get("status") == "ok"
+        e for e in events if e.get("kind") == "driver_step" and e.get("status") == "ok"
     ]
     assert any(e["input"]["tool_results"] for e in steps)
     for event in steps:
