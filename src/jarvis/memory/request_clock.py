@@ -50,6 +50,25 @@ class RequestClock:
         )
 
 
+def clock_calendar_key(context):
+    """Calendar/offset of a well-formed application-generated clock packet.
+
+    Missing or malformed context never qualifies for fast-path reuse. This
+    does not authenticate the packet; existing request/authority checks do.
+    """
+    if not isinstance(context, dict):
+        return None
+    try:
+        clock = RequestClock.from_datetime(
+            datetime.fromisoformat(context["request_at"])
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if context.get("local_date") != clock.at.date().isoformat():
+        return None
+    return clock.at.date(), clock.at.utcoffset()
+
+
 def calendar_evidence(value):
     """Presentation of canonical bounds, without adding temporal precision."""
     return {

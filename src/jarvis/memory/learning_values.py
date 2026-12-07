@@ -7,6 +7,8 @@ proposes; these rules enforce structure the application owns.
 from __future__ import annotations
 
 import re
+import unicodedata
+from itertools import combinations
 
 from .personal_time import time_object
 
@@ -38,6 +40,50 @@ def has_identifier(text: str | None) -> bool:
     )
 
 
+def slot_options(slot) -> tuple[str, ...]:
+    """Distinct options in the order supplied by the grounded proposal."""
+    return tuple(dict.fromkeys(o for o in slot.options or () if o))
+
+
+def _distinct_uncertain_options(options) -> bool:
+    """Conservative surface check, not semantic inference.
+
+    An uncertain proposal with overlapping identities may be an idiom,
+    negation or alias, rather than separate choices. Keep it unclear.
+    Distinct surfaces only permit asking; they never authorize storage.
+    """
+    words = [
+        set(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
+        for text in options
+    ]
+    return all(words) and not any(a <= b or b <= a for a, b in combinations(words, 2))
+
+
+def slot_disposition(slot) -> str:
+    """Single structural contract for clarification and durable preparation.
+
+    A list of options without a value is a proposal to CHECK the owner's
+    alternatives, not proof that the alternatives are real. Do not confuse
+    an uncertain choice with an uncertain meaning. A competing value or
+    overlapping uncertain options remain unclear. No uncertainty is upgraded
+    to truth.
+    """
+    if slot is None:
+        return "absent"
+    options = slot_options(slot)
+    if len(options) >= 2:
+        if slot.certainty != "uncertain" or (
+            not slot.value and _distinct_uncertain_options(options)
+        ):
+            return "pending_alternatives"
+        return "unclear"
+    if (slot.certainty == "uncertain" and (slot.value or options)) or (
+        len(options) == 1 and not slot.value
+    ):
+        return "unclear"
+    return "stated" if slot.value else "absent"
+
+
 def normalized_slots(slots, confirmed=()) -> dict[str, dict]:
     """Slots as stored. General evidence rules, whatever the wording:
 
@@ -61,26 +107,14 @@ def normalized_slots(slots, confirmed=()) -> dict[str, dict]:
         slot = getattr(slots, name)
         if slot is None:
             continue
-        options = list(dict.fromkeys(o for o in slot.options if o))
-        if name in confirmed and len(options) >= 2:
-            stored[name] = {"value": None, "options": options, "certainty": "tentative"}
-        elif slot.certainty == "uncertain" or len(options) >= 2:
-            continue
-        elif slot.value:
+        disposition = slot_disposition(slot)
+        if disposition == "pending_alternatives" and name in confirmed:
             stored[name] = {
-                "value": slot.value,
-                "options": [],
-                "certainty": slot.certainty,
+                "value": None,
+                "options": list(slot_options(slot)),
+                "certainty": "tentative",
             }
-    return stored
-    for name in SLOT_NAMES:
-        slot = getattr(slots, name)
-        if slot is None or slot.certainty == "uncertain":
-            continue
-        options = list(dict.fromkeys(o for o in slot.options if o))
-        if len(options) >= 2:
-            stored[name] = {"value": None, "options": options, "certainty": "tentative"}
-        elif slot.value:
+        elif disposition == "stated":
             stored[name] = {
                 "value": slot.value,
                 "options": [],

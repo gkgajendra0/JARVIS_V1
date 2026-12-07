@@ -77,7 +77,8 @@ async def test_normal_factory_shares_tools_output_and_pending_consent_guard(pers
     runtime._active_end = asyncio.Event()
     runtime._session_factory(config)
     bridge.conversation.start()
-    bridge.conversation.accept_turn(ConversationRole.USER, "What should I eat?")
+    bridge.conversation.begin_user_activity()
+    bridge._accept_canonical_turn(ConversationRole.USER, "What should I eat?")
     output = runtime._session_audio_output(bridge, sink)
     assert isinstance(output, PersonalContextAudioOutput)
     tools = {tool.id: tool for tool in runtime._vision_tools.tools}
@@ -190,6 +191,7 @@ async def test_normal_voice_session_runs_real_context_tools_and_guard(
     async def start(*, agent, record):
         seen["record"] = record
         assert isinstance(session.output.audio, PersonalContextAudioOutput)
+        bridge.conversation.begin_user_activity()
         session.emit(
             "conversation_item_added",
             SimpleNamespace(item=ChatMessage(role="user", content=[question])),
@@ -364,7 +366,8 @@ async def test_only_completed_or_interrupted_answer_requests_clean_followup(
     runtime._active_end = asyncio.Event()
     runtime._session_factory(config)
     bridge.conversation.start()
-    bridge.conversation.accept_turn(ConversationRole.USER, "What should I eat?")
+    bridge.conversation.begin_user_activity()
+    bridge._accept_canonical_turn(ConversationRole.USER, "What should I eat?")
     context = runtime._personal_context
     catalog = await context.catalog()
     await context.read(catalog["catalog_id"], [0])
@@ -373,9 +376,7 @@ async def test_only_completed_or_interrupted_answer_requests_clean_followup(
     elif retirement == "user_activity":
         bridge.conversation.begin_user_activity()
         context.observe_activity()
-        context.observe_turn(
-            bridge.conversation.accept_turn(ConversationRole.USER, "Never mind.")
-        )
+        bridge._accept_canonical_turn(ConversationRole.USER, "Never mind.")
     else:
         context.close()
     assert runtime._active_end.is_set()

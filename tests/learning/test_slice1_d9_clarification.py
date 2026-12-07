@@ -162,9 +162,25 @@ async def lab(learning):
     conversation.start()
     observe = runtime.bind(conversation, learning.grant)
 
-    async def say(text):
+    async def say(text, *, deliver=True):
+        start = len(seen)
         observe(conversation.accept_turn(ConversationRole.USER, text))
         await runtime.drain()
+        if deliver and seen[start:]:
+            # Simulate an actual completed question, not just the observer.
+            # Keep the board's separate dispatch/take tests independent.
+            notes = seen[start:]
+            questions = []
+            for note in notes:
+                options = [word for _, words in note.choices for word in words]
+                anchors = options or list(note.owner_words)
+                questions.append(
+                    f"For {note.subject}, what about {' or '.join(anchors)}?"
+                )
+            assistant = conversation.accept_turn(
+                ConversationRole.ASSISTANT, " ".join(questions)
+            )
+            runtime.clarifications.record_delivery(conversation, notes, assistant)
 
     async def plans():
         rows = await learning.reader.run(
@@ -439,7 +455,7 @@ async def _rows(learning_reader):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("certainty", ["confirmed", "tentative"])
+@pytest.mark.parametrize("certainty", ["confirmed", "tentative", "uncertain"])
 async def test_alternatives_wait_for_the_owner_whatever_the_certainty(lab, certainty):
     lab.script.by_text[CHOICE] = _choice(certainty=certainty)
     await lab.say(CHOICE)
@@ -476,10 +492,11 @@ async def test_tentative_plans_and_stated_details_save_without_a_question(lab):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("certainty", ["confirmed", "tentative", "uncertain"])
 async def test_confirmation_saves_the_alternatives_undecided_on_the_same_plan(
-    lab, learning
+    lab, learning, certainty
 ):
-    lab.script.by_text[CHOICE] = _choice()
+    lab.script.by_text[CHOICE] = _choice(certainty=certainty)
     await lab.say(CHOICE)
     (question,) = lab.seen
     yes = "Yes, still deciding."
@@ -505,6 +522,32 @@ async def test_confirmation_saves_the_alternatives_undecided_on_the_same_plan(
     lab.resolver.targets[CHOICE] = "Spiti"
     await lab.say(CHOICE)
     assert len(lab.seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_affirmative_answer_without_a_resolved_detail_leaves_question_open(lab):
+    lab.script.by_text[FIRST] = _recorded(LAB6, "idiom-01")
+    await lab.say(FIRST)
+    (question,) = lab.seen
+    yes = "Yes."
+    lab.script.answers[yes] = [("confirmed", "vehicle")]
+    await lab.say(yes)
+    assert lab.runtime.clarifications.pending(question.session_id) == [question]
+    (plan,) = await lab.plans()
+    assert "vehicle" not in plan["slots"]
+
+
+@pytest.mark.asyncio
+async def test_question_back_cannot_dismiss_pending_detail(lab):
+    lab.script.by_text[CHOICE] = _choice()
+    await lab.say(CHOICE)
+    (question,) = lab.seen
+    question_back = "Does it matter?"
+    lab.script.answers[question_back] = [("doesnt_matter", "vehicle")]
+    await lab.say(question_back)
+    assert lab.runtime.clarifications.pending(question.session_id) == [question]
+    (plan,) = await lab.plans()
+    assert "vehicle" not in plan["slots"]
 
 
 @pytest.mark.asyncio
@@ -1207,3 +1250,25 @@ async def test_same_plan_with_confirmed_options_isnt_asked_again_under_an_alias(
     await lab.say(repeat)
     assert lab.seen == [question]
     assert lab.runtime.clarifications.pending(lab.conversation.session_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["confirmed", "doesnt_matter"])
+@pytest.mark.parametrize("delivery", ["offered_only", "unrelated_response"])
+async def test_implicit_answer_requires_attributed_question_delivery(
+    lab, reply, delivery
+):
+    lab.script.by_text[CHOICE] = _choice()
+    await lab.say(CHOICE, deliver=delivery == "unrelated_response")
+    (note,) = lab.seen
+    if delivery == "unrelated_response":
+        lab.conversation.accept_turn(
+            ConversationRole.ASSISTANT, "Do you want a weather forecast?"
+        )
+    before = await lab.plans()
+    answer = "Yes, still deciding." if reply == "confirmed" else "Either is fine."
+    lab.script.answers[answer] = [(reply, "vehicle")]
+    lab.resolver.targets[answer] = "Spiti"
+    await lab.say(answer)
+    assert await lab.plans() == before
+    assert lab.runtime.clarifications.pending(note.session_id) == [note]

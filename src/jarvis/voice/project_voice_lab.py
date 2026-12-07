@@ -20,8 +20,8 @@ from pathlib import Path
 
 # The ONLY tools Gemini can see or call in each lab mode, enforced in code by
 # VoiceRuntimeController (restrict_tools). Hands, desktop/file control,
-# capability acquisition, research, work, vision and canonical-memory tools are
-# all withheld; their internal authority services still run for Hello/SQLCipher.
+# capability acquisition, research, work and vision are withheld. Canonical
+# memory operations are opt-in below; authority services still enforce consent.
 BASELINE_TOOLS = frozenset({"enter_standby"})
 # Project memory's own tools: context, older-history search and forgetting.
 PROJECT_TOOLS = frozenset(
@@ -43,10 +43,29 @@ PERSONAL_READ_TOOLS = frozenset(
 )
 
 
-def lab_tool_allowlist(*, baseline: bool, personal: bool = False) -> frozenset[str]:
+# --personal-learning with --personal-context only: production receipt/status
+# and explicit personal operations. These are the original governed tools:
+# explicit mutations still require current user intent and fresh Windows Hello.
+PERSONAL_LEARNING_TOOLS = frozenset(
+    {"memory_status", "remember_memory", "correct_memory", "forget_memory"}
+)
+
+
+def lab_tool_allowlist(
+    *,
+    baseline: bool,
+    personal: bool = False,
+    learning: bool = False,
+    on_demand_personal: bool = False,
+) -> frozenset[str]:
     if baseline:
         return BASELINE_TOOLS
-    return PROJECT_MEMORY_TOOLS | (PERSONAL_READ_TOOLS if personal else frozenset())
+    allowed = BASELINE_TOOLS if on_demand_personal else PROJECT_MEMORY_TOOLS
+    if personal:
+        allowed |= PERSONAL_READ_TOOLS
+        if learning:
+            allowed |= PERSONAL_LEARNING_TOOLS
+    return allowed
 
 
 def managed_tool_path(source_profile: Path, environ=None) -> Path | None:
@@ -71,7 +90,43 @@ def managed_tool_path(source_profile: Path, environ=None) -> Path | None:
     return candidate
 
 
-def voice_lab_config(config, *, personal: bool = False):
+SPEAKER_EVIDENCE_THRESHOLD = 0.45  # experimental; kept fixed for evaluation
+
+
+def prepare_speaker_evidence(source_profile: Path, lab: Path, environ=None) -> dict:
+    """Use the owner's enrolled voice template in this lab without touching
+    the live store: copy the identity database into the lab (the live file is
+    only read) and point the speaker model at the installed CAM++ file. A
+    missing template or model refuses the run (no download)."""
+    import shutil
+
+    from jarvis.identity.speaker_assets import CAMPP_MODEL_FILENAME
+
+    env = os.environ if environ is None else environ
+    state = Path(source_profile).resolve().parent
+    identity = state / "identity" / "owner_identity.db"
+    model = state / "models" / "speaker" / CAMPP_MODEL_FILENAME
+    if not identity.is_file():
+        raise RuntimeError(f"enrolled owner identity store not found: {identity}")
+    if not model.is_file():
+        raise RuntimeError(f"installed speaker model not found: {model}")
+    copy_dir = Path(lab).resolve() / "identity"
+    copy_dir.mkdir(parents=True, exist_ok=True)
+    copy = copy_dir / "owner_identity.db"
+    if not copy.exists():
+        shutil.copy2(identity, copy)
+    env["JARVIS_IDENTITY_DATA_DIR"] = str(copy_dir)
+    env["JARVIS_SPEAKER_MODEL_PATH"] = str(model)
+    return {"identity_copy": copy, "model": model}
+
+
+def voice_lab_config(
+    config,
+    *,
+    personal: bool = False,
+    speaker_evidence: bool = False,
+    speaker_evidence_observe: bool = False,
+):
     """``personal`` turns on saved personal context as production's
     ``--personal-learning apply`` does (the startup learning session, which
     grants question-bound reads), against this lab's isolated memory only.
@@ -95,7 +150,19 @@ def voice_lab_config(config, *, personal: bool = False):
         chatgpt_plan_enabled=False,
         show_transcript=True,
         vision_enabled=False,
-        speaker_shadow_enabled=False,
+        # --speaker-evidence: the enrolled-speaker score per transcript, with
+        # the R2-D candidates enforced in this lab only (normal Jarvis keeps
+        # them off).
+        # --speaker-evidence-observe: scored and logged per transcript, nothing
+        # enforced and the follow-up window unchanged (measurement runs).
+        speaker_shadow_enabled=speaker_evidence or speaker_evidence_observe,
+        speaker_evidence_enforcement=speaker_evidence,
+        follow_up_window_bounded=speaker_evidence,
+        speaker_owner_min_cosine=(
+            SPEAKER_EVIDENCE_THRESHOLD
+            if speaker_evidence or speaker_evidence_observe
+            else config.speaker_owner_min_cosine
+        ),
         active_speaker_shadow_enabled=False,
         pocket3_native_tracking_enabled=False,
         # Free credential lane only: the isolated lab never spends paid budget.
@@ -138,6 +205,10 @@ async def run_voice_lab(
     qualification: bool = False,
     personal: bool = False,
     learning: bool = False,
+    parallel_input: bool = False,
+    acoustic_evidence: bool = False,
+    on_demand_personal: bool = False,
+    quiet_wake: bool = False,
 ):
     """``learning`` (only with ``personal``) keeps production's automatic
     personal learning on, writing to this lab's memory only.
@@ -164,17 +235,146 @@ async def run_voice_lab(
         raise ValueError("qualification needs project memory and diagnostics")
     if learning and not personal:
         raise ValueError("automatic learning needs saved personal context")
+    if on_demand_personal and (
+        baseline
+        or qualification
+        or not personal
+        or not fast_path
+        or parallel_input
+        or config.ai_provider != "gemini"
+        or not config.memory_enabled
+        or config.personal_context_mode != "apply"
+        or config.personal_learning_mode != "apply"
+        or not config.speaker_shadow_enabled
+        or not config.speaker_evidence_enforcement
+        or not config.follow_up_window_bounded
+        or config.gemini_fallback.enabled
+        or diagnostics is None
+    ):
+        raise ValueError(
+            "On-demand personal needs the restricted diagnostic Gemini "
+            "speaker-evidence lab without project preparation or parallel input"
+        )
+    if quiet_wake and not on_demand_personal:
+        raise ValueError("Quiet wake requires the OnDemandPersonal lab")
+    if acoustic_evidence and not (parallel_input or on_demand_personal):
+        raise ValueError("acoustic evidence requires ParallelInput or OnDemandPersonal")
+    if parallel_input and (
+        baseline
+        or not personal
+        or diagnostics is None
+        or qualification
+        or config.ai_provider != "gemini"
+        or not config.speaker_evidence_enforcement
+        or config.gemini_fallback.enabled
+    ):
+        raise ValueError(
+            "Parallel input needs the restricted diagnostic Gemini speaker-evidence lab"
+        )
+    transcriber = None
+    input_finalizers = set()
+    input_cleanup = set()
+    if parallel_input:
+        import json
+
+        from jarvis.voice.livekit_session import create_free_input_transcriber
+
+        def record_input_usage(record):
+            with (lab / "voice-input-usage.jsonl").open(
+                "a", encoding="utf-8"
+            ) as stream:
+                stream.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def audio_tap(bridge):
+        nonlocal transcriber
+        tap = diagnostics.audio_tap(bridge) if diagnostics is not None else None
+        if not (parallel_input or acoustic_evidence):
+            return tap
+        finalizer = None
+        if parallel_input:
+            if transcriber is None:
+                transcriber = create_free_input_transcriber(config, record_input_usage)
+            from jarvis.voice.parallel_input_finalizer import ParallelInputFinalizer
+
+            finalizer = ParallelInputFinalizer(bridge, transcriber)
+            input_finalizers.add(finalizer)
+
+        evidence_scope = None
+        input_closed = False
+        interrupted_traces = []
+
+        if acoustic_evidence and not parallel_input:
+            # Keep the first two interrupted-reply windows, even when a long
+            # subsequent answer would overwrite the 30 s rolling trace.
+            # Capture only an in-memory snapshot here; seal at wake close.
+            def speech_created(event):
+                def finished(handle):
+                    if (
+                        not input_closed
+                        and evidence_scope is not None
+                        and handle.interrupted
+                        and len(interrupted_traces) < 2
+                    ):
+                        interrupted_traces.append(trace.snapshot())
+
+                event.speech_handle.add_done_callback(finished)
+
+            bridge.livekit_session.on("speech_created", speech_created)
+
+        def close_input():
+            nonlocal input_closed
+            if input_closed:
+                return
+            input_closed = True
+            if trace is not None and evidence_scope is not None:
+                snapshot = trace.finish_scope(evidence_scope)
+                for interrupted in interrupted_traces:
+                    diagnostics.record_acoustic_trace(interrupted)
+                interrupted_traces.clear()
+                if snapshot is not None:
+                    diagnostics.record_acoustic_trace(snapshot)
+            if finalizer is not None:
+                import asyncio
+
+                input_finalizers.discard(finalizer)
+                task = asyncio.create_task(finalizer.aclose())
+                input_cleanup.add(task)
+                task.add_done_callback(input_cleanup.discard)
+
+        bridge.add_close_observer(close_input)
+
+        def observe(frame, observed_at):
+            nonlocal evidence_scope
+            if input_closed:
+                return
+            if trace is not None and evidence_scope is None:
+                # First forwarded conversation frame, not device startup.
+                evidence_scope = trace.start_scope()
+            if tap is not None:
+                tap(frame, observed_at)
+            if finalizer is not None:
+                finalizer.observe_frame(frame, observed_at)
+
+        return observe
+
     # Qualification exposes the normal tool set (Hands, research, canonical
     # memory), as the production flag would; the isolated profile is kept.
     allowlist = (
         None
         if qualification
-        else lab_tool_allowlist(baseline=baseline, personal=personal)
+        else lab_tool_allowlist(
+            baseline=baseline,
+            personal=personal,
+            learning=learning,
+            on_demand_personal=on_demand_personal,
+        )
     )
     meter = VoiceUsageMeter(
         lab / "voice-usage.jsonl",
         mode="baseline"
         if baseline
+        else "on_demand_personal"
+        if on_demand_personal
         else "project_memory"
         if fast_path
         else "project_memory_tool_only",
@@ -185,6 +385,27 @@ async def run_voice_lab(
         meter.attach(session, bridge)
         if diagnostics is not None:
             diagnostics.attach(session, bridge)
+        if quiet_wake:
+            session._jarvis_lab_quiet_wake = True
+        if acoustic_evidence:
+            session._jarvis_record_request_audio = diagnostics.record_request_audio
+        if parallel_input:
+            from jarvis.voice.gemini_input_finality import enable_lab_input_binding
+
+            session._jarvis_integrated_lab = True
+            session._jarvis_record_request_audio = diagnostics.record_request_audio
+
+            def configure_lab_model(model):
+                enable_lab_input_binding(
+                    model,
+                    lambda: getattr(bridge, "_jarvis_request_audio", None),
+                    lambda: bridge.conversation.user_activity_epoch,
+                )
+
+            configure_lab_model(session.llm)
+            handoff = getattr(bridge, "gemini_handoff", None)
+            if handoff is not None:
+                handoff.add_model_configurer(configure_lab_model)
 
     def memory_factory(memory_runtime, capability_runtime):
         return project_memory_factory(
@@ -202,16 +423,45 @@ async def run_voice_lab(
         # only. --personal-learning keeps production's automatic learning.
         **({"automatic_learning": False} if personal and not learning else {}),
         **({} if allowlist is None else {"tool_allowlist": allowlist}),
-        **({} if baseline else {"project_memory_factory": memory_factory}),
+        # This opt-in arm cannot attach a project preload or preparation gate.
+        # Existing personal read/learning authority and private-output checks
+        # remain active. The production project mode was already forced off.
         **(
-            {"session_audio_tap": diagnostics.audio_tap}
-            if diagnostics is not None
+            {}
+            if baseline or on_demand_personal
+            else {"project_memory_factory": memory_factory}
+        ),
+        **(
+            {
+                "session_audio_tap": audio_tap
+                if parallel_input or acoustic_evidence
+                else diagnostics.audio_tap
+            }
+            if diagnostics is not None or parallel_input
             else {}
         ),
     )
+    trace = None
+    if parallel_input:
+        runtime.audio._integrated_lab_output = True
+    if acoustic_evidence:
+        from jarvis.voice.acoustic_probe import ApmTrace
+
+        trace = ApmTrace(max_frames=3000, rolling=True, gated=True)
+        runtime.audio._lab_acoustic_trace = trace
     try:
         await runtime.run()
     finally:
+        if trace is not None:
+            # No shutdown snapshot: standby/failed wake audio is not retained.
+            trace.restore()
+        if transcriber is not None:
+            import asyncio
+
+            await asyncio.gather(*(f.aclose() for f in tuple(input_finalizers)))
+            if input_cleanup:
+                await asyncio.gather(*tuple(input_cleanup), return_exceptions=True)
+            await transcriber.aclose()
         if diagnostics is not None:
             await diagnostics.aclose()
     return runtime
@@ -242,6 +492,18 @@ def main():
     parser.add_argument("--resume-lab", action="store_true")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument(
+        "--on-demand-personal",
+        action="store_true",
+        help="Isolated native voice with authorized personal memory tools but "
+        "no project preload, project tools or parallel transcription.",
+    )
+    parser.add_argument(
+        "--quiet-wake",
+        action="store_true",
+        help="With --on-demand-personal: omit the automatic spoken wake "
+        "acknowledgement to isolate its generation race. Normal speech remains.",
+    )
+    parser.add_argument(
         "--tool-only-memory",
         action="store_true",
         help="Project memory without the session preload: every request calls "
@@ -260,6 +522,19 @@ def main():
         "in this lab (7-day / 5-run retention).",
     )
     parser.add_argument(
+        "--parallel-input",
+        action="store_true",
+        help="Opt-in restricted speaker-evidence lab: one bounded Free Flash-Lite "
+        "transcription per question for exact pending-transcript consensus. No Paid fallback.",
+    )
+    parser.add_argument(
+        "--acoustic-evidence",
+        action="store_true",
+        help="With --parallel-input or --on-demand-personal: seal bounded raw, "
+        "processed and render PCM. Native mode also keeps interruption windows. "
+        "Diagnostic only.",
+    )
+    parser.add_argument(
         "--personal-context",
         action="store_true",
         help="Saved personal context with production's question-bound reads; "
@@ -271,13 +546,55 @@ def main():
         action="store_true",
         help="With --personal-context: keep production's automatic personal "
         "learning on, so facts the owner states are learned into this lab's "
-        "memory (still no memory write tools for the model).",
+        "memory; also expose production memory_status and explicit "
+        "remember/correct/forget tools with their existing consent checks.",
+    )
+    parser.add_argument(
+        "--speaker-evidence",
+        action="store_true",
+        help="With --personal-context: score each transcript against the owner's "
+        "enrolled voice (template copied into the lab) and enforce the R2-D "
+        f"candidates in this lab only: speaker evidence at {SPEAKER_EVIDENCE_THRESHOLD} "
+        "and the bounded follow-up window.",
+    )
+    parser.add_argument(
+        "--speaker-evidence-observe",
+        action="store_true",
+        help="As --speaker-evidence, but nothing is enforced and the follow-up "
+        "window is unchanged: each transcript's speaker score is only logged.",
     )
     args = parser.parse_args()
+    if args.on_demand_personal and (
+        args.baseline
+        or args.qualification
+        or not args.personal_context
+        or not args.speaker_evidence
+        or args.speaker_evidence_observe
+        or not args.record_diagnostics
+        or args.parallel_input
+        or args.tool_only_memory
+    ):
+        parser.error(
+            "--on-demand-personal needs --personal-context, --speaker-evidence "
+            "and --record-diagnostics; no baseline, qualification, project-only "
+            "or parallel input"
+        )
+    if args.quiet_wake and not args.on_demand_personal:
+        parser.error("--quiet-wake needs --on-demand-personal")
+    if args.acoustic_evidence and not (args.parallel_input or args.on_demand_personal):
+        parser.error(
+            "--acoustic-evidence needs --parallel-input or --on-demand-personal"
+        )
     if args.personal_context and args.baseline:
         parser.error("--personal-context needs project memory (no --baseline)")
     if args.personal_learning and not args.personal_context:
         parser.error("--personal-learning needs --personal-context")
+    if args.speaker_evidence and not args.personal_context:
+        parser.error("--speaker-evidence needs --personal-context")
+    if args.speaker_evidence_observe and not args.personal_context:
+        parser.error("--speaker-evidence-observe needs --personal-context")
+    if args.speaker_evidence and args.speaker_evidence_observe:
+        parser.error("choose --speaker-evidence or --speaker-evidence-observe")
     if args.qualification and (args.baseline or not args.record_diagnostics):
         parser.error("--qualification needs project memory and --record-diagnostics")
     if os.name != "nt":
@@ -304,6 +621,18 @@ def main():
     )
     lab = profile.parent
     with project_lab_environment(profile, repo):
+        speaker = None
+        if args.speaker_evidence or args.speaker_evidence_observe:
+            from jarvis.identity.speaker_shadow import (
+                SpeakerShadowRuntimeError,
+                build_default_enrolled_speaker_observer,
+            )
+
+            try:
+                paths = prepare_speaker_evidence(args.profile, lab)
+                speaker = build_default_enrolled_speaker_observer()
+            except (RuntimeError, SpeakerShadowRuntimeError) as exc:
+                parser.error(f"speaker evidence unavailable: {exc}")
         database = require_isolated_memory(lab)
         lock = (lab / "project-memory.lock").open("a+b")
         lock.write(b"0")
@@ -316,12 +645,19 @@ def main():
             parser.error("another lab process owns this lab; close it first")
         try:
             config = voice_lab_config(
-                JarvisConfig.from_environment(), personal=args.personal_context
+                JarvisConfig.from_environment(),
+                personal=args.personal_context,
+                speaker_evidence=args.speaker_evidence,
+                speaker_evidence_observe=args.speaker_evidence_observe,
             )
             configure_logging(config.log_level, jsonl_path=lab / "voice-lab.jsonl")
             require_startup_preflight(config)
             mode = (
-                "BASELINE (project memory off)" if args.baseline else "PROJECT MEMORY"
+                "BASELINE (project memory off)"
+                if args.baseline
+                else "ON-DEMAND PERSONAL (project memory not attached)"
+                if args.on_demand_personal
+                else "PROJECT MEMORY"
             )
             print(f"VOICE LAB {mode}. Isolated memory: {database}")
             if args.qualification:
@@ -335,7 +671,10 @@ def main():
                     + ", ".join(
                         sorted(
                             lab_tool_allowlist(
-                                baseline=args.baseline, personal=args.personal_context
+                                baseline=args.baseline,
+                                personal=args.personal_context,
+                                learning=args.personal_learning,
+                                on_demand_personal=args.on_demand_personal,
                             )
                         )
                     )
@@ -344,7 +683,35 @@ def main():
             print(
                 "Normal wake word, barge-in and Gemini Live. Free lane only; no Paid fallback."
             )
-            if not args.baseline:
+            if speaker is not None:
+                print(
+                    "SPEAKER EVIDENCE (lab only): enrolled owner voice template loaded "
+                    f"({speaker.template.prototype_count} prototypes, model "
+                    f"{speaker.template.model_id}); copy {paths['identity_copy']}. "
+                    f"Threshold {config.speaker_owner_min_cosine:.2f}, enforcement "
+                    + (
+                        "ON"
+                        if config.speaker_evidence_enforcement
+                        else "OFF (observe only)"
+                    )
+                    + ", bounded follow-up window "
+                    + ("ON" if config.follow_up_window_bounded else "OFF")
+                    + ". Each transcript's status is logged as "
+                    "'Speaker evidence | turn_id=...'."
+                )
+            if args.quiet_wake:
+                print(
+                    "QUIET WAKE comparison: no automatic spoken acknowledgement; "
+                    "ask your question normally. Standby and native barge-in are unchanged."
+                )
+            if args.on_demand_personal:
+                print(
+                    "Approve the existing personal learning session in Windows Hello. "
+                    "Project history is not attached; personal reads and any enabled "
+                    "writes retain request-specific speaker and consent checks. "
+                    "This is an isolated comparison, not automatic context routing."
+                )
+            elif not args.baseline:
                 print(
                     "Approve Windows Hello for project history"
                     + (
@@ -377,7 +744,9 @@ def main():
                 from jarvis.voice.voice_diagnostics import VoiceDiagnostics
 
                 diagnostics = VoiceDiagnostics(
-                    lab, protector=WindowsDpapiKeyProtector()
+                    lab,
+                    protector=WindowsDpapiKeyProtector(),
+                    preserve_existing=args.parallel_input or args.on_demand_personal,
                 )
                 print(
                     "DIAGNOSTICS ON: your post-wake microphone audio and per-turn records are "
@@ -395,6 +764,10 @@ def main():
                     qualification=args.qualification,
                     personal=args.personal_context,
                     learning=args.personal_learning,
+                    parallel_input=args.parallel_input,
+                    acoustic_evidence=args.acoustic_evidence,
+                    on_demand_personal=args.on_demand_personal,
+                    quiet_wake=args.quiet_wake,
                 )
             )
             if diagnostics is not None:

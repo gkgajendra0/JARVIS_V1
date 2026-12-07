@@ -5,11 +5,12 @@ alternatives on the model's reading alone (learning_values.normalized_slots,
 LearningPolicy ``meaning_unclear``). This module turns those same structural
 conditions into an open question for the conversation:
 
-- ``unclear``: a proposal the extractor marked uncertain (whole fact), a plan
-  detail marked uncertain, or a lone option (a mention, not a choice);
-- ``confirm_alternatives``: a plan detail proposed as two or more options,
-  whatever certainty the model gave them. They stay pending here, never in
-  storage, until the owner confirms them.
+- ``unclear``: a proposal the extractor marked uncertain (whole fact), an
+  unresolved detail, or a lone option (a mention, not a choice);
+- ``confirm_alternatives``: a detail proposed as two or more options, including
+  a value-less proposal marked uncertain. The question checks the proposed
+  meaning; options stay pending until an owner answer is validated and the
+  canonical update commits. A conflicting uncertain value stays unclear.
 
 Nothing here interprets wording: the conditions are the proposal's own
 structure. Every other skip (duplicates, suppression, unsupported or unsaid
@@ -37,17 +38,20 @@ and leaves the question open.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from .learning_values import SLOT_NAMES
+from jarvis.conversation import ConversationRole, ConversationStatus
+
+from .learning_values import SLOT_NAMES, slot_disposition, slot_options
 
 MAX_OPEN = 4
 UNCLEAR, ALTERNATIVES = "unclear", "confirm_alternatives"
 
 
 def _slot_parts(slot):
-    return [o for o in dict.fromkeys(slot.options or []) if o]
+    return list(slot_options(slot))
 
 
 def unclear_slot_names(slots) -> tuple[str, ...]:
@@ -60,10 +64,7 @@ def unclear_slot_names(slots) -> tuple[str, ...]:
         slot = getattr(slots, name)
         if slot is None:
             continue
-        options = _slot_parts(slot)
-        uncertain = slot.certainty == "uncertain" and (slot.value or options)
-        lone_mention = len(options) == 1 and not slot.value
-        if uncertain or lone_mention:
+        if slot_disposition(slot) == "unclear":
             names.append(name)
     return tuple(names)
 
@@ -79,9 +80,8 @@ def pending_alternatives(candidate) -> dict[str, tuple[str, ...]]:
         slot = getattr(slots, name)
         if slot is None or name in candidate.owner_confirmed:
             continue
-        options = _slot_parts(slot)
-        if len(options) >= 2 and slot.certainty != "uncertain":
-            out[name] = tuple(options)
+        if slot_disposition(slot) == "pending_alternatives":
+            out[name] = slot_options(slot)
     return out
 
 
@@ -91,9 +91,7 @@ def _known(candidate, skip) -> dict[str, str]:
     if slots is not None:
         for name in SLOT_NAMES:
             slot = getattr(slots, name)
-            if slot is None or name in skip or slot.certainty == "uncertain":
-                continue
-            if slot.value and len(_slot_parts(slot)) < 2:
+            if name not in skip and slot_disposition(slot) == "stated":
                 known[name] = slot.value
     return known
 
@@ -228,6 +226,26 @@ def _statement_sentences(text):
 def has_statement(text) -> bool:
     """Whether a turn says anything other than questions."""
     return bool(_statement_sentences(text))
+
+
+def clarification_answer_route(note, answer, current_text):
+    """Route a semantic answer proposal without granting it write authority.
+
+    Confirmation can resolve only a specific alternatives question, a
+    choice requires a specific detail and later value/evidence validation,
+    and an explicit dismissal may close without a write. An affirmative
+    answer to an unclear question establishes no value. Keep it open until
+    an eligible, committed detail settles it or the owner dismisses it.
+    """
+    if not has_statement(current_text):
+        return "unusable", "question_not_answer"
+    if answer == "confirmed" and note.kind == ALTERNATIVES and note.choices:
+        return "confirm", None
+    if answer == "chosen" and note.details:
+        return "choose", None
+    if answer == "doesnt_matter":
+        return "dismiss", None
+    return "unusable", "answer_does_not_resolve_question"
 
 
 def said_now(text, value):
@@ -540,10 +558,7 @@ def stated_details(candidate) -> set[str]:
     return {
         name
         for name in SLOT_NAMES
-        if (slot := getattr(slots, name)) is not None
-        and slot.value
-        and slot.certainty != "uncertain"
-        and len(_slot_parts(slot)) < 2
+        if slot_disposition(getattr(slots, name)) == "stated"
     }
 
 
@@ -557,6 +572,8 @@ class ClarificationBoard:
         self._limit = limit
         self._open: dict[tuple, LearningClarification] = {}
         self._asked: set[tuple] = set()
+        # Question identity -> canonical assistant turn. Dispatch is not delivery.
+        self._delivered: dict[str, str] = {}
 
     def offer(self, note: LearningClarification) -> bool:
         """Open a question unless this fact and detail already have one."""
@@ -576,6 +593,7 @@ class ClarificationBoard:
     def close(self, note) -> None:
         self._open.pop(note.key, None)
         self._asked.discard(note.key)
+        self._delivered.pop(note.question_id, None)
 
     def by_id(self, session_id, question_id):
         return next(
@@ -624,6 +642,93 @@ class ClarificationBoard:
         ]
         self._asked.update(n.key for n in notes)
         return notes
+
+    def record_delivery(self, conversation, notes, assistant_turn) -> tuple[str, ...]:
+        """Record an attributed completed, canonical clarification response.
+
+        The transport establishes completion before calling this method.
+        Exact option/subject surfaces are conservative attribution anchors,
+        not proof of semantic understanding or physical audibility.
+        """
+        turns = conversation.turns
+        if (
+            conversation.status is not ConversationStatus.ACTIVE
+            or not turns
+            or turns[-1] is not assistant_turn
+            or assistant_turn.role is not ConversationRole.ASSISTANT
+            or assistant_turn.interrupted
+        ):
+            return ()
+        owner = next(
+            (t for t in reversed(turns) if t.role is ConversationRole.USER), None
+        )
+        if (
+            owner is None
+            or (owner.user_activity_epoch or 0) != conversation.user_activity_epoch
+        ):
+            return ()
+        pending = self.pending(conversation.session_id)
+        offered = {
+            n.question_id
+            for n in notes
+            if n.session_id == conversation.session_id
+            and n.turn_id == owner.turn_id
+            and self.by_id(n.session_id, n.question_id) is n
+        }
+        delivered = set()
+        for segment in assistant_turn.text.split("?")[:-1]:
+            question = re.split(r"[.!।\n]+", segment)[-1]
+            matches = []
+            for note in pending:
+                anchors = (
+                    tuple(option for _, options in note.choices for option in options)
+                    if note.kind == ALTERNATIVES
+                    else note.owner_words
+                )
+                if anchors and all(_whole(question, word) for word in anchors):
+                    matches.append(note)
+                elif (
+                    note.kind == UNCLEAR
+                    and _whole(question, note.subject)
+                    and any(_whole(question, detail) for detail in note.details)
+                ):
+                    matches.append(note)
+            if len(matches) > 1:
+                matches = [n for n in matches if _whole(question, n.subject)]
+            if len(matches) == 1 and matches[0].question_id in offered:
+                delivered.add(matches[0].question_id)
+        for question_id in delivered:
+            self._delivered[question_id] = assistant_turn.turn_id
+        return tuple(sorted(delivered))
+
+    def answerable_ids(self, conversation, owner_turn) -> tuple[str, ...]:
+        """Snapshot contextual answer eligibility at canonical owner admission.
+
+        An unrelated later assistant response supersedes the question as the
+        reply antecedent. Explicit grounded choices retain their existing
+        validation path; an open note alone cannot authorize yes/dismiss.
+        """
+        turns = conversation.turns
+        if (
+            conversation.status is not ConversationStatus.ACTIVE
+            or not turns
+            or turns[-1] is not owner_turn
+            or owner_turn.role is not ConversationRole.USER
+        ):
+            return ()
+        previous = next(
+            (t for t in reversed(turns[:-1]) if t.role is ConversationRole.ASSISTANT),
+            None,
+        )
+        if previous is None or previous.interrupted:
+            return ()
+        return tuple(
+            sorted(
+                note.question_id
+                for note in self.pending(conversation.session_id)
+                if self._delivered.get(note.question_id) == previous.turn_id
+            )
+        )
 
     def clear(self, session_id=None) -> None:
         for note in list(self._open.values()):

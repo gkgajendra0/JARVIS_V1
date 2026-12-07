@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Callable
 from time import monotonic
 from typing import Any
@@ -40,12 +41,36 @@ from jarvis.voice.personal_context import (
 from jarvis.voice.personal_context_audio import PersonalContextAudioOutput
 from jarvis.voice.research_tools import ResearchAgentTools
 from jarvis.voice.runtime import VoiceRuntimeController, VoiceRuntimeState
+from jarvis.voice.speaker_turn_evidence import (
+    SpeakerTurnEvidenceBook,
+    UnavailableSpeakerEvidence,
+    combine_grouped_speaker_scores,
+)
 from jarvis.voice.work_tools import WorkAgentTools
 from jarvis.work.models import WorkDeliveryKind, WorkState
 from jarvis.work.provider_retry import delivery_retry_delay_seconds, provider_retry_hint
 from jarvis.work.runtime import WorkRuntime
 
 LOGGER = logging.getLogger(__name__)
+
+# A reply Gemini started for user speech whose transcript is not accepted yet.
+# Gemini sends the final input transcript only with turn_complete, which it
+# delays until it estimates client playback of that reply has finished (pinned
+# livekit-plugins-google 1.8.3, _handle_server_content): seconds for a short
+# reply, 20 s or more for a long one (live, 1 Dec 2026: 20.1 s). A reply Jarvis
+# is holding (project repair, private verification) waits for it. The wait ends
+# when Gemini's turn ends (with or without words, input_speech_stopped); this is
+# only the cap for a provider turn that never completes (a stalled connection).
+# Then the wake ends normally and nothing held is released.
+FINAL_INPUT_WAIT_SECONDS = 120.0
+# After held reply work clears, give the released audio this long to start
+# before inactivity may end the wake.
+PENDING_SETTLE_SECONDS = 1.0
+_PENDING_POLL_SECONDS = 0.25
+
+# Bounded follow-up window: time allowed after in-window speech ends for its
+# final transcript (observed 0.9-1.2 s) before the wake may close.
+FOLLOW_UP_TRANSCRIPT_GRACE = 2.5
 
 
 class _SessionToolBundle:
@@ -65,10 +90,14 @@ class _SessionToolBundle:
         personal_context_getter: Callable[[], PersonalContextSession | None]
         | None = None,
         project_turns_getter: Callable[[], Any] | None = None,
+        memory_receipts_getter: Callable[[], Any] | None = None,
+        speaker_evidence_getter: Callable[[], Any] | None = None,
         request_binding_getter: Callable[[], Any] | None = None,
     ) -> None:
         self._project_turns_getter = project_turns_getter or (lambda: None)
+        self._speaker_evidence_getter = speaker_evidence_getter or (lambda: None)
         self._request_binding_getter = request_binding_getter or (lambda: None)
+        self._memory_receipts_getter = memory_receipts_getter or (lambda: None)
         self._vision_tools = vision_tools
         self._conversation_getter = conversation_getter
         self._memory_runtime = memory_runtime
@@ -98,6 +127,8 @@ class _SessionToolBundle:
                     conversation,
                     semantic_query_coordinator=self._memory_query_coordinator,
                     personal_context=personal,
+                    receipts=self._memory_receipts_getter(),
+                    speaker_evidence=self._speaker_evidence_getter(),
                     request_binding=self._request_binding_getter(),
                 ).tools
             )
@@ -118,6 +149,14 @@ class _SessionToolBundle:
         if self._work_runtime is not None:
             tools.extend(WorkAgentTools(self._work_runtime, conversation).tools)
         return tools
+
+
+def _user_turn_text(conversation, turn_id) -> str | None:
+    """Text of an accepted user turn (recent turns first), for echo checks."""
+    for turn in reversed(conversation.turns):
+        if turn.turn_id == turn_id:
+            return turn.text if turn.role is ConversationRole.USER else None
+    return None
 
 
 def personal_speech_finished(personal, project_turns, handle, *, provider) -> None:
@@ -141,6 +180,18 @@ def personal_speech_finished(personal, project_turns, handle, *, provider) -> No
             personal.close()
         return
     personal.response_finished()
+
+
+PRIVATE_RELEASE_WATCH_SECONDS = 10.0
+
+
+async def _note_learning_disclosure(receipts, session_id, delivery):
+    """A learning follow-up names owner facts (a clarification about a plan
+    or item): once delivered it counts as private context."""
+    delivered = await delivery
+    if delivered and receipts is not None:
+        receipts.mark_disclosed(session_id)
+    return delivered
 
 
 class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
@@ -189,6 +240,11 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self._live_session: Any | None = None
         self._personal_context: PersonalContextSession | None = None
         self._personal_learning = None
+        # What memory verifiably did per owner turn (explicit tools and
+        # automatic learning): the basis for every memory confirmation.
+        from jarvis.memory.memory_receipts import MemoryReceipts
+
+        self._memory_receipts = MemoryReceipts()
         self._learning_authority = None
         self._learning_grant = None
         self._learning_start_attempted = False
@@ -282,21 +338,186 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 )
             session, bridge = original_session_factory(config)
             self._live_session = session
-            # Attach the existing consent reply tracker only when learning
-            # can write. Other session behavior remains as in main.
-            settlement = None
-            if self._personal_learning is not None and self._learning_grant is not None:
-                from jarvis.memory.reply_settlement import ReplySettlement
-
-                settlement = ReplySettlement(
-                    speech_feed=True,
-                    activity_epoch=lambda: bridge.conversation.user_activity_epoch,
+            self._short_speech_recovery_pending = False
+            # Speaker evidence per accepted transcript (owner/non-owner/unknown).
+            # Registered before project history and learning observe the turn.
+            evidence = None
+            if (
+                self._speaker_shadow_observer is not None
+                and self._session_purpose == "conversation"
+            ):
+                evidence = SpeakerTurnEvidenceBook(
+                    threshold=config.speaker_owner_min_cosine,
+                    enforce=config.speaker_evidence_enforcement,
+                    follow_up=self._follow_up_listening,
                 )
-                bridge.add_accepted_turn_observer(settlement.observe)
-                bridge.add_close_observer(settlement.close)
+                bridge.add_accepted_turn_observer(evidence.observe_turn)
+                bridge.add_close_observer(evidence.close)
+            self._speaker_evidence = evidence
+            # What private reads and history saving check: the session's book,
+            # or, with enforcement but no scores, one that authorizes nothing.
+            owner_evidence = (
+                evidence
+                if evidence is not None or not config.speaker_evidence_enforcement
+                else UnavailableSpeakerEvidence()
+            )
+            self._owner_evidence = owner_evidence
+            # Per conversation: when the reply to an owner turn is over, and
+            # which owner turn a tool chain acts for (request binding).
+            from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+
+            from jarvis.memory.reply_settlement import ReplySettlement
+
+            settlement = ReplySettlement(
+                speech_feed=True,
+                activity_epoch=lambda: bridge.conversation.user_activity_epoch,
+                speech_owner=lambda: _SpeechHandleContextVar.get(None),
+            )
             self._reply_settlement = settlement
+            bridge.add_accepted_turn_observer(settlement.observe)
+            bridge.add_close_observer(settlement.close)
+            awaiting_input: dict[int, float] = {}
+            self._awaiting_input = awaiting_input
+            self._outside_window_epochs = set()
+            self._pending_cleared_at = None
+
+            def transcribed_activity():
+                # A late transcript belongs to the request Gemini answered
+                # first, not to speech that began while it was delayed.
+                book = getattr(self, "_request_audio", None)
+                return book.next_answered() if book is not None else None
+
+            bridge.user_turn_activity = transcribed_activity
+
+            def final_input_arrived(turn):
+                if turn.role is not ConversationRole.USER:
+                    return
+                epoch = getattr(turn, "user_activity_epoch", None)
+                book = getattr(self, "_request_audio", None)
+                pending = (
+                    set(book.pending_epochs())
+                    if book is not None and book.frozen
+                    else None
+                )
+                for waiting in list(awaiting_input):
+                    if (
+                        pending is None
+                        and (epoch is None or waiting <= epoch)
+                        or pending is not None
+                        and (waiting == epoch or waiting not in pending)
+                    ):
+                        awaiting_input.pop(waiting, None)
+
+            def rearm_after_held_reply(turn):
+                # The final transcript is in. The base runtime stops the timer
+                # for an accepted user item; if the reply to it is not heard
+                # (withheld, or it played before the transcript arrived), the
+                # wake must still end on inactivity once held work is over.
+                if turn.role is not ConversationRole.USER:
+                    return
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+
+                def check():
+                    if self._live_session is not session or self._standby_requested:
+                        return
+                    if self._reply_pending():
+                        self._pending_seen = True  # settle before expiry
+                        loop.call_later(_PENDING_POLL_SECONDS, check)
+                        return
+                    if self._agent_state == "listening" and not self._user_is_speaking:
+                        self._arm_timeout(config.follow_up_timeout_seconds)
+
+                loop.call_later(PENDING_SETTLE_SECONDS, check)
+
+            bridge.add_accepted_turn_observer(final_input_arrived)
+            bridge.add_accepted_turn_observer(rearm_after_held_reply)
+
+            attached_turn_end = weakref.WeakSet()
+
+            def provider_turn_complete(_event=None):
+                identity = None
+                # Gemini's turn is over (the pinned plugin emits
+                # input_speech_stopped from _mark_current_generation_done, on
+                # turn_complete); the final transcript, if Gemini heard words,
+                # follows at once. With none (noise answered), nothing more
+                # will come: stop waiting for it after a short grace.
+                book = getattr(self, "_request_audio", None)
+                if book is not None and book.frozen:
+                    try:
+                        native = session.current_agent.realtime_llm_session
+                        for _ in range(4):
+                            inner = getattr(native, "inner", None)
+                            if inner is None:
+                                break
+                            native = inner
+                        generation = getattr(native, "_current_generation", None)
+                        identity = getattr(generation, "input_id", None)
+                    except Exception:  # noqa: BLE001 - no identity: never retire another request
+                        identity = None
+                    completed = book.turn_complete(input_id=identity)
+                else:
+                    completed = (
+                        book.turn_complete()
+                        if book is not None
+                        else (
+                            (next(iter(awaiting_input)), None)
+                            if awaiting_input
+                            else None
+                        )
+                    )
+                if completed is None:
+                    return
+                epoch, token = completed
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+
+                def expire():
+                    # The final input, if any, was delivered synchronously by
+                    # the pinned provider after its turn-end event. Never let
+                    # this delayed cleanup touch a later request or wake.
+                    if self._live_session is not session:
+                        return
+                    if (
+                        book is not None
+                        and book.frozen
+                        and bridge.has_deferred_lab_input(identity)
+                    ):
+                        return  # the existing follow-up grace owns this final
+                    if book is None or book.drop_completed(epoch, token):
+                        awaiting_input.pop(epoch, None)
+
+                loop.call_later(PENDING_SETTLE_SECONDS, expire)
+
+            def attach_turn_end(_event=None):
+                # The realtime session exists once the agent runs, and a model
+                # handoff replaces it mid-wake: attach to each one once.
+                try:
+                    rt = session.current_agent.realtime_llm_session
+                except Exception:  # noqa: BLE001 - not running yet
+                    return
+                if rt is None or rt in attached_turn_end:
+                    return
+                attached_turn_end.add(rt)
+                rt.on("input_speech_stopped", provider_turn_complete)
+
+            session.on("agent_state_changed", attach_turn_end)
+            session.on("speech_created", attach_turn_end)
+            bridge.add_close_observer(awaiting_input.clear)
+            self._window_deadline = None
+            self._window_activity_admission = {}
+            self._window_grace_until = 0.0
+            self._window_speech = False
+            self._last_user_in_window = True
+            self._last_user_turn_id = None
             if voice_session_observer is not None:
                 voice_session_observer(session, bridge)
+            if getattr(session, "_jarvis_integrated_lab", False):
+                bridge.lab_input_grace = FOLLOW_UP_TRANSCRIPT_GRACE
             # Only owner conversation sessions use project memory. System
             # sessions (startup/status/work-delivery speech, update approval)
             # never save turns to, or receive context from, project history.
@@ -320,6 +541,12 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         self._active_end.set()
 
                 project_turns.bind_retire(retire_after_forget)
+                bind_evidence = getattr(project_turns, "bind_speaker_evidence", None)
+                if callable(bind_evidence):
+                    bind_evidence(owner_evidence)
+                bind_binding = getattr(project_turns, "bind_request_binding", None)
+                if callable(bind_binding):
+                    bind_binding(settlement)
                 # A reply Gemini transcribed but never voiced is replayed once
                 # through scripted TTS, only if this gate approves it.
                 recovery = getattr(bridge, "silent_audio_recovery", None)
@@ -344,6 +571,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         project_turns.observe_transport_switch,
                     )
                 self._project_turns = project_turns
+                project_turns.final_input_deadline = self._final_input_deadline
                 bridge.add_accepted_turn_observer(project_turns.observe_turn)
                 bridge.add_close_observer(project_turns.close)
                 # Current project's recent history, once per wake session.
@@ -366,7 +594,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         if personal.retirement_reason in {
                             "response_completed",
                             "user_activity",
-                        }:
+                        } and self._follow_up_earned(config):
                             self._follow_up_requested_after = monotonic()
                         LOGGER.info(
                             "Personal context session retired | reason=%s",
@@ -405,6 +633,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         else None
                     ),
                     topic_continuity=continuity,
+                    speaker_evidence=owner_evidence,
+                    request_binding=settlement,
                 )
                 self._personal_context = personal
                 if project_turns is not None:
@@ -418,16 +648,49 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             else:
                 personal = None
                 self._personal_context = None
-            if self._personal_learning is not None and self._learning_grant is not None:
+            # Any session purpose: a session without speaker scores (system
+            # sessions have none) never learns while enforcement is on.
+            learning_blocked = config.speaker_evidence_enforcement and evidence is None
+            if (
+                learning_blocked
+                and self._personal_learning is not None
+                and self._session_purpose == "conversation"
+            ):
+                # Fail closed: enforcement asked for owner-only learning but no
+                # speaker scores are available, so nothing is learned.
+                LOGGER.warning(
+                    "Automatic memory paused | reason=speaker_evidence_unavailable | "
+                    "speaker enforcement is on but the enrolled-speaker model or "
+                    "template is not loaded; explicit memory tools still work"
+                )
+            if (
+                self._personal_learning is not None
+                and self._learning_grant is not None
+                and not learning_blocked
+            ):
                 bridge.add_accepted_turn_observer(
                     self._personal_learning.bind(
                         bridge.conversation,
                         self._learning_grant,
+                        speaker_evidence=evidence,
                         reply_settlement=settlement,
                     )
                 )
                 if self._session_purpose == "conversation":
                     self._attach_learning_follow_up(session, bridge)
+            if (
+                self._memory_runtime is not None
+                and self._session_purpose == "conversation"
+            ):
+                # With or without automatic learning: explicit memory tools
+                # record their results too.
+                self._attach_memory_claim_check(session, bridge)
+            if owner_evidence is not None and owner_evidence.enforcing:
+                self._attach_private_disclosure_guard(session, bridge, owner_evidence)
+                self._attach_private_output_gate(
+                    session, bridge, owner_evidence, settlement
+                )
+            bridge.add_accepted_turn_observer(self._note_window_turn)
             # Explicit opt-in only. No model dispatch, memory persistence, or
             # model-visible release without a separately provided, trusted gate.
             # The bridge closes and invalidates this state on session retirement.
@@ -495,17 +758,47 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 )
                 if self._standby_requested:
                     return
+                if event.new_state == "speaking":
+                    self._speaking_epoch = bridge.conversation.user_activity_epoch
                 if event.new_state in {"thinking", "speaking"}:
                     self._cancel_timeout()
                     return
                 if event.new_state != "listening":
                     return
+                project = getattr(self, "_project_turns", None)
+                pending_repair = getattr(project, "reply_pending", None)
+                if event.old_state == "speaking" and not (
+                    callable(pending_repair) and pending_repair()
+                ):
+                    # A reply was heard: nothing is held for the transcript of
+                    # the speech it answered, so a final input that never comes
+                    # does not keep the wake open. A newer request (speech that
+                    # began while it played) is still awaited.
+                    # A context-withheld reply can also reach this state when
+                    # LiveKit cancels its interrupted handle. Its unfinished
+                    # request still belongs to the bounded repair wait.
+                    heard = getattr(self, "_speaking_epoch", None)
+                    for epoch in [
+                        e
+                        for e in self._awaiting_input
+                        if heard is not None and e <= heard
+                    ]:
+                        self._awaiting_input.pop(epoch, None)
 
                 self._session_ready_for_inactivity = True
                 has_user_turn = any(
                     turn.role is ConversationRole.USER
                     for turn in bridge.conversation.turns
                 )
+                if config.follow_up_window_bounded and self._window_reopens():
+                    # Session ready, or Jarvis finished replying to speech that
+                    # began inside the window: a fresh full window.
+                    self._window_deadline = asyncio.get_running_loop().time() + (
+                        config.follow_up_timeout_seconds
+                        if has_user_turn or self._follow_up_listening
+                        else config.initial_request_timeout_seconds
+                    )
+                    self._window_grace_until = 0.0
                 self._arm_timeout(
                     config.follow_up_timeout_seconds
                     if has_user_turn or self._follow_up_listening
@@ -521,14 +814,44 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     event.new_state,
                 )
                 if event.new_state == "speaking":
+                    admitted = not self._window_closed() or (
+                        self._agent_state == "speaking" and self._window_reopens()
+                    )
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
+                        epoch = bridge.conversation.user_activity_epoch
+                        self._window_activity_admission[epoch] = admitted
+                        while len(self._window_activity_admission) > 256:
+                            self._window_activity_admission.pop(
+                                next(iter(self._window_activity_admission))
+                            )
+                        book = getattr(self, "_request_audio", None)
+                        if book is not None:
+                            # Speech after Gemini began answering is a new
+                            # request: it ends the kept audio of older ones.
+                            book.onset(bridge.conversation.user_activity_epoch)
+                            if book.frozen:
+                                bridge.flush_lab_input()
                         if personal is not None:
                             personal.observe_activity()
                         if project_turns is not None:
                             project_turns.observe_activity()
                     self._user_is_speaking = True
                     sync_interactive_brain_gate()
+                    if config.follow_up_window_bounded and not admitted:
+                        # Started after the window closed: it does not hold the
+                        # wake open (TV/background, or speech the owner can
+                        # repeat after the wake word).
+                        LOGGER.info(
+                            "Speech began after the follow-up window closed; "
+                            "it does not hold the wake open"
+                        )
+                        outside = self._outside_window_epochs
+                        outside.add(bridge.conversation.user_activity_epoch)
+                        while len(outside) > 64:
+                            outside.discard(min(outside))
+                        return
+                    self._window_speech = True
                     self._cancel_timeout()
                     return
                 if event.new_state != "listening":
@@ -536,6 +859,18 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
                 self._user_is_speaking = False
                 sync_interactive_brain_gate()
+                book = getattr(self, "_request_audio", None)
+                if book is not None:
+                    book.speech_ended()
+                    if book.frozen:
+                        bridge.flush_lab_input()
+                if config.follow_up_window_bounded and self._window_speech:
+                    # Speech that began inside the window may end after it:
+                    # leave time for its final transcript to arrive.
+                    self._window_speech = False
+                    self._window_grace_until = (
+                        asyncio.get_running_loop().time() + FOLLOW_UP_TRANSCRIPT_GRACE
+                    )
                 if not self._session_ready_for_inactivity:
                     return
                 has_user_turn = any(
@@ -565,20 +900,36 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         work_runtime.set_interactive_brain_active(False)
 
             def track_speech(event):
-                if settlement is not None:
-                    settlement.speech_started()
-                elif personal is None:
-                    return
+                provider_initiated = not getattr(event, "user_initiated", True)
+                input_id = None
+                if provider_initiated:
+                    # Pinned native adapter creates the input ID before
+                    # speech_created and publishes it on its final transcript.
+                    try:
+                        native = session.current_agent.realtime_llm_session
+                        for _ in range(4):
+                            inner = getattr(native, "inner", None)
+                            if inner is None:
+                                break
+                            native = inner
+                        generation = getattr(native, "_current_generation", None)
+                        input_id = getattr(generation, "input_id", None)
+                    except Exception:  # noqa: BLE001 - unsupported transport
+                        input_id = None
+                settlement.speech_started(
+                    handle=event.speech_handle, provider_input_id=input_id
+                )
+                if provider_initiated:
+                    self._provider_reply_started(bridge.conversation, settlement)
 
                 def finished(handle):
-                    if settlement is not None:
-                        settlement.speech_finished(
-                            tool_call=any(
-                                isinstance(item, FunctionCall)
-                                for item in handle.chat_items
-                            ),
-                            interrupted=bool(handle.interrupted),
-                        )
+                    settlement.speech_finished(
+                        tool_call=any(
+                            isinstance(item, FunctionCall) for item in handle.chat_items
+                        ),
+                        interrupted=bool(handle.interrupted),
+                        handle=handle,
+                    )
                     if personal is None or self._live_session is not session:
                         return
                     personal_speech_finished(
@@ -587,10 +938,11 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
                 event.speech_handle.add_done_callback(finished)
 
-            if settlement is not None:
-                session.on(
-                    "function_tools_executed", lambda _event: settlement.tool_started()
-                )
+            session.on(
+                "function_tools_executed",
+                lambda _event: settlement.tool_started(existing_only=True),
+            )
+
             session.on("agent_state_changed", track_agent_state)
             session.on("user_state_changed", track_user_activity)
             session.on("close", clear_live_session)
@@ -599,7 +951,22 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
 
         super().__init__(*args, session_factory=capture_session, **kwargs)
         self._speaker_shadow_observer = speaker_shadow_observer
+        self._speaker_evidence: SpeakerTurnEvidenceBook | None = None
+        self._owner_evidence = None
+        self._awaiting_input: dict[int, float] = {}
+        self._outside_window_epochs: set[int] = set()
+        self._pending_seen = False
+        self._pending_cleared_at: float | None = None
+        self._speaking_epoch: int | None = None
         self._reply_settlement = None
+        self.private_wakes_ended = 0
+        self._private_output_gate = None
+        self._window_deadline: float | None = None
+        self._window_activity_admission: dict[int, bool] = {}
+        self._window_grace_until = 0.0
+        self._window_speech = False
+        self._last_user_in_window = True
+        self._last_user_turn_id: str | None = None
         self._memory_runtime = memory_runtime
         if memory_query_coordinator is not None and memory_runtime is None:
             raise ValueError(
@@ -627,7 +994,9 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 capability_runtime=capability_runtime,
                 work_runtime=work_runtime,
                 personal_context_getter=lambda: self._personal_context,
+                memory_receipts_getter=lambda: self._memory_receipts,
                 project_turns_getter=lambda: self._project_turns,
+                speaker_evidence_getter=lambda: self._owner_evidence,
                 request_binding_getter=lambda: self._reply_settlement,
             )
 
@@ -1006,6 +1375,152 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 except TimeoutError:
                     pass
 
+    def _window_closed(self) -> bool:
+        """New speech may start only before the deadline. The transcript grace
+        after in-window speech never admits new speech."""
+        deadline = self._window_deadline
+        return deadline is not None and asyncio.get_running_loop().time() >= deadline
+
+    def _transcript_in_window(self) -> bool:
+        deadline = self._window_deadline
+        if deadline is None or self._window_speech:
+            return True
+        return asyncio.get_running_loop().time() < max(
+            deadline, self._window_grace_until
+        )
+
+    def _note_window_turn(self, turn) -> None:
+        """Accepted-turn observer (bounded window): was this turn's speech
+        begun inside the window (or in its transcript grace)?"""
+        if turn.role is not ConversationRole.USER:
+            return
+        self._last_user_turn_id = turn.turn_id
+        admission = getattr(self, "_window_activity_admission", None) or {}
+        epoch = getattr(turn, "user_activity_epoch", None)
+        self._last_user_in_window = (
+            admission.get(epoch, False)
+            if admission and epoch is not None
+            else self._transcript_in_window()
+        )
+        if epoch in admission:
+            # One onset admits its canonical request, never a later unrelated
+            # transcript for which local VAD supplied no new activity.
+            admission[epoch] = False
+        if self.config.follow_up_window_bounded and not self._last_user_in_window:
+            # The runtime cancels the timer when a user item arrives; for
+            # speech begun after the window closed, re-arm it right after so
+            # the wake still ends if Jarvis stays silent.
+            asyncio.get_running_loop().call_soon(
+                self._arm_timeout, self.config.follow_up_timeout_seconds
+            )
+
+    def _latest_turn_withheld(self) -> bool:
+        evidence = self._speaker_evidence
+        turn_id = self._last_user_turn_id
+        if evidence is None or turn_id is None:
+            return False
+        return evidence.withholds(evidence.current(turn_id))
+
+    def _window_reopens(self) -> bool:
+        """A fresh window at session start, or after a reply to a turn whose
+        speech began inside the window and was not withheld as non-owner."""
+        if self._window_deadline is None:
+            return True
+        return self._last_user_in_window and not self._latest_turn_withheld()
+
+    def _follow_up_earned(self, config: JarvisConfig) -> bool:
+        if config.speaker_evidence_enforcement and self._latest_turn_withheld():
+            LOGGER.info(
+                "Follow-up listening not offered: the answered turn was not the owner's"
+            )
+            return False
+        if config.follow_up_window_bounded and not self._last_user_in_window:
+            LOGGER.info(
+                "Follow-up listening not offered: the answered speech began after "
+                "the follow-up window closed"
+            )
+            return False
+        return True
+
+    # --- reply work that is not inactivity ----------------------------------
+
+    def _provider_reply_started(self, conversation, settlement) -> None:
+        """Gemini started a reply on its own (to user speech, or after a tool).
+
+        If its activity has no accepted transcript yet, the final input is
+        still coming (with turn_complete): record a bounded wait.
+        """
+        epoch = conversation.user_activity_epoch
+        if not epoch:
+            return
+        book = getattr(self, "_request_audio", None)
+        # A late transcript of an earlier request is stamped with the activity
+        # current when it was accepted, so speech kept as not yet answered
+        # (it began after Gemini answered the earlier request) is still a new
+        # request even when this epoch already has an accepted turn.
+        unanswered = book is not None and book.unanswered(epoch)
+        if book is not None and book.frozen and epoch not in book.pending_epochs():
+            return
+        if settlement.current_request(epoch) is not None and not unanswered:
+            return
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            return
+        if book is not None:
+            # Keep this request's own audio until its transcript is accepted;
+            # verification then scores exactly it (nothing is scored now).
+            book.open(epoch)
+        if epoch in self._outside_window_epochs:
+            return  # speech after the bounded window closed never holds it open
+        self._awaiting_input.setdefault(epoch, now + FINAL_INPUT_WAIT_SECONDS)
+
+    def _final_input_deadline(self, epoch) -> float | None:
+        awaiting = getattr(self, "_awaiting_input", None) or {}
+        deadline = awaiting.get(epoch)
+        if deadline is None:
+            return None
+        if asyncio.get_running_loop().time() >= deadline:
+            awaiting.pop(epoch, None)
+            return None
+        return deadline
+
+    def _reply_pending(self) -> bool:
+        """Jarvis is holding legitimate reply work, each part bounded by its
+        own deadline: the provider's final transcript of a started reply
+        (FINAL_INPUT_WAIT_SECONDS), a project repair (its waits and watchdog),
+        or a private verdict for an accepted request (the evidence wait)."""
+        if any(
+            self._final_input_deadline(e) is not None
+            for e in list(getattr(self, "_awaiting_input", None) or {})
+        ):
+            return True
+        book = getattr(self, "_request_audio", None)
+        if book is not None and book.awaiting_reply():
+            return True  # speech Gemini queued behind the turn it answered
+        project = getattr(self, "_project_turns", None)
+        pending = getattr(project, "reply_pending", None)
+        if callable(pending) and pending():
+            return True
+        gate = getattr(self, "_private_output_gate", None)
+        session = getattr(self, "_live_session", None)
+        gate = getattr(session, "_jarvis_private_output_gate", None) or gate
+        verdict = getattr(gate, "verdict_pending", None)
+        return bool(callable(verdict) and verdict())
+
+    def _pending_defers_expiry(self) -> bool:
+        """True while reply work is pending or has only just cleared."""
+        loop = asyncio.get_running_loop()
+        if self._reply_pending():
+            self._pending_cleared_at = None
+            self._pending_seen = True
+            return True
+        if getattr(self, "_pending_seen", False):
+            self._pending_seen = False
+            self._pending_cleared_at = loop.time()
+        cleared = getattr(self, "_pending_cleared_at", None)
+        return cleared is not None and loop.time() - cleared < PENDING_SETTLE_SECONDS
+
     def _arm_timeout(self, seconds: float) -> None:
         """Arm inactivity shutdown only after startup and only while user is silent."""
 
@@ -1013,10 +1528,17 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             super()._arm_timeout(seconds)
             return
 
+        config = getattr(self, "config", None)
+        bounded = bool(config is not None and config.follow_up_window_bounded)
+        holding_speech = (
+            getattr(self, "_window_speech", False)
+            if bounded
+            else self._user_is_speaking
+        )
         if (
             not self._session_ready_for_inactivity
             or self._agent_state in {"thinking", "speaking"}
-            or self._user_is_speaking
+            or holding_speech
             or (self._personal_context is not None and self._personal_context.busy)
         ):
             self._cancel_timeout()
@@ -1026,14 +1548,28 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         active_end = self._active_end
         if active_end is None:
             return
+        if bounded and getattr(self, "_window_deadline", None) is not None:
+            # Measured from when the window opened, not from the latest noise.
+            now = asyncio.get_running_loop().time()
+            seconds = max(
+                self._window_deadline - now, self._window_grace_until - now, 0.0
+            )
 
         def expire_inactivity() -> None:
+            holding = self._window_speech if bounded else self._user_is_speaking
             if (
                 self._active_end is not active_end
-                or self._user_is_speaking
+                or holding
                 or self._agent_state in {"thinking", "speaking"}
                 or (self._personal_context is not None and self._personal_context.busy)
             ):
+                return
+            if self._pending_defers_expiry():
+                # A reply is being held, repaired or verified: not inactivity.
+                # Each part has its own bound, after which this expires.
+                self._timeout_handle = asyncio.get_running_loop().call_later(
+                    _PENDING_POLL_SECONDS, expire_inactivity
+                )
                 return
             pending = getattr(self._project_turns, "approval_pending_seconds", None)
             remaining = pending() if callable(pending) else 0.0
@@ -1113,6 +1649,29 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 and bridge.conversation.status is ConversationStatus.ACTIVE
             )
 
+        def mark_disclosed():
+            receipts = getattr(self, "_memory_receipts", None)
+            if receipts is not None:
+                # Context update may dispatch before its await returns.
+                receipts.mark_disclosed(bridge.conversation.session_id)
+
+        def completed(notes, speech):
+            # The pinned SDK adds forwarded assistant messages to this handle
+            # after playout. Bind to the exact canonical bridge item.
+            turns = bridge.conversation.turns
+            if not turns:
+                return
+            assistant = turns[-1]
+            if any(
+                getattr(item, "role", None) == "assistant"
+                and not item.interrupted
+                and item.id == assistant.external_item_id
+                for item in speech.chat_items
+            ):
+                learning.clarifications.record_delivery(
+                    bridge.conversation, notes, assistant
+                )
+
         follow_up = LearningFollowUp(
             learning.clarifications,
             bridge.conversation,
@@ -1121,6 +1680,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 notes,
                 register=bridge.register_restored_context,
                 is_current=is_current,
+                on_completed=completed,
+                on_dispatch=mark_disclosed,
             ),
             idle=idle,
         )
@@ -1130,6 +1691,235 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             if learning.clarification_observer == follow_up.offer:
                 learning.clarification_observer = None
             asyncio.ensure_future(follow_up.close())
+
+        bridge.add_close_observer(detach)
+
+    def _private_context_released(self, session_id) -> bool:
+        """Owner-private context is in this wake's live model context: saved
+        project history (preload or tool results), released personal facts,
+        or a memory receipt naming owner facts."""
+        project = self._project_turns
+        personal = self._personal_context
+        receipts = self._memory_receipts
+        return bool(
+            (project is not None and getattr(project, "private_released", False))
+            or (personal is not None and getattr(personal, "protected", False))
+            or (receipts is not None and receipts.disclosed(session_id))
+        )
+
+    def _interrupt_private_audio(self, session) -> None:
+        output = getattr(self.audio, "output", None)
+        if output is not None:
+            try:
+                output.clear_buffer()
+            except Exception as exc:  # noqa: BLE001 - still interrupt and close
+                LOGGER.warning(
+                    "Private audio clear failed | error=%s", type(exc).__name__
+                )
+        try:
+            interrupted = session.interrupt()
+            if asyncio.isfuture(interrupted) or asyncio.iscoroutine(interrupted):
+                asyncio.ensure_future(interrupted)
+        except Exception as exc:  # noqa: BLE001 - buffer was already cleared
+            LOGGER.warning(
+                "Private audio interrupt failed | error=%s", type(exc).__name__
+            )
+
+    def _end_private_wake(self, session, reason, turn_id=None) -> None:
+        """Stop all further speech in this wake and close it (its model
+        context with it)."""
+        if self._live_session is not session:
+            return
+        already = getattr(session, "_jarvis_private_wake_closing", False)
+        session._jarvis_private_wake_closing = True
+        if already:
+            return
+        book = getattr(self, "_speaker_evidence", None)
+        evidence = (
+            book.current(turn_id) if book is not None and turn_id is not None else None
+        )
+        if (
+            evidence is not None
+            and str(evidence.status) == "unknown"
+            and evidence.reason == "speaker_segment_too_short"
+            and turn_id == getattr(self, "_last_user_turn_id", None)
+        ):
+            self._short_speech_recovery_pending = True
+        LOGGER.warning("Private wake ended | reason=%s | turn_id=%s", reason, turn_id)
+        self._interrupt_private_audio(session)
+        if self._active_end is not None:
+            self.private_wakes_ended += 1
+            self._active_end.set()
+
+    async def _recover_short_voice_request(self) -> bool:
+        pending = getattr(self, "_short_speech_recovery_pending", False)
+        self._short_speech_recovery_pending = False
+        if (
+            not pending
+            or self._shutdown.is_set()
+            or self._standby_requested
+            or self._live_session is not None
+        ):
+            return False
+        # Old model/context is closed. Keep only a time boundary, never the
+        # unverified question, owner verdict or an operation to replay.
+        boundary = asyncio.get_running_loop().time()
+        try:
+            await self._speak_ephemeral_realtime_message(
+                self.audio.output,
+                instructions=(
+                    "Say only this brief verification notice: 'I could not verify "
+                    "your voice from that short request. Please repeat your question "
+                    "in a full sentence.' Do not answer a question or mention facts."
+                ),
+                label="short voice verification retry",
+            )
+        except Exception as exc:  # noqa: BLE001 - no private fallback on notice failure
+            LOGGER.warning(
+                "Short voice retry unavailable | error=%s", type(exc).__name__
+            )
+            return False
+        if self._shutdown.is_set() or self._standby_requested:
+            return False
+        self._follow_up_requested_after = boundary
+        LOGGER.info(
+            "Short voice verification retry | fresh_context=True | original_request_replayed=False"
+        )
+        return True
+
+    def _attach_private_output_gate(self, session, bridge, evidence, settlement):
+        """Hold every reply's audio and transcript at the output boundary until
+        its exact request is verified as the owner, once private context is in
+        this session (jarvis.voice.private_output_gate)."""
+        from jarvis.voice.private_output_gate import (
+            PrivateOutputGate,
+            register_output_gate,
+            unregister_output_gate,
+        )
+
+        session_id = bridge.conversation.session_id
+        gate = PrivateOutputGate(
+            evidence=evidence,
+            settlement=settlement,
+            transcript_wait=FINAL_INPUT_WAIT_SECONDS,
+            released=lambda: self._private_context_released(session_id),
+            on_denied=lambda turn_id: self._end_private_wake(
+                session, "speaker_not_verified", turn_id
+            ),
+            closing=lambda: bool(
+                getattr(session, "_jarvis_private_wake_closing", False)
+            ),
+            turn_text=lambda turn_id: _user_turn_text(bridge.conversation, turn_id),
+        )
+        self._private_output_gate = gate
+        register_output_gate(session, gate)
+        bridge.add_close_observer(gate.close)
+        bridge.add_close_observer(lambda: unregister_output_gate(session, gate))
+
+    def _attach_private_disclosure_guard(self, session, bridge, evidence):
+        """Owner decision 2026-11-28: once private context is in the live model
+        context, a request that cannot be positively verified as the owner
+        (non-owner, unknown/too short, evidence timeout, a barge-in by someone
+        else) ends and clears the wake: speech in flight is interrupted and the
+        session, with its model context, is closed. Private context is given
+        again only after fresh owner verification in a new wake (preload and
+        every read check it). A wake that released nothing private is not
+        affected, so ordinary conversation continues."""
+        session_id = bridge.conversation.session_id
+        tasks: set[asyncio.Task] = set()
+
+        def latest_user_turn_id():
+            return next(
+                (
+                    t.turn_id
+                    for t in reversed(bridge.conversation.turns)
+                    if t.role is ConversationRole.USER
+                ),
+                None,
+            )
+
+        async def verify(turn):
+            if await evidence.owner_verified(turn.turn_id):
+                return
+            # The assistant's own words picked up by the microphone are not a
+            # request (decided after the evidence wait, so the output transcript
+            # has caught up). A reply that answers them is still held and
+            # verified at the output gate.
+            gate = getattr(session, "_jarvis_private_output_gate", None)
+            if gate is not None and gate.is_echo(turn.turn_id):
+                return
+            # Private context may still be arriving (a preload or a tool read
+            # in flight): keep watching while this unverified turn is the
+            # latest request.
+            deadline = monotonic() + PRIVATE_RELEASE_WATCH_SECONDS
+            while not self._private_context_released(session_id):
+                if (
+                    self._live_session is not session
+                    or latest_user_turn_id() != turn.turn_id
+                    or monotonic() >= deadline
+                ):
+                    return
+                await asyncio.sleep(0.25)
+            current = evidence.current(turn.turn_id)
+            self._end_private_wake(
+                session,
+                "speaker_not_verified:"
+                + str(getattr(getattr(current, "status", None), "value", "unknown")),
+                turn.turn_id,
+            )
+
+        def observe(turn):
+            if turn.role is not ConversationRole.USER:
+                return
+            task = asyncio.get_running_loop().create_task(
+                verify(turn), name="jarvis-private-disclosure-guard"
+            )
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+        def close():
+            for task in tuple(tasks):
+                task.cancel()
+
+        bridge.add_accepted_turn_observer(observe)
+        bridge.add_close_observer(close)
+
+    def _attach_memory_claim_check(self, session, bridge):
+        """Correct a finished reply that claimed a memory change the record of
+        that owner turn does not show (jarvis.voice.memory_claims)."""
+        from jarvis.voice.memory_claims import (
+            MemoryClaimCheck,
+            inject_correction,
+            register_stream_gate,
+            unregister_stream_gate,
+        )
+
+        def idle():
+            return (
+                self._live_session is session
+                and not self._user_is_speaking
+                and self._agent_state in {"listening", "idle"}
+                and bridge.conversation.status is ConversationStatus.ACTIVE
+            )
+
+        check = MemoryClaimCheck(
+            self._memory_receipts,
+            bridge.conversation,
+            lambda owner_words, say: inject_correction(
+                session,
+                owner_words,
+                say,
+                register=bridge.register_restored_context,
+            ),
+            idle=idle,
+        )
+        bridge.add_accepted_turn_observer(check.observe)
+        register_stream_gate(session, check.stream_gate)
+
+        def detach():
+            unregister_stream_gate(session, check.stream_gate)
+            self._memory_receipts.drop_issued(bridge.conversation.session_id)
+            asyncio.ensure_future(check.close())
 
         bridge.add_close_observer(detach)
 
@@ -1225,6 +2015,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     diagnostics=self.config.show_transcript,
                 ),
                 diagnostics=self.config.show_transcript,
+                receipts=self._memory_receipts,
                 status_observer=lambda state: LOGGER.info(
                     "Personal learning | session=%s | queued=%s | processed=%s | committed=%s | dropped=%s | reason=%s",
                     state.session,
@@ -1342,15 +2133,38 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             if self._routing_runtime is not None:
                 await self._routing_runtime.aclose()
 
+    async def _inspect_grouped_shadow_turn(self, parts, *, conversation_turn_id):
+        evidence = self._speaker_evidence
+        results = []
+        # Reuse the exact single-segment VAD, quality and enrolled model checks.
+        # Never publish a partial owner verdict, and never average away a second
+        # speaker. Sequential calls avoid introducing concurrent model access.
+        try:
+            for index, part in enumerate(parts):
+                result = await self._inspect_shadow_turn(
+                    part,
+                    audio_turn_id=f"{conversation_turn_id}-part-{index + 1}",
+                    conversation_turn_id=None,
+                )
+                results.append(result)
+            score, reason = combine_grouped_speaker_scores(results)
+        except Exception:
+            LOGGER.exception("Grouped speaker verification failed")
+            score, reason = None, "group_scoring_failed"
+        if evidence is not None and self._speaker_evidence is evidence:
+            evidence.resolve(conversation_turn_id, score=score, reason=reason)
+
     async def _score_enrolled_speaker(
         self,
         turn: SpeakerTurnAudio,
         *,
         audio_turn_id: str,
-    ) -> None:
+        conversation_turn_id: str | None = None,
+    ) -> tuple[float | None, str]:
         observer = self._speaker_shadow_observer
         if observer is None:
-            return
+            self._resolve_speaker_evidence(conversation_turn_id, None, "no_observer")
+            return None, "no_observer"
         try:
             result = await asyncio.to_thread(
                 observer.score,
@@ -1362,7 +2176,16 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 "Enrolled speaker shadow turn %s failed; conversation is unaffected",
                 audio_turn_id,
             )
-            return
+            self._resolve_speaker_evidence(conversation_turn_id, None, "scoring_failed")
+            return None, "scoring_failed"
+        reason = (
+            "scored" if result.max_reference_cosine is not None else str(result.state)
+        )
+        self._resolve_speaker_evidence(
+            conversation_turn_id,
+            result.max_reference_cosine,
+            reason,
+        )
         LOGGER.info(
             "Enrolled speaker shadow turn %s | state=%s | max_owner_cosine=%s | "
             "embedding_ms=%.1f | threshold_selected=False | owner_classification=False | "
@@ -1377,6 +2200,20 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             result.embedding_ms,
             ",".join(result.reason_codes) if result.reason_codes else "none",
         )
+        return result.max_reference_cosine, reason
+
+    def _resolve_speaker_evidence(
+        self, conversation_turn_id: str | None, score: float | None, reason: str
+    ) -> None:
+        evidence = self._speaker_evidence
+        if evidence is None or conversation_turn_id is None:
+            return
+        evidence.resolve(conversation_turn_id, score=score, reason=reason)
+
+    def _speaker_evidence_unavailable(
+        self, conversation_turn_id: str | None, reason: str
+    ) -> None:
+        self._resolve_speaker_evidence(conversation_turn_id, None, reason)
 
     async def _inspect_shadow_turn(
         self,
@@ -1384,8 +2221,15 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         *,
         audio_turn_id: str,
         active_speaker_turn: SpeakerTurnAudio | None = None,
-    ) -> None:
+        conversation_turn_id: str | None = None,
+    ) -> tuple[float | None, str]:
         del active_speaker_turn
+        if conversation_turn_id is not None:
+            LOGGER.info(
+                "Speaker shadow turn %s belongs to transcript turn_id=%s",
+                audio_turn_id,
+                conversation_turn_id,
+            )
 
         analysis_turn = turn
         speech_segments = 0
@@ -1409,7 +2253,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     owner_context_live,
                     region.reason,
                 )
-                return
+                self._resolve_speaker_evidence(
+                    conversation_turn_id, None, "no_speech_region"
+                )
+                return None, "no_speech_region"
             analysis_turn = region.turn
 
         quality = await asyncio.to_thread(
@@ -1443,11 +2290,14 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 quality_accepted=quality.accepted,
             )
         ]
-        if quality.accepted and self._speaker_shadow_observer is not None:
+        outcome = (None, "no_observer")
+        scoring = quality.accepted and self._speaker_shadow_observer is not None
+        if scoring:
             tasks.append(
                 self._score_enrolled_speaker(
                     analysis_turn,
                     audio_turn_id=audio_turn_id,
+                    conversation_turn_id=conversation_turn_id,
                 )
             )
         elif self._speaker_shadow_observer is not None:
@@ -1457,4 +2307,12 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 "authority_effect=False | reasons=speaker_quality_rejected",
                 audio_turn_id,
             )
-        await asyncio.gather(*tasks)
+            reason = (
+                "speaker_segment_too_short"
+                if quality.reason_codes == ("speaker_segment_too_short",)
+                else "speaker_quality_rejected"
+            )
+            self._resolve_speaker_evidence(conversation_turn_id, None, reason)
+            outcome = (None, reason)
+        results = await asyncio.gather(*tasks)
+        return results[-1] if scoring else outcome

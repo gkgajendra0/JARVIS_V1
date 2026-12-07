@@ -16,6 +16,7 @@ from typing import get_args
 from livekit.agents import function_tool
 
 from jarvis.conversation import ConversationRole, ConversationStatus
+from jarvis.memory.context_coordinator import required_evidence_coverage
 from jarvis.memory.explicit import ExplicitMemoryAuthorizationError
 from jarvis.memory.personal_context_projection import (
     ScopeKey,
@@ -112,7 +113,10 @@ def annotate_lookup(result, requests):
             scope: found.get(scope, status) for scope in scopes
         } or found
         result["absence_rule"] = ABSENCE_RULE
-        if "no_named_match" in result["scopes"].values():
+        if "no_named_match" in result["scopes"].values() or any(
+            target["status"] == "no_named_match"
+            for target in result.get("target_outcomes", ())
+        ):
             result["named_miss_rule"] = NAMED_MISS_RULE
     else:
         result.pop("scopes", None)
@@ -152,6 +156,8 @@ class PersonalContextSession:
         topic_continuity=None,
         explicit_question_queries: bool = False,
         clock=None,
+        speaker_evidence=None,
+        request_binding=None,
     ):
         if learning_authority is None and learning_grant is not None:
             raise ValueError("learning issuer and grant must be supplied together")
@@ -163,6 +169,13 @@ class PersonalContextSession:
         self._explicit_question_queries = explicit_question_queries
         self._learning_authority = learning_authority
         self._learning_grant = learning_grant
+        # Speaker evidence for this wake (jarvis.voice.speaker_turn_evidence):
+        # with enforcement, a personal read acts for the owner only when the
+        # request turn was positively scored as the owner.
+        self._speaker_evidence = speaker_evidence
+        # The first tool call of a reply binds its originating owner turn
+        # (jarvis.memory.reply_settlement.ReplySettlement.bind_request).
+        self._request_binding = request_binding
         self._learning_source = None
         self._learning_read = False
         self._topic_checkpoints = topic_checkpoints
@@ -199,6 +212,7 @@ class PersonalContextSession:
         self._question_permit_key = None
         self._extra_pages = 0
         self._omitted_scopes = frozenset()
+        self._required_omitted = 0
         self._closed = False
         self.retirement_reason = None
         self._busy = False
@@ -410,7 +424,19 @@ class PersonalContextSession:
 
     async def _authorize(self, operation="read", mutation=None):
         binding = self._current(activity=operation != "read")
-        if binding is None or self._busy:
+        request = self._request_binding
+        if request is not None:
+            # Bind the originating reply, not whichever turn became latest.
+            request_id = request.bind_current_request()
+            if binding is None or request_id != binding[1]:
+                return False
+        if binding is None:
+            return False
+        # The speaker check awaits; the busy/permit checks below run after it
+        # with no await before the session is marked busy.
+        if operation == "read" and not await self._speaker_verified(binding):
+            return False
+        if self._busy or self._current(activity=operation != "read") != binding:
             return False
         if self._permit is not None:
             if operation == self._operation == "read":
@@ -764,19 +790,70 @@ class PersonalContextSession:
             return "invalid"
 
     async def query_for_question(
-        self, requests: object, page_token: object = None
+        self,
+        requests: object,
+        page_token: object = None,
+        *,
+        complete_required: bool = False,
     ) -> dict[str, object]:
         async with self._context_lock:
             turn = self._latest_turn()
             clock = self.clock_context
-            result = annotate_lookup(
-                await self._query_for_question(
-                    requests, page_token, expected_turn=turn, clock_context=clock
-                ),
-                requests,
-            )
+
+            async def prepare(token):
+                return await self._query_for_question(
+                    requests, token, expected_turn=turn, clock_context=clock
+                )
+
+            result = await prepare(page_token)
+            if complete_required and result.get("status") == "selected":
+                result = await self._prepare_required_pages(result, prepare)
+            result = annotate_lookup(result, requests)
             result["clock_context"] = clock.as_dict()
             return result
+
+    async def _prepare_required_pages(self, first, prepare):
+        """Complete the named prefix before returning a blocking reply result.
+
+        Consume only the existing signed next-page tokens under the same
+        lock, request, clock and authorization. Each page retains its normal
+        fact-byte/item bound, and the whole turn retains its existing extra
+        page limit. Do not auto-enumerate optional supporting inventory.
+        Preparation is not provider receipt or playback.
+        """
+        pages = [first]
+        result = first
+        for _ in range(MAX_EXTRA_PAGES):
+            coverage = result.get("required_evidence") or {}
+            token = result["paging"].get("next_page")
+            if not coverage.get("remaining") or not token:
+                break
+            result = await prepare(token)
+            if result.get("status") != "selected":
+                # Nothing from this unreturned batch may escape on failure.
+                self.close()
+                return {
+                    "status": result["status"],
+                    "facts": [],
+                    "reason": "required_evidence_continuation_failed",
+                }
+            pages.append(result)
+        if len(pages) == 1:
+            return first
+        result["facts"] = [fact for page in pages for fact in page["facts"]]
+        ranges = [page["paging"]["this_page"] for page in pages]
+        result["paging"]["prepared_pages"] = ranges
+        result["paging"]["list_rule"] += (
+            " This blocking result also includes the facts from the earlier "
+            "prepared_pages ranges. The page and this_page fields name the "
+            "last underlying page; use all facts in this result."
+        )
+        from jarvis.memory.request_clock import personal_calendar_guidance
+
+        guidance = personal_calendar_guidance(result["facts"])
+        if guidance:
+            result["calendar_guidance"] = guidance
+        return result
 
     def _page_token(self, projection, page):
         """A token for the page after ``projection``, or None when the list is
@@ -840,9 +917,49 @@ class PersonalContextSession:
             for scope in relevant:
                 if scope in result["paging"]["scopes"]:
                     result["paging"]["scopes"][scope]["complete"] = False
+        coverage = required_evidence_coverage(
+            required=projection.required_count,
+            offset=projection.offset,
+            page_size=len(projection.facts),
+            omitted=self._required_omitted,
+            can_continue=token is not None,
+        )
+        if projection.target_outcomes:
+            result["target_outcomes"] = projection.target_results
+        unresolved = projection.unresolved_targets
+        if unresolved:
+            if result["paging"]["complete"]:
+                result["paging"]["list_rule"] = (
+                    "All selected facts are prepared, not all requested targets."
+                )
+            result["paging"]["complete"] = False
+            for scope, _, _ in unresolved:
+                if scope in result["paging"]["scopes"]:
+                    result["paging"]["scopes"][scope]["complete"] = False
+            for selection in result["selection"].values():
+                selection["exhaustive"] = False
+            result["paging"]["list_rule"] += (
+                " Some named targets are missing, ambiguous or withheld. Check "
+                "target_outcomes and explain each unresolved target; do not infer "
+                "that another match resolves it or that its category is empty."
+            )
+            if coverage is not None:
+                coverage["unresolved_targets"] = len(unresolved)
+                if coverage["status"] == "prepared":
+                    coverage["status"] = "incomplete"
+        if coverage is not None:
+            result["required_evidence"] = coverage
+            if coverage["remaining"] or coverage["omitted"]:
+                result["paging"]["list_rule"] += (
+                    " Named evidence is incomplete. If a next_page exists, "
+                    "continue with the original requests before answering from "
+                    "that evidence. Never claim missing or omitted details were "
+                    "checked; explain any remaining gap."
+                )
         return result
 
     def _note_page(self, projection):
+        self._required_omitted += projection.required_omitted
         self._released.update(
             {
                 MemoryFacetKey(r.subject_scope, r.subject, r.predicate): r.assertion_id
@@ -955,10 +1072,13 @@ class PersonalContextSession:
                         result["reason"] = projection.reason
                     if projection.scope_results:
                         result["scopes"] = dict(projection.scope_results)
+                    if projection.target_outcomes:
+                        result["target_outcomes"] = projection.target_results
                     return result
                 self._released = {}
                 self._released_bytes = 0
                 self._omitted_scopes = frozenset()
+                self._required_omitted = 0
                 self._note_page(projection)
                 self._release_path = "query"
                 self._query_requests = parsed
@@ -1241,6 +1361,25 @@ class PersonalContextSession:
         except Exception:  # noqa: BLE001 - never return source/provider error text
             self.close()
             return {"status": "denied"}
+
+    async def _speaker_verified(self, binding) -> bool:
+        """With speaker enforcement, a read needs positive owner evidence for
+        the bound request turn, and that turn must still be the current
+        request afterwards (unknown, non-owner, timed-out, stale or another
+        turn's evidence never authorizes a read). Mutations keep their own
+        fresh Windows Hello consent."""
+        book = self._speaker_evidence
+        if book is None or not book.enforcing:
+            return True
+        verified = await book.owner_verified(binding[1])
+        if not verified or self._closed or self._current(activity=False) != binding:
+            LOGGER.info(
+                "Personal context read denied | reason=speaker_not_verified | "
+                "turn_id=%s",
+                binding[1],
+            )
+            return False
+        return True
 
     @property
     def learning_scoped_reads(self) -> bool:
@@ -1605,9 +1744,9 @@ class PersonalContextAgentTools:
         )
         requests = raw_arguments["requests"] if valid else None
         page_token = raw_arguments.get("page_token") if valid else None
-        if page_token is None:
-            return await self._session.query_for_question(requests)
-        return await self._session.query_for_question(requests, page_token)
+        return await self._session.query_for_question(
+            requests, page_token, complete_required=True
+        )
 
     @function_tool()
     async def resume_conversation_topic(self, topic: str) -> dict:
@@ -1628,6 +1767,9 @@ class PersonalContextAgentTools:
         exact accepted user text for grounding the value in its original script.
         Names are proposals only; call read_personal_context for relevant values.
         """
+        binding = getattr(self._session, "_request_binding", None)
+        if binding is not None:
+            binding.tool_started()
         return await self._session.catalog()
 
     @function_tool()

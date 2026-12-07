@@ -15,6 +15,8 @@ discarded.
 
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 
+from jarvis.voice.lab_output_boundary import lab_cancellation_token
+
 
 class ProjectAudioGate(AudioOutput):
     def __init__(self, output, turns, *, inner_detach=None):
@@ -30,8 +32,17 @@ class ProjectAudioGate(AudioOutput):
         self._segment = 0
         self._detached = False
         self._inner_detach = inner_detach
+        self._lab_segment_token = None
 
     async def capture_frame(self, frame):
+        token = lab_cancellation_token(self._output)
+        if token is not None:
+            if self._detached:
+                return
+            if self._lab_segment_token is None:
+                self._lab_segment_token = token
+            elif self._lab_segment_token != token:
+                return  # old segment cannot cross physical cancellation
         if self._allowed is None:
             segment = self._segment
             decide = getattr(type(self._turns), "response_audio_allowed", None)
@@ -39,7 +50,10 @@ class ProjectAudioGate(AudioOutput):
                 allowed = await self._turns.response_audio_allowed()
             else:
                 allowed = self._turns.allow_response_audio()
-            if segment != self._segment:
+            if segment != self._segment or (
+                token is not None
+                and (self._detached or token != lab_cancellation_token(self._output))
+            ):
                 return  # flushed or interrupted while deciding
             self._allowed = allowed
         if self._allowed:
@@ -49,6 +63,7 @@ class ProjectAudioGate(AudioOutput):
     def flush(self):
         allowed, self._allowed = self._allowed, None
         self._segment += 1
+        self._lab_segment_token = None
         super().flush()
         if allowed:
             self._next_in_chain.flush()
@@ -56,6 +71,7 @@ class ProjectAudioGate(AudioOutput):
     def clear_buffer(self):
         self._allowed = None
         self._segment += 1
+        self._lab_segment_token = None
         self._next_in_chain.clear_buffer()
 
     def detach(self):

@@ -1,5 +1,7 @@
 # JARVIS — Current Execution Plan
 
+**Active isolated development priority, 7 December 2026:** follow [Memory and Context Development Charter](MEMORY_CONTEXT_DEVELOPMENT.md) on draft PR #344. The charter owns the coordinated memory implementation sequence and progress. Reuse prior research and accepted components; no new autonomous memory agent or vendor rewrite. Do not merge, install or run paid/held-out acceptance. The dated October/November plan below is retained as historical scope/evidence, not a competing current next task.
+
 Updated 31 October 2026 (Asia/Kolkata). This file owns the next task; accepted runtime evidence remains in [Project State](PROJECT_STATE.md).
 
 ## Active owner decision: project conversations with Gemini and local memory

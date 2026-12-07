@@ -84,3 +84,27 @@ async def test_empty_preload_still_delivers_its_calendar(lab, monkeypatch):  # n
     assert "2032-01-01" in " ".join(wake.agent.injected())
     wake.close()
     await voice.aclose()
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        None,
+        {},
+        {"request_at": "2032-01-01T00:01:00", "local_date": "2032-01-01"},
+        {"request_at": "2032-01-01T00:01:00+05:30", "local_date": "2031-12-31"},
+    ],
+)
+def test_invalid_calendar_packet_never_qualifies_for_reuse(context):
+    from jarvis.memory.request_clock import clock_calendar_key
+
+    assert clock_calendar_key(context) is None
+
+
+def test_calendar_reuse_compares_date_and_offset_not_request_second():
+    from jarvis.memory.request_clock import clock_calendar_key
+
+    first = clock_calendar_key(clock("2032-01-01T00:01:00+05:30").as_dict())
+    assert first == clock_calendar_key(clock("2032-01-01T19:21:00+05:30").as_dict())
+    assert first != clock_calendar_key(clock("2032-01-01T00:01:00+06:00").as_dict())
+    assert first != clock_calendar_key(clock("2031-12-31T23:59:00+05:30").as_dict())

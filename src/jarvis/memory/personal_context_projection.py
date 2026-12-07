@@ -20,6 +20,7 @@ from jarvis.personal_learning_scope import (
 )
 
 from .assertions import SemanticAssertionRecord
+from .context_coordinator import order_evidence
 from .types import AssertionState, FreshnessClass, Sensitivity, ValueType
 
 ScopeKey = Literal[
@@ -184,11 +185,32 @@ class ContextProjection:
     # nothing was narrowed and every item of that scope was considered.
     generic_targets: tuple[str, ...] = ()
     purposes: tuple[tuple[str, str], ...] = ()
+    # Resolved named evidence is a prefix of the stable page order.
+    required_count: int = 0
+    required_omitted: int = 0  # this page only; session tracks cumulative
+    # Per quoted target, not per scope; selection is not provider delivery.
+    target_outcomes: tuple[tuple[str, str, str], ...] = ()
+
+    @property
+    def unresolved_targets(self):
+        return tuple(
+            (scope, quote, status)
+            for scope, quote, status in self.target_outcomes
+            if status not in {"selected", "generic_target"}
+        )
+
+    @property
+    def target_results(self):
+        return [
+            {"scope_key": scope, "target_quote": quote, "status": status}
+            for scope, quote, status in self.target_outcomes
+        ]
 
     @property
     def selection(self):
         outcomes = dict(self.scope_results)
         totals = {scope: total for scope, total, _ in self.scope_counts}
+        unresolved = {scope for scope, _, _ in self.unresolved_targets}
         return {
             scope: {
                 "purpose": purpose,
@@ -198,9 +220,11 @@ class ContextProjection:
                 "identity_resolved": purpose == "identify"
                 and outcomes.get(scope) == "selected"
                 and scope not in self.generic_targets
+                and scope not in unresolved
                 and totals.get(scope) == 1,
                 "exhaustive": purpose == "list"
                 and outcomes.get(scope) == "selected"
+                and scope not in unresolved
                 and self.complete,
             }
             for scope, purpose in self.purposes
@@ -680,7 +704,8 @@ def project_personal_context(
 ) -> ContextProjection:
     """One page of the requested scopes' current facts.
 
-    Facts are ordered by scope, label, then assertion ID; ``offset`` counts
+    Resolved named evidence precedes ranked evidence, then list items.
+    Within each group ordering is deterministic; ``offset`` counts
     facts already released for this question. The projection reports the
     total, how many this page holds, and the next offset, so a partial list is
     never presented as complete."""
@@ -689,8 +714,19 @@ def project_personal_context(
     provenance = dict(snapshot.provenance)
 
     outcome = {}
+    target_outcome = {}
+
+    def target_results():
+        for (scope, quote), status in sorted(target_outcome.items()):
+            if (
+                status in {"selected", "generic_target"}
+                and outcome[scope] == "clarification_required"
+            ):
+                status = "withheld"
+            yield scope, quote, status
 
     def result(status, reason=None, facts=(), selected=(), signature="", **paging):
+        targets = () if status == "unavailable" else tuple(target_results())
         return ContextProjection(
             status,
             reason,
@@ -704,12 +740,19 @@ def project_personal_context(
             **paging,
             generic_targets=tuple(sorted(set(generic))),
             purposes=tuple(sorted({(r.scope_key, r.purpose) for r in requests})),
+            target_outcomes=targets,
         )
 
     generic = []
 
-    def settle(scope, status):
-        # Within one scope: clarification outranks a match, a match outranks none.
+    def settle(request, status, *, generic_target=False):
+        scope = request.scope_key
+        if request.target_quote is not None:
+            target_outcome[scope, request.target_quote] = (
+                "generic_target" if generic_target and status == "selected" else status
+            )
+        # Preserve the conservative scope-level release rule. Individual quoted
+        # targets retain their own outcomes even when another target matches.
         rank = {
             "no_match": 0,
             "no_named_match": 0,
@@ -740,8 +783,10 @@ def project_personal_context(
             )
             relevance_rank = {ident: index for index, ident in enumerate(ranked)}
         chosen = {}
+        identified = set()
         clarification = None
         for request in requests:
+            generic_target = False
             candidates = [
                 r for r, scope in snapshot.entries if scope == request.scope_key
             ]
@@ -756,7 +801,7 @@ def project_personal_context(
                 )
                 if unclear:
                     clarification = clarification or unclear
-                    settle(request.scope_key, "clarification_required")
+                    settle(request, "clarification_required")
                     continue
             elif request.target_quote is not None:
                 labels = [(r, _current_label(r, request.scope_key)) for r in candidates]
@@ -781,6 +826,7 @@ def project_personal_context(
                         # Only a description of the category: not narrowed.
                         unclear = None
                         generic.append(request.scope_key)
+                        generic_target = True
                     elif (
                         not candidates
                         and not unclear
@@ -790,14 +836,24 @@ def project_personal_context(
                     elif not candidates and not unclear and labels:
                         # The quote named no saved item, but the category is
                         # not empty: never report that as absence.
-                        settle(request.scope_key, "no_named_match")
+                        settle(request, "no_named_match")
                         continue
                 if unclear:
                     # That scope releases nothing; matched scopes still do.
                     clarification = clarification or unclear
-                    settle(request.scope_key, "clarification_required")
+                    settle(request, "clarification_required")
                     continue
-            settle(request.scope_key, "selected" if candidates else "no_match")
+            settle(
+                request,
+                "selected" if candidates else "no_match",
+                generic_target=generic_target,
+            )
+            if (
+                request.purpose == "identify"
+                and len(candidates) == 1
+                and not generic_target
+            ):
+                identified.add(candidates[0].assertion_id)
             for r in candidates:
                 chosen[r.assertion_id] = (r, request.scope_key)
         chosen = {k: v for k, v in chosen.items() if outcome[v[1]] == "selected"}
@@ -805,15 +861,8 @@ def project_personal_context(
             if clarification:
                 return result("clarification_required", clarification)
             return result("no_match")
-        ordered = sorted(
-            chosen.values(),
-            key=lambda pair: (
-                0 if pair[1] in relevance_scopes else 1,
-                relevance_rank.get(pair[0].assertion_id, 0),
-                pair[1],
-                _sort_label(pair[0], pair[1]),
-                pair[0].assertion_id,
-            ),
+        ordered, required_count = order_evidence(
+            chosen, identified, relevance_rank, _sort_label
         )
         total = len(ordered)
         if offset >= total:
@@ -821,6 +870,7 @@ def project_personal_context(
         facts = []
         selected = []
         omitted = 0
+        required_omitted = 0
         for ordinal, (r, scope) in enumerate(ordered[offset:], start=offset + 1):
             if len(facts) >= PAGE_ITEMS:
                 break
@@ -836,6 +886,8 @@ def project_personal_context(
                 if _encoded_size([fact]) > PAGE_BYTES:
                     return result("unavailable", "storage_unavailable")
                 omitted += 1
+                if ordinal <= required_count:
+                    required_omitted += 1
             facts.append(fact)
             selected.append(r)
         released_through = offset + len(facts)
@@ -854,6 +906,8 @@ def project_personal_context(
             offset=offset,
             next_offset=released_through if released_through < total else None,
             omitted=omitted,
+            required_count=required_count,
+            required_omitted=required_omitted,
             scope_counts=tuple(
                 (scope, counts[0], counts[1])
                 for scope, counts in sorted(per_scope.items())

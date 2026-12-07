@@ -300,3 +300,25 @@ async def test_a_reply_with_a_tool_step_settles_only_when_its_chain_ends():
     assert not (await settled(turn.turn_id))
     settlement.speech_finished(tool_call=False, interrupted=False)
     assert await settled(turn.turn_id)
+
+
+@pytest.mark.asyncio
+async def test_memory_status_does_not_wait_for_the_turn_it_answers(learning):
+    import time
+
+    from jarvis.memory.memory_receipts import MemoryReceipts
+    from jarvis.voice.memory_tools import MemoryAgentTools
+
+    c = conversation()
+    receipts = MemoryReceipts()
+    fact = c.accept_turn(ConversationRole.USER, "I bought a Suzuki Jimny.")
+    receipts.learning_finished(
+        c.session_id, fact.turn_id, "committed", [("create", "Suzuki Jimny")]
+    )
+    question = c.accept_turn(ConversationRole.USER, "Did you save that?")
+    receipts.learning_started(c.session_id, question.turn_id)  # held for the reply
+    tools = MemoryAgentTools(learning.service, c, receipts=receipts)
+    started = time.monotonic()
+    status = await tools.verified_memory_status(wait=6.0)
+    assert time.monotonic() - started < 1.0
+    assert status["say"] == "Saved: Suzuki Jimny."

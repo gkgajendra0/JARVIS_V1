@@ -1,5 +1,7 @@
 # JARVIS Documentation — Start Here
 
+**Active isolated memory/context coordinator candidate (7 December 2026):** start with [Memory and Context Development Charter](MEMORY_CONTEXT_DEVELOPMENT.md). It records owner intent, historical research, exact candidate links, architecture contracts, development sequence and continuation evidence. It is subordinate to the existing product North Star and is not accepted main/runtime truth. The earlier October workstream records below remain historical context.
+
 **Read first for the active memory workstream — 31 October 2026:** [Project conversations and personal memory](PROJECT_CONVERSATION_MEMORY.md) is the current scoped contract; its [build plan](superpowers/plans/2026-10-31-project-conversation-memory.md) owns tasks. Gemini plus existing local encrypted memory is selected. Earlier hosted/local-model/vendor alternatives are research, not competing build directions. The controlled text candidate is implemented; [acceptance and evidence](project-memory-acceptance.md) records the remaining actual-model/Windows/native gates.
 
 **Gemini Free/Paid candidate (23 October 2026):** existing routers and one
