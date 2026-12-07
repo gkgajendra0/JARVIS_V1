@@ -250,9 +250,10 @@ class PersonalContextSession:
         """
         session = self._agent_session
         book = context_wire_book(session)
-        native = book is not None and current_context_call_id(tool) is not None
-        if not native:
+        if book is None:
             return await operation(*args, **kwargs)
+        if current_context_call_id(tool) is None:
+            return {"status": "denied", "reason": "unbound_context_call"}
         connection = book.connection
         self._wire_pending += 1
         try:

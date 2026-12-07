@@ -693,3 +693,72 @@ audio-first provider interface; controlled structured text validation is
 not a replacement for native speech qualification. Keep that requirement
 open rather than mark it done. No workflow, release, promotion or sealed
 acceptance changes.
+
+### Staging continuation — project content and search delivery
+
+The pinned LiveKit Google sender has separate LiveClientContent and
+LiveClientToolResponse sends. The _ChatCtxContent event contains exact
+application item IDs, but its queueing and local chat-context replacement
+are not actual sends. The controlled Live adapter's update_chat_ctx can
+also only change local state; it does not send private project injections
+on an already open wire.
+
+Extend the existing connection-local receipt book with bounded metadata
+for injected project item IDs and the serialized outgoing content digest.
+The native observer associates the exact queued event with its turns
+object via a weak event reference, and records only after the actual
+send_client_content await returns on the same live socket. No copy of the
+SDK sender, no new provider request, no separate store of owner content.
+Non-mutable or otherwise unsupported observed transports cannot promote
+a direct context update. They retain the existing blocking tool path;
+its actual provider compatibility and repair behavior still require
+qualification. Synthetic direct fixtures without a receipt book preserve
+their legacy contract and are not transport-qualified.
+
+Preload/repair promote their archive rows and fast-path status only after
+the matching content receipt, same current request/selection and same
+transport. Unsupported injection is refused before disclosure. Failed
+attempted injection remains conservatively private but is not deduplicated.
+Archive search results now remain pending until their matching wire
+receipt; they are not replay/answer dependencies merely because the
+search returned. Require exact SDK task identity on known personal and
+project transports. A new or replaced connection resets delivery-derived
+project deduplication and fast-path state, rather than assuming that a
+prepared handoff was sent. Preserve canonical storage and source access
+rules. The async audio gate allows a bounded send/receive scheduling
+window for outstanding blocking results without treating a timeout as
+receipt. No assertion of server-side model visibility.
+
+Added offline regression cases for real pinned sender content dispatch
+(success, failure, obsolete socket), unsupported/missing/stale preload,
+and archive search receipt/reconnect. All new tests remain unexecuted.
+
+### Native factual response boundary — unresolved design decision
+
+Do not declare end-to-end implementation complete yet. The existing
+native Gemini path outputs independently streamed audio and transcription.
+A local transport receipt, a model-proposed claim object, a matching
+partial transcript, or a final transcript inspected after playout is
+not sufficient to guarantee that every spoken factual claim was validated
+before the owner heard it. The controlled text declaration validator
+also checks only declared evidence, not entailment of arbitrary prose.
+
+Preserving unmodified audio-first streaming and adding this guarantee
+are incompatible without another enforceable answer boundary. Preferred
+design for review: keep native streaming for ordinary conversation,
+route only protected memory-dependent factual answers through an existing
+structured answer path (or a bounded explicit claim proposal), validate
+exact current evidence, deterministically realize validated factual
+content and use a controlled existing speech renderer. Preserve the
+normal interruption and speaker/permit checks and fail closed on
+unsupported facts. Do not rely on a second unconstrained model's approval
+or play audio whose text has not been validated. This would change
+answer rendering, potentially latency/call cost, and requires explicit
+architecture review against the charter; it has not been implemented or
+silently enabled here. Buffering the existing native audio alone does
+not prove semantic support. No new default model/paid calls, no workflow
+changes, no held-out opening or deployment.
+
+This is a consolidated staging checkpoint, not a finished development
+or qualification verdict. S4's full native output guarantee and S6 are
+open. Formatter/lint and offline integration tests have not been run.

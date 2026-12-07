@@ -15,6 +15,7 @@ import logging
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import wraps
+from weakref import ref
 
 LOGGER = logging.getLogger(__name__)
 MAX_RECEIPTS = 64
@@ -96,6 +97,8 @@ class ContextWireReceipts:
         self._connection = None
         self._receipts: OrderedDict[str, ContextWireReceipt | None] = OrderedDict()
         self._changed = asyncio.Event()
+        self._content: OrderedDict[str, str | None] = OrderedDict()
+        self.content_supported = False
 
     def _notify(self):
         self._changed.set()
@@ -104,6 +107,8 @@ class ContextWireReceipts:
     def begin(self):
         self._connection = object()
         self._receipts.clear()
+        self._content.clear()
+        self.content_supported = False
         self._notify()
         return self._connection
 
@@ -111,6 +116,8 @@ class ContextWireReceipts:
         if connection is self._connection:
             self._connection = None
             self._receipts.clear()
+            self._content.clear()
+            self.content_supported = False
             self._notify()
 
     def record(self, connection, receipts):
@@ -128,6 +135,26 @@ class ContextWireReceipts:
             while len(self._receipts) > MAX_RECEIPTS:
                 self._receipts.popitem(last=False)
         self._notify()
+
+    def record_content(self, connection, ids, digest):
+        if connection is None or connection is not self._connection:
+            return
+        for item_id in ids:
+            if item_id in self._content and self._content[item_id] != digest:
+                self._content[item_id] = None
+            else:
+                self._content[item_id] = digest
+            self._content.move_to_end(item_id)
+            while len(self._content) > MAX_RECEIPTS:
+                self._content.popitem(last=False)
+        self._notify()
+
+    def content_matches(self, ids):
+        return bool(
+            self._connection is not None
+            and ids
+            and all(self._content.get(item_id) for item_id in ids)
+        )
 
     @property
     def connection(self):
@@ -188,6 +215,48 @@ class PreparedContextWire:
         )
 
 
+@dataclass(frozen=True)
+class PreparedContextMessages:
+    book: ContextWireReceipts
+    connection: object
+    ids: tuple[str, ...]
+
+    def confirmed(self, agent_session) -> bool:
+        return (
+            self.connection is not None
+            and self.book is context_wire_book(agent_session)
+            and self.book.connection is self.connection
+            and self.book.content_matches(self.ids)
+        )
+
+
+def _project_item_ids(event):
+    return tuple(
+        sorted(
+            item_id
+            for item_id in getattr(event, "item_ids", ())
+            if item_id.startswith(
+                (
+                    "jarvis:project-context:",
+                    "jarvis:project-context-ack:",
+                    "jarvis:project-request:",
+                )
+            )
+        )
+    )
+
+
+def _content_digest(turns, turn_complete):
+    return hashlib.sha256(
+        _encoded(
+            {
+                "turns": [turn.model_dump(mode="json") for turn in turns],
+                "turn_complete": turn_complete,
+            }
+        )
+    ).hexdigest()
+
+
 def current_context_call_id(tool):
     from livekit.agents.voice.agent import _get_activity_task_info
 
@@ -199,7 +268,9 @@ def current_context_call_id(tool):
     return call.call_id or None
 
 
-async def wait_for_context_wire(agent_session, receipts, *, timeout=0.5):
+async def wait_for_context_wire(
+    agent_session, receipts, *, timeout=0.5, require_all=True
+):
     """Bound a send/receive scheduling race; never infer delivery on timeout.
 
     The receipt set belongs to one exact transport. A close, reconnect or
@@ -220,7 +291,8 @@ async def wait_for_context_wire(agent_session, receipts, *, timeout=0.5):
                     for receipt in receipts
                 )
             ):
-                if all(receipt.confirmed(agent_session) for receipt in receipts):
+                satisfied = all if require_all else any
+                if satisfied(receipt.confirmed(agent_session) for receipt in receipts):
                     return True
                 changed = book._changed
                 await changed.wait()
@@ -268,9 +340,30 @@ def enable_native_context_receipts(model):
             return native
         book = ContextWireReceipts()
         native._jarvis_context_receipts = book
+        queue = getattr(native, "_send_client_event", None)
+        # Weak event identity preserves the SDK's actual item IDs without
+        # retaining another copy of the owner's injected text.
+        queued = OrderedDict()
+
+        if callable(queue):
+
+            def observe_queue(event):
+                ids = _project_item_ids(event)
+                turns = getattr(event, "turns", None)
+                if ids and turns and book.content_supported:
+                    try:
+                        queued[id(turns)] = (ref(event), book.connection, ids)
+                        while len(queued) > MAX_RECEIPTS:
+                            queued.popitem(last=False)
+                    except TypeError:
+                        pass  # unsupported event identity: no receipt
+                return queue(event)
+
+            native._send_client_event = observe_queue
 
         async def send_task(wire):
             connection = book.begin()
+            queued.clear()
             send_tool = getattr(wire, "send_tool_response", None)
             if not callable(send_tool):
                 book.end(connection)
@@ -289,16 +382,66 @@ def enable_native_context_receipts(model):
                     book.record(connection, receipts)
                 return result
 
+            send_content = getattr(wire, "send_client_content", None)
+
+            async def observed_content(*args, **kwargs):
+                turns = kwargs.get("turns")
+                candidate = queued.pop(id(turns), None)
+                digest = None
+                if candidate is not None:
+                    event = candidate[0]()
+                    if (
+                        event is not None
+                        and event.turns is turns
+                        and candidate[1] is connection
+                    ):
+                        try:
+                            digest = _content_digest(
+                                turns, kwargs.get("turn_complete", True)
+                            )
+                        except (AttributeError, TypeError, ValueError):
+                            pass
+                result = await send_content(*args, **kwargs)
+                if (
+                    digest is not None
+                    and getattr(native, "_active_session", None) is wire
+                    and not native._session_should_close.is_set()
+                ):
+                    book.record_content(connection, candidate[2], digest)
+                return result
+
             try:
                 wire.send_tool_response = observed_send
             except (AttributeError, TypeError):
                 book.end(connection)
                 LOGGER.warning("Native context wire observation unavailable")
                 return await sender(wire)
+            # Non-mutable Gemini variants and the controlled adapter cannot
+            # certify chat-context injection through this native sender.
+            mutable = getattr(
+                getattr(
+                    getattr(native, "_realtime_model", None), "capabilities", None
+                ),
+                "mutable_chat_context",
+                False,
+            )
+            if callable(queue) and callable(send_content) and mutable:
+                try:
+                    wire.send_client_content = observed_content
+                    book.content_supported = True
+                except (AttributeError, TypeError):
+                    LOGGER.warning("Native project content observation unavailable")
             try:
                 return await sender(wire)
             finally:
                 book.end(connection)
+                queued.clear()
+                if send_content is not None:
+                    try:
+                        if wire.send_client_content is observed_content:
+                            wire.send_client_content = send_content
+                    except (AttributeError, TypeError):
+                        LOGGER.warning("Native content observer could not detach")
                 try:
                     if wire.send_tool_response is observed_send:
                         wire.send_tool_response = send_tool

@@ -114,3 +114,54 @@ def test_scope_helper():
     empty = SimpleNamespace(entries=(), current=None)
     assert owner_search_scope(empty, "Which hotel are we staying at?") is None
     assert owner_search_scope(empty, "Which project has the hotel?") == "all"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_search_delivery_is_not_deduplicated_before_wire_receipt(lab, reconnect):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from google.genai import types
+    from livekit.agents.voice.agent import _set_activity_task_info
+
+    from jarvis.voice.context_delivery import (
+        ContextWireReceipts,
+        capture_context_responses,
+    )
+
+    voice = await three_projects(lab)
+    wake = Wake(voice)
+    book = ContextWireReceipts()
+    connection = book.begin()
+    wake.session.current_agent = SimpleNamespace(
+        realtime_llm_session=SimpleNamespace(_jarvis_context_receipts=book)
+    )
+    wake.speech()
+    wake.transcript("Which hotel did we book for the Nepal trip?")
+    call = SimpleNamespace(name="search_project_history", call_id="fictional-search")
+    task = asyncio.create_task(wake.turns.search_history("hotel"))
+    _set_activity_task_info(task, function_call=call)
+    try:
+        found = await task
+        assert found["status"] == "other_projects"
+        assert found["history"]
+        assert not wake.turns._delivered_ids
+        assert len(wake.turns._pending_searches) == 1
+        response = types.FunctionResponse(
+            id=call.call_id,
+            name=call.name,
+            response={"output": json.dumps(found)},
+        )
+        book.record(connection, capture_context_responses([response]))
+        wake.turns._promote_search_deliveries()
+        assert wake.turns._delivered_ids
+        assert not wake.turns._pending_searches
+        if reconnect:
+            book.begin()
+            wake.turns._promote_search_deliveries()
+            assert not wake.turns._delivered_ids
+            assert not wake.turns._fast_ready
+    finally:
+        wake.close()

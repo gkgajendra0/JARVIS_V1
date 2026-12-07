@@ -469,3 +469,39 @@ async def test_fast_path_is_audited_in_diagnostics(lab, labdir):  # noqa: F811
     assert result["info"] == ["answered_from_preloaded_context"]
     assert "fast_path_decided" in result["latency_ms"]
     assert "tool_called" not in result["latency_ms"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["confirmed", "unsupported", "missing", "stale"])
+async def test_preload_requires_receipt_on_observed_transport(lab, outcome):
+    from jarvis.voice.context_delivery import ContextWireReceipts
+
+    voice = await nepal(lab)
+    wake = FastWake(voice)
+    book = ContextWireReceipts()
+    connection = book.begin()
+    book.content_supported = outcome != "unsupported"
+    wake.agent.realtime_llm_session = SimpleNamespace(
+        _jarvis_context_receipts=book
+    )
+    original = wake.agent.update_chat_ctx
+
+    async def update(context):
+        await original(context)
+        if outcome in {"confirmed", "stale"}:
+            book.record_content(
+                connection, tuple(item.id for item in context.items), "fictional-digest"
+            )
+        if outcome == "stale":
+            wake.speech()
+            wake.transcript("Another request.")
+
+    wake.agent.update_chat_ctx = update
+    try:
+        await wake.turns._safe_preload(wake.agent)
+        assert wake.turns._fast_ready is (outcome == "confirmed")
+        assert bool(wake.turns._delivered_ids) is (outcome == "confirmed")
+        if outcome == "unsupported":
+            assert wake.agent.updates == 0
+    finally:
+        wake.close()

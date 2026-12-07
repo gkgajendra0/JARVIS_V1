@@ -46,7 +46,14 @@ from jarvis.memory.project_routing import (
 )
 from jarvis.memory.request_clock import RequestClock, clock_calendar_key
 from jarvis.voice import reply_diagnostics
-from jarvis.voice.context_delivery import PreparedContextWire, bind_prepared_context
+from jarvis.voice.context_delivery import (
+    PreparedContextMessages,
+    PreparedContextWire,
+    bind_prepared_context,
+    context_wire_book,
+    current_context_call_id,
+    wait_for_context_wire,
+)
 from jarvis.voice.voice_output_safety import (
     note_generation_instructions,
     register_internal_text,
@@ -375,6 +382,15 @@ class _PendingProjectDelivery:
     epoch: int
     identities: tuple[str, ...]
     receipts: list[PreparedContextWire]
+
+
+@dataclass
+class _PendingSearchDelivery:
+    turn: object
+    epoch: int
+    identities: tuple[str, ...]
+    rows: tuple[dict, ...]
+    receipt: PreparedContextWire
 
 
 class VoiceProjectMemory:
@@ -826,6 +842,8 @@ class VoiceProjectTurns:
         self._withheld_handles: list = []
         self._delivered: _Delivered | None = None
         self._pending_wire: _PendingProjectDelivery | None = None
+        self._pending_searches: list[_PendingSearchDelivery] = []
+        self._wire_transport = None
         self._delivered_epoch: int | None = None
         self._delivered_turns: set[str] = set()
         self._fallback_key: tuple | None = None
@@ -982,6 +1000,10 @@ class VoiceProjectTurns:
             self._recorded_assistant.add(turn.turn_id)
             self.metrics.assistant_skipped += 1
             self._after_forget_reply(epoch)
+            return
+        self._promote_search_deliveries()
+        if self._pending_searches:
+            self.metrics.assistant_skipped += 1
             return
         delivered = self._delivered
         verified_fast = (
@@ -1170,6 +1192,7 @@ class VoiceProjectTurns:
     def observe_transport_switch(self, items) -> None:
         # A prepared but unconfirmed result cannot become a replay source.
         self._pending_wire = None
+        self._pending_searches.clear()
         # A history handoff is not proof the new transport received a clock.
         self._fast_calendar = None
         if self.request_first:
@@ -1231,6 +1254,7 @@ class VoiceProjectTurns:
         if self._closed:
             return
         self._pending_wire = None
+        self._pending_searches.clear()
         self._closed = True
         self._turn_ready.set()
         self._user_turn_seen.set()
@@ -1535,7 +1559,47 @@ class VoiceProjectTurns:
 
     # -- the blocking tool ----------------------------------------------------
 
+    def _sync_wire_transport(self):
+        book = context_wire_book(self._session)
+        observed = (book, book.connection) if book is not None else None
+        previous = self._wire_transport
+        if previous != observed and (previous is not None or observed is not None):
+            # A different socket has not proved it holds the old archive
+            # rows, even if a local history replay was prepared for it.
+            self._pending_wire = None
+            self._pending_searches.clear()
+            self._delivered_ids.clear()
+            self._delivered_rows.clear()
+            self._delivered = None
+            self._delivered_epoch = None
+            self._delivered_turns.clear()
+            self._model_live_turns.clear()
+            self._verified_fast_turns.clear()
+            self._fast_epochs.clear()
+            self._fast_calendar = None
+            self._fast_ready = False
+        self._wire_transport = observed
+        return observed
+
+    def _wire_result(self, tool, payload, transport):
+        if self._sync_wire_transport() != transport:
+            raise PermissionError("Project context transport changed")
+        receipt = bind_prepared_context(self._session, tool, payload)
+        if transport is not None and (
+            receipt is None
+            or transport[1] is None
+            or receipt.book is not transport[0]
+            or receipt.connection is not transport[1]
+        ):
+            raise PermissionError("Project context transport changed or unbound")
+        return receipt
+
     async def prepare(self) -> dict:
+        transport = self._sync_wire_transport()
+        if transport is not None and current_context_call_id(
+            "prepare_project_turn"
+        ) is None:
+            return {"status": "denied", "reason": "unbound_context_call"}
         activity = self._conversation.user_activity_epoch
         reply_diagnostics.note("request_preparation_started", self._speech)
         self._tool_epochs.add(activity)
@@ -1557,9 +1621,12 @@ class VoiceProjectTurns:
         pending = self._pending_wire
         if pending is not None and pending.prepared.turn is source:
             self.metrics.duplicate_calls += 1
-            receipt = bind_prepared_context(
-                self._session, "prepare_project_turn", pending.prepared.result
-            )
+            try:
+                receipt = self._wire_result(
+                    "prepare_project_turn", pending.prepared.result, transport
+                )
+            except PermissionError:
+                return {"status": "denied", "reason": "context_transport_changed"}
             if receipt is not None and len(pending.receipts) < 4:
                 pending.receipts.append(receipt)
             return pending.prepared.result
@@ -1574,7 +1641,10 @@ class VoiceProjectTurns:
         result, new_ids = model_view(outcome, self._delivered_ids)
         prepared = _Delivered(source, outcome, result)
         self.metrics.tool_path_turns += 1
-        receipt = bind_prepared_context(self._session, "prepare_project_turn", result)
+        try:
+            receipt = self._wire_result("prepare_project_turn", result, transport)
+        except PermissionError:
+            return {"status": "denied", "reason": "context_transport_changed"}
         if receipt is not None:
             # Treat potentially released private rows conservatively, but
             # don't mark them delivered/deduplicable before the exact wire send.
@@ -1593,6 +1663,7 @@ class VoiceProjectTurns:
         return result
 
     def _promote_wire_delivery(self) -> None:
+        self._sync_wire_transport()
         pending = self._pending_wire
         if pending is None:
             return
@@ -1608,6 +1679,19 @@ class VoiceProjectTurns:
             pending.identities,
             stage="wire_send_returned",
         )
+
+    def _promote_search_deliveries(self) -> None:
+        self._sync_wire_transport()
+        retained = []
+        for pending in self._pending_searches:
+            if not self._read_current(pending.turn, pending.epoch):
+                continue
+            if pending.receipt.confirmed(self._session):
+                self._remember_delivered(pending.identities, pending.rows)
+                self._diag("history_search_wire_sent", epoch=pending.epoch)
+            else:
+                retained.append(pending)
+        self._pending_searches = retained
 
     def _commit_tool_delivery(self, prepared, activity, new_ids, *, stage):
         source, outcome, result = prepared.turn, prepared.outcome, prepared.result
@@ -1656,6 +1740,9 @@ class VoiceProjectTurns:
 
     def _is_delivered(self, key) -> bool:
         self._promote_wire_delivery()
+        self._promote_search_deliveries()
+        if self._pending_searches:
+            return False
         epoch, turn_id = key
         if turn_id is None:
             # No transcript yet: only if the tool already ran in this activity.
@@ -1872,6 +1959,7 @@ class VoiceProjectTurns:
         never inside generate_reply instructions: LiveKit sends those to Gemini
         as MODEL-role text, which Gemini can echo as if it were its own reply.
         """
+        transport = self._sync_wire_transport()
         if outcome is None or outcome.status not in {
             "ready",
             "clarification",
@@ -1884,9 +1972,11 @@ class VoiceProjectTurns:
             agent = None
         if agent is None or not callable(getattr(agent, "update_chat_ctx", None)):
             return False
+        if not self._read_current(source, epoch):
+            return False
         result, new_ids = model_view(outcome, self._delivered_ids)
         try:
-            await self._inject_closed_context(
+            stage = await self._inject_closed_context(
                 agent,
                 "[Project memory from Jarvis for the owner's last request, not "
                 "speech from the owner.] " + json.dumps(result, ensure_ascii=False),
@@ -1897,7 +1987,10 @@ class VoiceProjectTurns:
                 "Project voice repair delivery failed | error=%s", type(exc).__name__
             )
             return False
-        if not self._still(epoch):
+        if (
+            not self._read_current(source, epoch)
+            or self._sync_wire_transport() != transport
+        ):
             return False
         self._pending_wire = None
         self._remember_delivered(new_ids, result.get("history", ()))
@@ -1911,7 +2004,7 @@ class VoiceProjectTurns:
         self.metrics.repair_deliveries += 1
         self._diag(
             "delivered_to_model",
-            evidence_stage="context_update_returned",
+            evidence_stage=stage,
             epoch=epoch,
             via="repair",
             status=result["status"],
@@ -2268,6 +2361,7 @@ class VoiceProjectTurns:
         """Give Gemini the current project's bounded recent history once."""
         if self.request_first:
             return
+        transport = self._sync_wire_transport()
         self._fast_enabled = True
         self._fast_ready = False
         clock = RequestClock.now()
@@ -2305,7 +2399,14 @@ class VoiceProjectTurns:
             return
         private_text = bool(text)
         text = "Application clock_context: " + json.dumps(clock.as_dict()) + "\n" + text
-        await self._inject_closed_context(agent, text, private=private_text)
+        stage = await self._inject_closed_context(agent, text, private=private_text)
+        if (
+            not self._still(source_epoch)
+            or self._latest_user() is not source
+            or self._committed_selection != selection
+            or self._sync_wire_transport() != transport
+        ):
+            return
         self._fast_calendar = clock_calendar_key(clock.as_dict())
         given = [*decisions, *rows]
         self._remember_delivered(
@@ -2328,7 +2429,7 @@ class VoiceProjectTurns:
         self.metrics.preload_bytes.append(size)
         self._diag(
             "context_preloaded",
-            evidence_stage="context_update_returned",
+            evidence_stage=stage,
             epoch=self._conversation.user_activity_epoch,
             project=entry.title if entry else None,
             rows=len(rows),
@@ -2343,7 +2444,7 @@ class VoiceProjectTurns:
 
     async def _inject_closed_context(
         self, agent, text, *, request=None, private=True
-    ) -> None:
+    ) -> str:
         """Add context as a COMPLETED exchange: the labelled memory message and
         a short Jarvis acknowledgement.
 
@@ -2356,6 +2457,14 @@ class VoiceProjectTurns:
         owner-side turn the very next generation answers; it is noted as
         Jarvis's own text so an echo of it is never spoken back or saved.
         """
+        book = context_wire_book(self._session)
+        connection = book.connection if book is not None else None
+        if book is not None and (
+            connection is None or not book.content_supported
+        ):
+            # Local projection updates on a known non-mutable transport do
+            # not deliver context. Keep the existing blocking tool path.
+            raise RuntimeError("Project context content transport unsupported")
         # Mark before dispatch: even a partially failed injection may have
         # disclosed private rows. Calendar-only context contains no saved rows.
         self.private_released |= private
@@ -2388,6 +2497,17 @@ class VoiceProjectTurns:
         context = agent.chat_ctx.copy()
         context.items.extend(items)
         await agent.update_chat_ctx(context)
+        if book is None:
+            # Existing direct fixtures/other transports remain unqualified.
+            return "context_update_returned"
+        receipt = PreparedContextMessages(
+            book, connection, tuple(item.id for item in items)
+        )
+        if not await wait_for_context_wire(self._session, (receipt,)):
+            # Do not deduplicate or promote rows whose send was not observed.
+            # Private disclosure remains conservative even after a failed send.
+            raise RuntimeError("Project context content send unconfirmed")
+        return "wire_send_returned"
 
     def observe_transcription(self, event) -> None:
         """Streaming recognition (cumulative partials, then the final)."""
@@ -2404,7 +2524,8 @@ class VoiceProjectTurns:
 
     def _fast_path_allows(self, epoch) -> bool:
         self._promote_wire_delivery()
-        if self._pending_wire is not None:
+        self._promote_search_deliveries()
+        if self._pending_wire is not None or self._pending_searches:
             return False
         if self.request_first:
             return self._verified_context_allows(epoch)
@@ -2490,6 +2611,20 @@ class VoiceProjectTurns:
         """Async gate entry: lets streaming recognition catch up briefly
         before deciding, rather than withholding an ordinary answer."""
         epoch = self._conversation.user_activity_epoch
+        self._promote_wire_delivery()
+        self._promote_search_deliveries()
+        pending = self._pending_wire
+        receipts = tuple(item.receipt for item in self._pending_searches)
+        if pending is not None and pending.receipts:
+            # A blocking continuation can be received before the sender's
+            # await returns. Give that exact send a bounded scheduling window.
+            await wait_for_context_wire(
+                self._session, tuple(pending.receipts), require_all=False
+            )
+        if receipts:
+            await wait_for_context_wire(self._session, receipts)
+        if (pending is not None or receipts) and not self._still(epoch):
+            return False
         if epoch and self._renewal_deadline is not None:
             await self._ready()  # bounded wait for the fresh Hello grant
         if self.request_first:
@@ -2872,6 +3007,13 @@ class VoiceProjectTurns:
         from jarvis.memory.project_access import conversation_search_terms
         from jarvis.memory.project_routing import owner_search_scope
 
+        transport = self._sync_wire_transport()
+        if transport is not None and current_context_call_id(
+            "search_project_history"
+        ) is None:
+            return {"status": "denied", "reason": "unbound_context_call"}
+        self._promote_wire_delivery()
+        self._promote_search_deliveries()
         epoch, turn = await self._current_source()
         if turn is None:
             return {"status": "unavailable", "reason": "no_current_request"}
@@ -2961,7 +3103,6 @@ class VoiceProjectTurns:
             given.append(event.event_id)
         if not self._tool_request_current(turn, epoch):
             return _SPEAKER_NOT_VERIFIED
-        self._remember_delivered(given, rows)
         elapsed = round((monotonic() - started) * 1000, 1)
         if status == "no_match_in_named_project" and not rows and not already:
             return {
@@ -2981,6 +3122,17 @@ class VoiceProjectTurns:
             "use them. Missing is not proof it never happened.",
             "history_rules": HISTORY_RULES,
         }
+        try:
+            receipt = self._wire_result("search_project_history", payload, transport)
+        except PermissionError:
+            return {"status": "denied", "reason": "context_transport_changed"}
+        if receipt is not None:
+            self.private_released |= bool(rows)
+            self._pending_searches.append(
+                _PendingSearchDelivery(turn, epoch, tuple(given), tuple(rows), receipt)
+            )
+        else:
+            self._remember_delivered(given, rows)
         size = len(json.dumps(payload, ensure_ascii=False).encode())
         self.metrics.history_searches += 1
         self.metrics.search_ms.append(elapsed)

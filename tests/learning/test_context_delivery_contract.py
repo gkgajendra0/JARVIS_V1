@@ -11,6 +11,7 @@ from livekit.plugins.google.realtime.realtime_api import RealtimeSession
 from jarvis.voice.context_delivery import (
     MAX_RECEIPTS,
     ContextWireReceipts,
+    PreparedContextMessages,
     PreparedContextWire,
     capture_context_responses,
     enable_native_context_receipts,
@@ -152,3 +153,96 @@ async def test_wait_for_receipt_resolves_send_race_without_rebinding(reconnect):
         book.begin()
     book.record(connection, (receipt,))
     assert await pending is not reconnect
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failed", "obsolete"])
+async def test_native_injected_content_receipt_uses_exact_sdk_message(outcome):
+    from livekit.plugins.google.realtime.realtime_api import _ChatCtxContent
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    drained = asyncio.Event()
+    finish = asyncio.Event()
+    messages_queue = asyncio.Queue()
+    item_id = "jarvis:project-context:fictional"
+
+    class Wire:
+        async def send_tool_response(self, **kwargs):
+            raise AssertionError("Unexpected tool response")
+
+        async def send_client_content(self, *, turns, turn_complete):
+            assert turns[0].parts[0].text == "fictional context"
+            assert not turn_complete
+            started.set()
+            await release.wait()
+            if outcome == "failed":
+                raise RuntimeError("synthetic content failure")
+
+    wire = Wire()
+
+    async def messages():
+        yield await messages_queue.get()
+        drained.set()
+        await finish.wait()
+
+    native = SimpleNamespace(
+        _session_lock=asyncio.Lock(),
+        _session_should_close=asyncio.Event(),
+        _active_session=wire,
+        _msg_ch=messages(),
+        _unsent_item_ids={item_id},
+        _session_error=None,
+        _realtime_model=SimpleNamespace(
+            capabilities=SimpleNamespace(mutable_chat_context=True)
+        ),
+        _send_client_event=messages_queue.put_nowait,
+    )
+    native._mark_restart_needed = lambda **_: None
+    native._send_task = lambda connection: RealtimeSession._send_task(
+        native, connection
+    )
+    model = SimpleNamespace(session=lambda: native)
+    enable_native_context_receipts(model)
+    assert model.session() is native
+    book = native._jarvis_context_receipts
+    session = SimpleNamespace(
+        current_agent=SimpleNamespace(realtime_llm_session=native)
+    )
+    task = asyncio.create_task(native._send_task(wire))
+    try:
+        await asyncio.sleep(0)
+        assert book.content_supported
+        prepared = PreparedContextMessages(book, book.connection, (item_id,))
+        native._send_client_event(
+            _ChatCtxContent(
+                turns=[
+                    types.Content(
+                        role="user", parts=[types.Part(text="fictional context")]
+                    )
+                ],
+                turn_complete=False,
+                item_ids={item_id},
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert not prepared.confirmed(session)
+        if outcome == "obsolete":
+            native._active_session = object()
+        release.set()
+        if outcome == "failed":
+            await asyncio.wait_for(task, timeout=1)
+            assert native._session_error is not None
+            assert not prepared.confirmed(session)
+        else:
+            await asyncio.wait_for(drained.wait(), timeout=1)
+            assert prepared.confirmed(session) is (outcome == "success")
+            wrong = PreparedContextMessages(
+                book, book.connection, ("jarvis:project-context:other",)
+            )
+            assert not wrong.confirmed(session)
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.wait_for(task, timeout=1)
+    assert not prepared.confirmed(session)
