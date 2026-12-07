@@ -829,3 +829,35 @@ a reviewed native-output arbitration and bounded response selection contract
 for both personal and project answers, not merely a text-to-audio module.
 Do not claim the coordinator end-to-end complete or silently switch voice.
 Keep PR and CI unchanged while the architecture decision is open.
+
+### Owner decision — preserve the native Gemini conversational experience
+
+The owner rejects a change in voice, tone or way of speaking for
+memory-dependent answers. The production conversation path must retain
+the existing native Gemini voice, conversational personality and natural
+language behavior. Do not introduce a Windows speech voice, a special
+memory-answer persona, fixed English scripts as audible responses, a
+second TTS provider or an automatic alternate voice. This supersedes the
+alternate-renderer proposal above; it does not authorize new paid calls
+or a change to privacy, speaker or read authority.
+
+Remove the unactivated local synthesis experiment and its experiment-only
+tests from the active staging tree. The experiment remains inspectable in
+commit 47b9ad90. Keep the deterministic factual-text helper as an
+unwired reference/testing contract, not an audible response or an
+additional source of truth.
+
+Continue S4 on the same native conversational route: prepare and validate
+current authorized evidence before dependent generation, retain original
+request/clock/source identities and bounded continuation, enforce the
+existing output/currentness guards, preserve exact temporal roles and
+uncertainty, and assess actual native answers against the source evidence.
+Do not equate a prompt, local wire send, structured declaration or later
+transcript check with proof that unrestricted native audio is factually
+correct before it is played. The strict pre-playout entailment guarantee
+remains unqualified under the current provider interface. This owner
+decision establishes voice preservation, not a waiver of qualification
+criteria or permission to represent that guarantee as implemented.
+
+No change to existing voice configuration, runtime playback, acceptance
+thresholds, original PR or CI. No tests executed at this checkpoint.
