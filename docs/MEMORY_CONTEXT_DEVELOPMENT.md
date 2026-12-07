@@ -795,3 +795,37 @@ memory recall or asserting a guarantee from post-playout validation.
 A privacy-safe in-memory local speech route or expressly authorized
 provider-backed renderer needs an architecture choice. No CI, paid
 calls, live tests, deployment or qualification occurred.
+
+### Staging continuation — bounded local factual synthesis
+
+Microsoft System.Speech supports SetOutputToAudioStream(Stream,
+SpeechAudioFormatInfo) and selection of installed voices:
+https://learn.microsoft.com/en-us/dotnet/api/system.speech.synthesis.speechsynthesizer.setoutputtoaudiostream?view=netframework-4.8.1
+and
+https://learn.microsoft.com/en-us/dotnet/api/system.speech.synthesis.speechsynthesizer.getinstalledvoices?view=netframework-4.8.1.
+
+Add an isolated preparation component (voice/local_factual_speech.py):
+a fixed Windows PowerShell program reads the approved voice and prepared
+text over stdin, synthesizes 24 kHz mono PCM to MemoryStream, and returns
+bounded bytes over stdout. No private command-line argument, temporary
+WAV, external TTS request, output device access or raw subprocess error
+logging. Check caller-supplied currentness before and after synthesis;
+bound text/PCM/time, and kill/reap the process on cancellation or failure.
+The installed engine must itself be approved and qualified as local;
+System.Speech selection alone does not certify an arbitrary installed
+engine's data handling. Seven parameterized regression cases exercise
+the Python boundary with fake subprocesses. No real synthesis or tests
+have been executed.
+
+The component is not a new production speaker. Before choosing/activating
+it, owner must resolve the conflict between the original native streaming
+requirement and the strict pre-speech factual guarantee. Local rendering
+may have a different voice, weaker multilingual pronunciation, and
+different latency. No additional cloud or paid provider has been authorized.
+A native-only implementation can retain existing authorization, retrieval,
+receipt and interruption checks, but cannot enforce pre-playout factual
+entailment of unrestricted generated audio. The strict path requires
+a reviewed native-output arbitration and bounded response selection contract
+for both personal and project answers, not merely a text-to-audio module.
+Do not claim the coordinator end-to-end complete or silently switch voice.
+Keep PR and CI unchanged while the architecture decision is open.
