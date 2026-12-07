@@ -1,6 +1,8 @@
 """Coordinator contracts across named, ranked and inventory reads."""
 
+import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from context_query_helpers import context_session
@@ -161,3 +163,93 @@ async def test_authorized_session_prepares_named_plan_before_supporting_list(lea
         assert second["status"] == "selected"
         assert second["required_evidence"] == first["required_evidence"]
         assert all(f["scope_key"] == "owned_item.vehicle" for f in second["facts"])
+
+
+@pytest.mark.asyncio
+async def test_blocking_tool_completes_named_pages_before_sdk_queue(learning):
+    from google.genai import types
+    from livekit.agents import llm
+    from livekit.plugins.google.realtime.realtime_api import RealtimeSession
+
+    from jarvis.voice.personal_context import PersonalContextAgentTools
+
+    await seed_vehicles(
+        learning, 2, details=lambda i: f"{i} " + "fictional touring kit " * 38
+    )
+    question = "Compare Vehicle 00 and Vehicle 01."
+    requests = [
+        {"scope_key": "owned_item.vehicle", "target_quote": name}
+        for name in ("Vehicle 00", "Vehicle 01")
+    ]
+    async with context_session(learning, question) as (session, _, _):
+        first = await session.query_for_question(requests)
+        assert first["required_evidence"]["status"] == "continuation_required"
+        assert len(first["facts"]) == 1
+    async with context_session(learning, question) as (session, _, _):
+        tool = PersonalContextAgentTools(session).read_personal_context_for_question
+        packet = await tool({"requests": requests})
+        assert packet["status"] == "selected"
+        assert packet["required_evidence"]["status"] == "prepared"
+        assert packet["paging"]["prepared_pages"] == [
+            {"from": 1, "to": 1},
+            {"from": 2, "to": 2},
+        ]
+        assert [fact["evidence_ref"] for fact in packet["facts"]] == [1, 2]
+        for fact in packet["facts"]:
+            assert (
+                len(json.dumps([fact], ensure_ascii=False, separators=(",", ":")).encode())
+                <= PAGE_BYTES
+            )
+        events = []
+        native = SimpleNamespace(
+            _chat_ctx=llm.ChatContext.empty(),
+            _unsent_item_ids=set(),
+            _opts=SimpleNamespace(
+                vertexai=False,
+                tool_behavior=types.Behavior.BLOCKING,
+                tool_response_scheduling=None,
+            ),
+            _realtime_model=SimpleNamespace(
+                capabilities=SimpleNamespace(mutable_chat_context=False)
+            ),
+            _send_client_event=events.append,
+        )
+        output = llm.FunctionCallOutput(
+            name="read_personal_context_for_question",
+            call_id="fictional-call",
+            output=json.dumps(packet),
+            is_error=False,
+        )
+        RealtimeSession._sync_chat_ctx(native, llm.ChatContext(items=[output]))
+        assert len(events) == 1
+        response = events[0].function_responses[0]
+        assert response.id == "fictional-call"
+        assert response.name == "read_personal_context_for_question"
+        assert json.loads(response.response["output"]) == packet
+        assert output.id in native._unsent_item_ids
+
+
+@pytest.mark.asyncio
+async def test_failed_required_continuation_releases_no_batch(learning, monkeypatch):
+    await seed_vehicles(
+        learning, 2, details=lambda i: f"{i} " + "fictional touring kit " * 38
+    )
+    requests = [
+        {"scope_key": "owned_item.vehicle", "target_quote": name}
+        for name in ("Vehicle 00", "Vehicle 01")
+    ]
+    async with context_session(
+        learning, "Compare Vehicle 00 and Vehicle 01."
+    ) as (session, _, _):
+        original = session._query_for_question
+
+        async def fail_next(requests, page_token, **kwargs):
+            if page_token is not None:
+                return {"status": "denied"}
+            return await original(requests, page_token, **kwargs)
+
+        monkeypatch.setattr(session, "_query_for_question", fail_next)
+        packet = await session.query_for_question(requests, complete_required=True)
+        assert packet["status"] == "denied"
+        assert packet["facts"] == []
+        assert not await session.allow_audio()

@@ -787,19 +787,70 @@ class PersonalContextSession:
             return "invalid"
 
     async def query_for_question(
-        self, requests: object, page_token: object = None
+        self,
+        requests: object,
+        page_token: object = None,
+        *,
+        complete_required: bool = False,
     ) -> dict[str, object]:
         async with self._context_lock:
             turn = self._latest_turn()
             clock = self.clock_context
-            result = annotate_lookup(
-                await self._query_for_question(
-                    requests, page_token, expected_turn=turn, clock_context=clock
-                ),
-                requests,
-            )
+
+            async def prepare(token):
+                return await self._query_for_question(
+                    requests, token, expected_turn=turn, clock_context=clock
+                )
+
+            result = await prepare(page_token)
+            if complete_required and result.get("status") == "selected":
+                result = await self._prepare_required_pages(result, prepare)
+            result = annotate_lookup(result, requests)
             result["clock_context"] = clock.as_dict()
             return result
+
+    async def _prepare_required_pages(self, first, prepare):
+        """Complete the named prefix before returning a blocking reply result.
+
+        Consume only the existing signed next-page tokens under the same
+        lock, request, clock and authorization. Each page retains its normal
+        fact-byte/item bound, and the whole turn retains its existing extra
+        page limit. Do not auto-enumerate optional supporting inventory.
+        Preparation is not provider receipt or playback.
+        """
+        pages = [first]
+        result = first
+        for _ in range(MAX_EXTRA_PAGES):
+            coverage = result.get("required_evidence") or {}
+            token = result["paging"].get("next_page")
+            if not coverage.get("remaining") or not token:
+                break
+            result = await prepare(token)
+            if result.get("status") != "selected":
+                # Nothing from this unreturned batch may escape on failure.
+                self.close()
+                return {
+                    "status": result["status"],
+                    "facts": [],
+                    "reason": "required_evidence_continuation_failed",
+                }
+            pages.append(result)
+        if len(pages) == 1:
+            return first
+        result["facts"] = [fact for page in pages for fact in page["facts"]]
+        ranges = [page["paging"]["this_page"] for page in pages]
+        result["paging"]["prepared_pages"] = ranges
+        result["paging"]["list_rule"] += (
+            " This blocking result also includes the facts from the earlier "
+            "prepared_pages ranges. The page and this_page fields name the "
+            "last underlying page; use all facts in this result."
+        )
+        from jarvis.memory.request_clock import personal_calendar_guidance
+
+        guidance = personal_calendar_guidance(result["facts"])
+        if guidance:
+            result["calendar_guidance"] = guidance
+        return result
 
     def _page_token(self, projection, page):
         """A token for the page after ``projection``, or None when the list is
@@ -1665,9 +1716,9 @@ class PersonalContextAgentTools:
         )
         requests = raw_arguments["requests"] if valid else None
         page_token = raw_arguments.get("page_token") if valid else None
-        if page_token is None:
-            return await self._session.query_for_question(requests)
-        return await self._session.query_for_question(requests, page_token)
+        return await self._session.query_for_question(
+            requests, page_token, complete_required=True
+        )
 
     @function_tool()
     async def resume_conversation_topic(self, topic: str) -> dict:

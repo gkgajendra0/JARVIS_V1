@@ -1205,9 +1205,9 @@ class TextDriver:
             if name == "read_personal_context_for_question":
                 requests = arguments["requests"]
                 token = arguments.get("page_token")
-                if token is None:
-                    return await personal.query_for_question(requests)
-                return await personal.query_for_question(requests, token)
+                return await personal.query_for_question(
+                    requests, token, complete_required=True
+                )
             if name == "personal_context_catalog":
                 return await personal.catalog()
             if name == "read_personal_context":

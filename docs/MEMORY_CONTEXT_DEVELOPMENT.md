@@ -414,3 +414,31 @@ Correct both exactly, and make the new personal-interloper test start a real
 activity before observing its canonical owner turn, rather than borrowing the
 text fixture's activity-free transcript. No access rule or frozen evaluator
 is relaxed. Await the next exact-head Linux/Windows checks before promotion.
+
+
+### S4a bounded blocking named-evidence preparation
+
+The exact pinned [LiveKit 1.8.3 realtime adapter](https://github.com/livekit/agents/blob/livekit-agents%401.8.3/livekit-plugins/livekit-plugins-google/livekit/plugins/google/realtime/realtime_api.py)
+constructs a separate tool-response event in _sync_chat_ctx, queues it
+with the original function call identity, and awaits send_tool_response
+in its sender. The upstream [serializer](https://github.com/livekit/agents/blob/livekit-agents%401.8.3/livekit-plugins/livekit-plugins-google/livekit/plugins/google/utils.py)
+wraps the tool output string in response.output. This establishes a concrete
+blocking result boundary, not a server acknowledgement. An unsent item ID
+is evidence of queued work, not model visibility.
+
+Native personal query tools and the controlled development reply driver
+now opt into completing a selected named prefix under the original context
+lock, immutable clock, bound turn, existing signed tokens, per-page limits
+and three-extra-page ceiling. One blocking result contains those logical
+pages, explicitly identified by prepared_pages. No additional model call,
+new scope, unbounded enumeration or new read authority. Generic/list-only
+requests retain existing explicit pagination; the separate controlled
+project packet path keeps its existing one-page budget. If a required
+continuation fails authorization or snapshot validation, discard the
+unreturned batch and retire the session. Required oversized details remain
+incomplete, not invented. Regression uses real authorized storage, the
+registered tool and the pinned SDK queue serializer, plus a failed
+continuation test. SDK queue proof is not physical provider/output proof;
+tests and native acceptance remain necessary. Native streaming typed
+claim validation, confirmed delivery and actual learning-note attribution
+remain unqualified. Do not infer these from this preparation change.
