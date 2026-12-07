@@ -142,7 +142,7 @@ async def test_follow_up_checks_live_owner_turn_and_preserves_local_context(tran
 @pytest.mark.asyncio
 @pytest.mark.parametrize("completion", ["completed", "interrupted", "wrong_item"])
 async def test_native_followup_records_only_exact_completed_canonical_question(
-    completion
+    completion,
 ):
     from jarvis.memory.learning_clarification import ALTERNATIVES
 

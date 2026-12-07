@@ -923,6 +923,29 @@ async def test_full_scripted_run_passes_every_automatic_check(lab):
         if e.get("kind") == "driver_step"
     )
     assert driver_calls and max(driver_calls.values()) == 1
+    # Each successful controlled request records exactly the evidence it
+    # contained. A later tool result must not appear in an earlier receipt.
+    import hashlib
+
+    steps = [
+        e
+        for e in events
+        if e.get("kind") == "driver_step" and e.get("status") == "ok"
+    ]
+    assert any(e["input"]["tool_results"] for e in steps)
+    for event in steps:
+        evidence = event["input"]["tool_results"]
+        encoded = json.dumps(
+            evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        assert event["evidence_receipt"] == {
+            "stage": "controlled_request_returned",
+            "tool_result_count": len(evidence),
+            "tool_results_sha256": hashlib.sha256(encoded).hexdigest(),
+            "tool_results_bytes": len(encoded),
+        }
+        if event["index"] == 0:
+            assert not evidence
 
 
 @pytest.mark.asyncio
@@ -2738,9 +2761,9 @@ async def test_amendment_2_unasked_alternatives_cannot_be_confirmed(lab, monkeyp
     assert checks["no destination options stored before confirmation"]["status"] == (
         acceptance.PASS
     )
-    assert checks["destination options [Ladakh, winter Spiti], undecided"]["status"] == (
-        acceptance.FAIL
-    )
+    assert checks["destination options [Ladakh, winter Spiti], undecided"][
+        "status"
+    ] == (acceptance.FAIL)
     first_reply = next(
         e
         for e in log.read(log.events)

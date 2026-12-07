@@ -44,6 +44,7 @@ import json
 import random
 import re
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -1138,7 +1139,9 @@ class TextDriver:
                 "clock_context": clock.as_dict(),
                 "conversation": session_turns,
                 "latest_owner_utterance": step.text,
-                "tool_results": results,
+                # Freeze this request's evidence, not the subsequently growing
+                # tool-result list. This is the actual input to this model step.
+                "tool_results": deepcopy(results),
                 "available_tools": [
                     {"name": n, "description": descriptions[n]} for n in names
                 ],
@@ -1165,6 +1168,12 @@ class TextDriver:
                 group=group, step=step, index=index, request=request
             )
             action = telemetry.parsed.response
+            # A successful structured reply acknowledges this controlled text
+            # request, not each fact's semantic use, nor native voice delivery.
+            evidence = payload["tool_results"]
+            encoded = json.dumps(
+                evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
             row = {
                 "group": group,
                 "step_id": step.id,
@@ -1173,6 +1182,12 @@ class TextDriver:
                 "attempt": attempt,
                 "status": "ok",
                 "input": payload,
+                "evidence_receipt": {
+                    "stage": "controlled_request_returned",
+                    "tool_result_count": len(evidence),
+                    "tool_results_sha256": hashlib.sha256(encoded).hexdigest(),
+                    "tool_results_bytes": len(encoded),
+                },
                 "output": action.model_dump(mode="json"),
                 "usage": dict(getattr(telemetry, "usage", {}) or {}),
                 "latency_ms": round((time.perf_counter() - started) * 1000),

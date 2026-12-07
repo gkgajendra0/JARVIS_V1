@@ -578,3 +578,24 @@ model call; exact-head CI pending.
 S2 remains subject to actual model/voice qualification. S4 provider
 dispatch versus model-visible evidence, typed claim validation and S6
 qualification remain open. No merge, deploy, migration or held-out access.
+
+### S4a — Controlled request evidence accounting
+
+CI [47804387485](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47804387485)
+on 18617c11 failed Ruff formatting in two new test files; Linux and Windows
+pytest were skipped, so S2c has not been test-verified. Apply exactly the
+formatter's reported changes, retaining all assertions.
+
+In `voice/personal_memory_acceptance.py`, freeze the actual accumulated tool
+results in each controlled model-step input and record a successful-request
+receipt (canonical JSON SHA-256, byte count, result count) only after that
+step returns a structured response. The existing full scripted acceptance
+test checks each receipt against its actual logged input, including empty
+first-step evidence. No new provider call, tool execution, retry, authority,
+or acceptance threshold. This establishes request-payload accounting for
+controlled text, not proof of semantic use of each fact, and cannot be
+substituted for a native provider acknowledgement or physical playback.
+Native SDK queue/transport delivery, project delivery accounting/gating,
+and typed factual response validation before speech remain open. No
+implementation or qualification is declared complete from this checkpoint.
+Exact-head CI pending; no merge, deploy, migration or sealed case access.
