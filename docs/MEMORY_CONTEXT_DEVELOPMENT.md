@@ -762,3 +762,36 @@ changes, no held-out opening or deployment.
 This is a consolidated staging checkpoint, not a finished development
 or qualification verdict. S4's full native output guarantee and S6 are
 open. Formatter/lint and offline integration tests have not been run.
+
+### Staging continuation — deterministic factual text preparation
+
+The current scripted speech renderer (voice/scripted_speech.py) uses
+a separate cloud TTS provider/credential lane. The Windows local status
+speaker (voice/local_status_speech.py) passes fixed status text in an
+encoded PowerShell command and writes temporary WAV data. Neither is
+approved for arbitrary protected owner facts by this charter. Reusing
+either silently would change data handling and/or cost. No new renderer
+is enabled.
+
+Extend the existing typed claim module with deterministic, bounded text
+preparation from validated evidence refs and canonical values only.
+Preserve record identity as a saved description; distinguish telling,
+recording, event dates and date basis; preserve undecided options and
+explicit unknown outcomes. Never return model-generated prose, claim
+an exhaustive inventory, or turn an unsupported/missing value into
+an invented fact. This is an English-only conservative contract;
+unsupported structured values fail closed, and there is no assertion
+that the chosen declarations fully answer the request. Five new source
+regression cases cover date roles, alternatives, past-outcome unknown,
+absent declarations, unsupported shapes, mismatches and output bounds.
+
+This text preparation is not wired into production speech. Remaining
+S4 design work is a protected renderer and native response arbitration
+that accepts only that validated script, binds to current authorization,
+handles playback cancellation and language, and never lets concurrent
+native audio bypass it. The same requirement remains for project factual
+answers. Existing native voice remains unchanged rather than disabling
+memory recall or asserting a guarantee from post-playout validation.
+A privacy-safe in-memory local speech route or expressly authorized
+provider-backed renderer needs an architecture choice. No CI, paid
+calls, live tests, deployment or qualification occurred.

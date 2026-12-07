@@ -6,6 +6,7 @@ import pytest
 
 from jarvis.memory.context_response_claims import (
     ContextResponseClaim,
+    prepare_factual_text,
     validate_context_claims,
 )
 
@@ -139,3 +140,46 @@ def test_duplicate_ref_or_denial_cannot_supply_evidence():
 def test_no_declarations_is_not_a_verified_answer():
     assert validate_context_claims([], _packet())["status"] == "not_declared"
     assert validate_context_claims([], [])["status"] == "no_selected_evidence"
+
+
+def test_deterministic_preparation_preserves_roles_and_undecided_plan():
+    packets = _packet()
+    fact = packets[0]["result"]["facts"][0]
+    fact["text"] = "Fictional January trip"
+    claims = [
+        _claim("event_time", "calendar.temporal", fact["calendar"]["temporal"]),
+        _claim("telling_time", "told.date", fact["told"]["date"]),
+        _claim("plan_detail", "slots.vehicle", fact["slots"]["vehicle"]),
+    ]
+    result = prepare_factual_text(claims, packets)
+    assert result is not None
+    assert result.claim_count == 3
+    assert not result.complete_coverage
+    assert "Saved record: Fictional January trip." in result.text
+    assert "January 2026" in result.text
+    assert "inferred_year" in result.text
+    assert "Telling date: 2026-11-20." in result.text
+    assert "train or bus" in result.text
+    assert "No choice is recorded" in result.text
+    assert "whether it happened is unknown" in result.text
+    assert "not a complete memory inventory" in result.text
+    assert "2026-12-01" not in result.text
+
+
+@pytest.mark.parametrize("case", ["missing", "wrong_value", "too_large", "unsupported"])
+def test_deterministic_preparation_fails_closed(case):
+    packets = _packet()
+    fact = packets[0]["result"]["facts"][0]
+    fact["text"] = "Fictional January trip"
+    claims = [_claim("plan_status", "plan_status", "planned")]
+    max_bytes = 4000
+    if case == "missing":
+        claims = []
+    elif case == "wrong_value":
+        claims = [_claim("plan_status", "plan_status", "done")]
+    elif case == "too_large":
+        max_bytes = 10
+    else:
+        fact["details"] = {"unsupported": True}
+        claims = [_claim("fact", "details", fact["details"])]
+    assert prepare_factual_text(claims, packets, max_bytes=max_bytes) is None

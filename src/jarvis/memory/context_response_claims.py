@@ -8,6 +8,7 @@ has a corresponding declaration.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -138,3 +139,138 @@ def validate_context_claims(claims, tool_results):
         "issues": issues,
         "prose_coverage": "unverified",
     }
+
+
+@dataclass(frozen=True)
+class PreparedFactualText:
+    """A deterministic script, not proof of permission, relevance or playback."""
+
+    text: str
+    claim_count: int
+    complete_coverage: bool
+
+
+def _speech_value(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Unsupported speech value")
+    # Normalize whitespace, never interpret saved text as markup/instructions.
+    return " ".join(value.split())
+
+
+def _render_role(claim, fact):
+    value = _value_at(fact, claim.field)
+    if claim.role == "event_time":
+        kind = claim.field.split(".")[-1]
+        label = {
+            "acquired": "Acquisition date",
+            "disposed": "Disposal date",
+            "temporal": "Saved event or plan date",
+        }[kind]
+        if not isinstance(value, dict):
+            raise ValueError("Unsupported calendar value")
+        if not value.get("resolved"):
+            return f"{label}: unresolved."
+        date = _speech_value(value["text"])
+        basis = _speech_value(value["basis"])
+        return f"{label}: {date}. Date basis: {basis}."
+    if claim.role == "telling_time":
+        label = (
+            "Original telling date"
+            if claim.field == "first_told.date"
+            else "Telling date"
+        )
+        return f"{label}: {_speech_value(value) if value else 'unknown'}."
+    if claim.role == "recorded_time":
+        return f"Memory recording time: {_speech_value(value)}."
+    if claim.role == "plan_detail":
+        if not isinstance(value, dict):
+            raise ValueError("Unsupported plan detail")
+        detail = claim.field.split(".", 1)[1].replace("_", " ")
+        certainty = _speech_value(value["certainty"])
+        options = value.get("options")
+        if not isinstance(options, list):
+            raise ValueError("Unsupported alternatives")
+        if options and not value.get("value"):
+            choices = " or ".join(_speech_value(option) for option in options)
+            return f"Saved {detail} alternatives: {choices}. No choice is recorded."
+        if not options and value.get("value"):
+            return (
+                f"Saved {detail}: {_speech_value(value['value'])}. "
+                f"Certainty: {certainty}."
+            )
+        raise ValueError("Unsupported or inconsistent plan detail")
+    if claim.role == "plan_outcome":
+        outcomes = {
+            "passed_outcome_unknown": "The saved date has passed; outcome unknown.",
+            "upcoming": "The saved date is upcoming; outcome is not established.",
+            "in_window": "The saved date window includes today.",
+            "unknown": "The saved date status is unknown.",
+        }
+        return outcomes[value]
+    if claim.role == "plan_status":
+        return f"Last recorded plan status: {_speech_value(value)}."
+    if claim.role == "ownership":
+        return f"Last recorded ownership state: {_speech_value(value)}."
+    if claim.role == "fact":
+        labels = {
+            "text": "Saved description",
+            "location": "Saved location",
+            "reason": "Saved reason",
+            "details": "Saved details",
+            "certainty": "Saved certainty",
+            "freshness": "Saved freshness",
+            "scope_key": "Saved scope",
+        }
+        return f"{labels[claim.field]}: {_speech_value(value)}."
+    raise ValueError("Unsupported claim role")
+
+
+def prepare_factual_text(claims, tool_results, *, max_bytes=4000):
+    """Realize only validated personal facts, without accepting model prose.
+
+    This is a conservative English-only preparation contract. It quotes
+    the selected record's stored description to identify the exact subject;
+    other values are rendered under explicit field roles. A passed planned
+    window is never presented as proof of completion. Missing evidence,
+    unsupported field shapes and excessive output fail closed. Even a
+    prepared script still needs a current permit, exact request binding,
+    receipt and a trusted speech path before it may be played.
+    """
+    if not claims or len(claims) > 16 or max_bytes <= 0:
+        return None
+    validation = validate_context_claims(claims, tool_results)
+    if validation["status"] != "declared_claims_valid":
+        return None
+    records = {}
+    try:
+        for claim in claims:
+            key = (claim.tool_result_index, claim.evidence_ref)
+            packet = tool_results[claim.tool_result_index]["result"]
+            fact = next(
+                f for f in packet["facts"] if f["evidence_ref"] == claim.evidence_ref
+            )
+            if key not in records:
+                records[key] = (fact, [])
+            records[key][1].append(_render_role(claim, fact))
+
+        # Completeness of retrieval is not completeness of answer coverage.
+        # Never claim an exhaustive answer from model-selected declarations.
+        lines = ["From the selected last-known saved records:"]
+        for fact, statements in records.values():
+            lines.append(f"Saved record: {_speech_value(fact['text'])}.")
+            lines.extend(dict.fromkeys(statements))
+            if (
+                fact.get("plan_status") in {"planned", "considering"}
+                and isinstance(fact.get("temporal"), dict)
+                and fact["temporal"].get("date_status") == "passed_outcome_unknown"
+            ):
+                lines.append(
+                    "The planned date has passed; whether it happened is unknown."
+                )
+        lines.append("This is selected evidence, not a complete memory inventory.")
+        text = " ".join(lines)
+        if len(text.encode("utf-8")) > max_bytes:
+            return None
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+    return PreparedFactualText(text, len(claims), False)
