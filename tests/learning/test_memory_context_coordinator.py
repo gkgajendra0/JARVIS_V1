@@ -196,10 +196,8 @@ async def test_blocking_tool_completes_named_pages_before_sdk_queue(learning):
         ]
         assert [fact["evidence_ref"] for fact in packet["facts"]] == [1, 2]
         for fact in packet["facts"]:
-            assert (
-                len(json.dumps([fact], ensure_ascii=False, separators=(",", ":")).encode())
-                <= PAGE_BYTES
-            )
+            encoded = json.dumps([fact], ensure_ascii=False, separators=(",", ":"))
+            assert len(encoded.encode()) <= PAGE_BYTES
         events = []
         native = SimpleNamespace(
             _chat_ctx=llm.ChatContext.empty(),
