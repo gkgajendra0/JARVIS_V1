@@ -9,8 +9,16 @@ param(
     [string]$MachineProfile = "",
     [switch]$ResumeLab,
     [switch]$Baseline,
+    # Isolated native voice with protected personal tools, no project context.
+    [switch]$OnDemandPersonal,
+    # With -OnDemandPersonal: isolate the automatic wake-acknowledgement race.
+    [switch]$QuietWake,
     # Lab only: keep DPAPI-sealed post-wake audio + per-turn records in this lab.
     [switch]$RecordDiagnostics,
+    # Opt-in restricted speaker-evidence lab: bounded Free parallel transcription.
+    [switch]$ParallelInput,
+    # With -ParallelInput or -OnDemandPersonal: sealed acoustic evidence; no tuning.
+    [switch]$AcousticEvidence,
     # A/B only: no session preload; every request calls prepare_project_turn.
     [switch]$ToolOnlyMemory,
     # One focused live qualification (normal tools + project memory); implies diagnostics.
@@ -20,8 +28,16 @@ param(
     # -SeedVoiceEval first.
     [switch]$PersonalContext,
     # With -PersonalContext: keep production's automatic learning on (learned
-    # facts go into this lab's memory only).
+    # facts go into this lab's memory only); also expose production receipt/status
+    # and explicit memory tools, retaining their existing authorization checks.
     [switch]$PersonalLearning,
+    # With -PersonalContext: score each transcript against the enrolled owner voice
+    # (template copied into the lab) and enforce the R2-D candidates in the lab only.
+    [switch]$SpeakerEvidence,
+    # As -SpeakerEvidence, but observe only: scores logged, nothing enforced.
+    [switch]$SpeakerEvidenceObserve,
+    # After a -RecordDiagnostics run: rescore its utterances (numbers only).
+    [switch]$RescoreSpeakerEvidence,
     # Decrypt the latest diagnostics run into a local HTML report (no voice run).
     [switch]$DiagnosticsReport,
     # Delete all diagnostics recordings, records and reports of this lab.
@@ -46,6 +62,17 @@ if ($GradeQualification) {
         $env:PYTHONPATH = Join-Path $source "src"
         & $python -X utf8 -m jarvis.voice.project_voice_qualification --lab-root $profile
         if ($LASTEXITCODE -ne 0) { throw "Qualification grading failed." }
+    } finally { $env:PYTHONPATH = $oldPath }
+    return
+}
+if ($RescoreSpeakerEvidence) {
+    if (-not (Test-Path (Join-Path $profile "project-memory.marker") -PathType Leaf)) { throw "Marked profile unavailable." }
+    $oldPath = $env:PYTHONPATH
+    try {
+        $env:PYTHONPATH = Join-Path $source "src"
+        $out = & $python -X utf8 -m jarvis.voice.speaker_evidence_rescore --lab-root $profile
+        if ($LASTEXITCODE -ne 0) { throw "Speaker evidence rescoring failed." }
+        Write-Host ("Scores only (no audio): {0}" -f $out)
     } finally { $env:PYTHONPATH = $oldPath }
     return
 }
@@ -85,10 +112,16 @@ try {
     if ($MachineProfile) { $arguments += @("--profile", $MachineProfile) }
     if ($ResumeLab) { $arguments += "--resume-lab" }
     if ($Baseline) { $arguments += "--baseline" }
+    if ($OnDemandPersonal) { $arguments += "--on-demand-personal" }
+    if ($QuietWake) { $arguments += "--quiet-wake" }
     if ($RecordDiagnostics) { $arguments += "--record-diagnostics" }
+    if ($ParallelInput) { $arguments += "--parallel-input" }
+    if ($AcousticEvidence) { $arguments += "--acoustic-evidence" }
     if ($ToolOnlyMemory) { $arguments += "--tool-only-memory" }
     if ($PersonalContext) { $arguments += "--personal-context" }
     if ($PersonalLearning) { $arguments += "--personal-learning" }
+    if ($SpeakerEvidence) { $arguments += "--speaker-evidence" }
+    if ($SpeakerEvidenceObserve) { $arguments += "--speaker-evidence-observe" }
     if ($Qualification) {
         $arguments += "--qualification"
         if (-not $RecordDiagnostics) { $arguments += "--record-diagnostics" }

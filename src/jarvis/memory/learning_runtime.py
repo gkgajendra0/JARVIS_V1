@@ -29,6 +29,7 @@ from .learning_controls import category_veto, suppression_binding
 from .learning_diagnostics import log_learning
 from .learning_limits import INFERENCE_TIMEOUT, PROCESSING_BUDGET
 from .learning_policy import LearningPolicy, ground_plan_label
+from .memory_receipts import MemoryReceipts
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +60,25 @@ def _already_held(note, entry) -> bool:
     )
 
 
+def _mutation_label(mutation, catalog):
+    """The display name of the fact a committed mutation wrote or withdrew."""
+    value = mutation.draft.value if mutation.draft is not None else None
+    if isinstance(value, dict) and value.get("label"):
+        return str(value["label"])
+    if isinstance(value, str) and value:
+        return value
+    for entry in catalog.entries:
+        if entry.assertion_id == mutation.expected_assertion_id:
+            try:
+                return json.loads(entry.value).get("label")
+            except (TypeError, ValueError, AttributeError):
+                return None
+    return None
+
+
+_UNSET = object()
+
+
 class PersonalLearningRuntime:
     def __init__(
         self,
@@ -75,8 +95,13 @@ class PersonalLearningRuntime:
         sleep=asyncio.sleep,
         rng=random.random,
         clarification_observer=None,
+        receipts=None,
     ):
         self.authority, self.service = authority, service
+        # What learning verifiably did per owner turn (memory_receipts): the
+        # only basis on which a reply may say something was saved.
+        self.receipts = receipts if receipts is not None else MemoryReceipts()
+        self._turn_ops = []
         self.extractor, self.resolver, self.reconciler = extractor, resolver, reconciler
         self.clock, self.status_observer = clock, status_observer
         # Content-free record of every provider attempt that failed and what
@@ -100,7 +125,9 @@ class PersonalLearningRuntime:
         self._inflight_receipt = None
         self._closed = False
         self._grant = None
+        self._speaker_evidence = None
         self._settlements = {}
+        self._admissions = set()
         self._processed = self._committed = self._dropped = 0
         self._reason = "ready"
         self._unavailable_reported = False
@@ -137,15 +164,24 @@ class PersonalLearningRuntime:
         if self.status_observer:
             self.status_observer(self.status())
 
-    def bind(self, conversation, grant, *, reply_settlement=None):
+    def bind(
+        self, conversation, grant, *, speaker_evidence=None, reply_settlement=None
+    ):
         self._grant = grant
+        self._speaker_evidence = speaker_evidence
         if reply_settlement is not None:
             self._settlements[conversation.session_id] = reply_settlement
-        return lambda turn: self.observe_turn(conversation, turn, grant)
+        # Each bound conversation keeps its own evidence book.
+        return lambda turn: self.observe_turn(
+            conversation, turn, grant, speaker_evidence=speaker_evidence
+        )
 
-    def observe_turn(self, conversation, turn, grant):
+    def observe_turn(self, conversation, turn, grant, *, speaker_evidence=_UNSET):
         if self._closed or turn.turn_id in self._seen:
             return
+        evidence = (
+            self._speaker_evidence if speaker_evidence is _UNSET else speaker_evidence
+        )
         try:
             source = AcceptedLearningSource.from_turn(
                 self.authority.runtime_id_for(grant),
@@ -157,77 +193,178 @@ class PersonalLearningRuntime:
                 raise PermissionError("input limit")
             self._seen.add(turn.turn_id)
             self.authority.observe_accepted_input(grant, turn.turn_id)
-            categories = category_veto(source.text)
-            if categories:
-                self._vetoed.add(turn.turn_id)
-                self.invalidate_sources()
-                if any(
-                    set(categories) <= set(keys) for keys in self._controls.values()
-                ):
-                    self._report("category_suppression_pending")
-                    return
-                self.authority.register_source(grant, source.receipt_id, source=source)
-                self._pending[source.receipt_id] = (source, grant)
-                self._controls[source.receipt_id] = categories
-                self._enqueue(source.receipt_id)
-                return
-            if not LearningPolicy.source_allowed(source):
-                self._vetoed.add(turn.turn_id)
-                self.invalidate_sources(turn_id=turn.turn_id)
-                log_learning(
-                    self.diagnostics, source, "source", "rejected", reason="source_veto"
+            if evidence is not None and evidence.enforcing:
+                # Everything this turn could change (a fact, or a category
+                # privacy control) waits for the speaker evidence: only the
+                # owner's own speech is acted on. memory_status reports it as
+                # still processing meanwhile.
+                self.receipts.learning_started(source.session_id, source.turn_id)
+                task = asyncio.create_task(
+                    self._admit_after_evidence(evidence, source, turn, grant),
+                    name="jarvis-learning-speaker-evidence",
                 )
-                self._report("source_veto")
+                self._admissions.add(task)
+                task.add_done_callback(self._admissions.discard)
+                task.add_done_callback(
+                    lambda t, s=source: (
+                        self.receipts.learning_finished(
+                            s.session_id, s.turn_id, "closed"
+                        )
+                        if t.cancelled()
+                        else None
+                    )
+                )
                 return
-            # Remove vetoed/pre-forget context before any provider receives it.
-            turns = tuple(
-                t
-                for t in source.turns
-                if t.turn_id not in self._vetoed
-                and LearningPolicy.source_allowed(replace(source, turns=(t,)))
-                and (self._window_cutoff is None or t.accepted_at > self._window_cutoff)
-            )
-            if not turns or turns[-1] is not turn:
-                raise PermissionError("stale input")
-            source = replace(
-                source,
-                turns=turns,
-                digest=hashlib.sha256(
-                    json.dumps(
-                        [(t.turn_id, t.text) for t in turns], ensure_ascii=False
-                    ).encode()
-                ).hexdigest(),
-            )
-            if self._queue.full():
-                self._dropped += 1
-                self._report("queue_full")
+            self._route(source, turn, grant)
+        except (ValueError, PermissionError) as exc:
+            self._source_denied(turn, exc, grant)
+
+    def _route(self, source, turn, grant, *, receipt_started=False):
+        """A category privacy control, or an ordinary learning source."""
+        categories = category_veto(source.text)
+        if categories:
+            self._vetoed.add(turn.turn_id)
+            self.invalidate_sources()
+            if any(set(categories) <= set(keys) for keys in self._controls.values()):
+                if receipt_started:
+                    self.receipts.learning_finished(
+                        source.session_id,
+                        source.turn_id,
+                        "category_suppression_pending",
+                    )
+                self._report("category_suppression_pending")
                 return
             self.authority.register_source(grant, source.receipt_id, source=source)
             self._pending[source.receipt_id] = (source, grant)
-            log_learning(self.diagnostics, source, "source", "queued", text=source.text)
+            self._controls[source.receipt_id] = categories
+            if not receipt_started:
+                self.receipts.learning_started(source.session_id, source.turn_id)
             self._enqueue(source.receipt_id)
+            return
+        if not LearningPolicy.source_allowed(source):
+            self._vetoed.add(turn.turn_id)
+            self.invalidate_sources(turn_id=turn.turn_id)
+            log_learning(
+                self.diagnostics, source, "source", "rejected", reason="source_veto"
+            )
+            if receipt_started:
+                self.receipts.learning_finished(
+                    source.session_id, source.turn_id, "source_veto"
+                )
+            self._report("source_veto")
+            return
+        self._admit(source, turn, grant, receipt_started=receipt_started)
+
+    async def _admit_after_evidence(self, evidence, source, turn, grant):
+        """Automatic learning admits only speech scored as the owner: an
+        earlier context turn that is not is removed before any provider sees
+        it, and the source itself is dropped unless it is. Cancellation (on
+        close) finishes the receipt in the task's done callback."""
+        try:
+            for context_turn in source.turns[:-1]:
+                if not evidence.admits_learning(
+                    await evidence.wait(context_turn.turn_id)
+                ):
+                    self._vetoed.add(context_turn.turn_id)
+            result = await evidence.wait(turn.turn_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.receipts.learning_finished(
+                source.session_id, source.turn_id, "speaker_evidence_unavailable"
+            )
+            raise
+        if self._closed:
+            self.receipts.learning_finished(source.session_id, source.turn_id, "closed")
+            return
+        if not evidence.admits_learning(result):
+            self._vetoed.add(turn.turn_id)
+            log_learning(
+                self.diagnostics,
+                source,
+                "source",
+                "rejected",
+                reason="speaker_not_owner",
+                status=result.status.value,
+                score=None if result.score is None else round(result.score, 4),
+            )
+            self.receipts.learning_finished(
+                source.session_id, source.turn_id, "speaker_not_owner"
+            )
+            self._report("speaker_not_owner")
+            return
+        try:
+            self._route(source, turn, grant, receipt_started=True)
         except (ValueError, PermissionError) as exc:
-            state = self.authority.validate(grant)
-            if state.status != "active" and not self._unavailable_reported:
-                self._unavailable_reported = True
-                LOGGER.warning(
-                    "Automatic memory unavailable | state=%s | reason=%s | "
-                    "new memories are not being saved; restart Jarvis and approve Windows Hello",
-                    state.status,
-                    state.reason,
-                )
-            # Canonical assistant turns are expected here; distinguish them from
-            # rejected user sources without changing admission or counters.
-            if self.diagnostics:
-                LOGGER.info(
-                    "Memory source skipped | turn_id=%s | role=%s | reason=%s | error_type=%s",
-                    turn.turn_id,
-                    turn.role.value,
-                    "not_user_turn" if turn.role.value != "user" else "source_denied",
-                    type(exc).__name__,
-                )
+            self.receipts.learning_finished(
+                source.session_id, source.turn_id, "source_denied"
+            )
+            self._source_denied(turn, exc, grant)
+        except Exception:
+            self.receipts.learning_finished(
+                source.session_id, source.turn_id, "learning_error"
+            )
+            LOGGER.exception(
+                "Automatic memory admission failed | turn_id=%s", turn.turn_id
+            )
+
+    def _admit(self, source, turn, grant, *, receipt_started=False):
+        # Remove vetoed/pre-forget context before any provider receives it.
+        turns = tuple(
+            t
+            for t in source.turns
+            if t.turn_id not in self._vetoed
+            and LearningPolicy.source_allowed(replace(source, turns=(t,)))
+            and (self._window_cutoff is None or t.accepted_at > self._window_cutoff)
+        )
+        if not turns or turns[-1] is not turn:
+            raise PermissionError("stale input")
+        source = replace(
+            source,
+            turns=turns,
+            digest=hashlib.sha256(
+                json.dumps(
+                    [(t.turn_id, t.text) for t in turns], ensure_ascii=False
+                ).encode()
+            ).hexdigest(),
+        )
+        if self._queue.full():
             self._dropped += 1
-            self._report("source_denied")
+            if receipt_started:
+                self.receipts.learning_finished(
+                    source.session_id, source.turn_id, "queue_full"
+                )
+            self._report("queue_full")
+            return
+        self.authority.register_source(grant, source.receipt_id, source=source)
+        self._pending[source.receipt_id] = (source, grant)
+        log_learning(self.diagnostics, source, "source", "queued", text=source.text)
+        if not receipt_started:
+            self.receipts.learning_started(source.session_id, source.turn_id)
+        self._enqueue(source.receipt_id)
+
+    def _source_denied(self, turn, exc, grant):
+        state = self.authority.validate(grant)
+        if state.status != "active" and not self._unavailable_reported:
+            self._unavailable_reported = True
+            LOGGER.warning(
+                "Automatic memory unavailable | state=%s | reason=%s | "
+                "new memories are not being saved; restart Jarvis and approve Windows Hello",
+                state.status,
+                state.reason,
+            )
+        # Canonical assistant turns are expected here; distinguish them from
+        # rejected user sources without changing admission or counters.
+        if self.diagnostics:
+            LOGGER.info(
+                "Memory source skipped | turn_id=%s | role=%s | reason=%s | error_type=%s",
+                turn.turn_id,
+                turn.role.value,
+                "not_user_turn" if turn.role.value != "user" else "source_denied",
+                type(exc).__name__,
+            )
+        self._dropped += 1
+        self._report("source_denied")
 
     def _enqueue(self, receipt):
         self._queue.put_nowait(receipt)
@@ -263,6 +400,12 @@ class PersonalLearningRuntime:
             if (turn_id is None or source.turn_id == turn_id) and (
                 self._closed or receipt not in self._controls
             ):
+                if receipt != self._inflight_receipt:
+                    # The in-flight turn is finished by its own worker, with
+                    # anything it already committed.
+                    self.receipts.learning_finished(
+                        source.session_id, source.turn_id, "sources_invalidated"
+                    )
                 self.authority.release_source(grant, receipt)
                 self._pending.pop(receipt, None)
                 self._controls.pop(receipt, None)
@@ -282,6 +425,8 @@ class PersonalLearningRuntime:
             and inflight_matches
             and (self._closed or self._inflight_receipt not in self._controls)
         ):
+            # Only the in-flight source this invalidation is about: claiming
+            # one turn never cancels learning running for another.
             self._inflight.cancel()
         self._report("sources_invalidated")
 
@@ -406,6 +551,7 @@ class PersonalLearningRuntime:
                 grant, suppression_binding(source, categories)
             )
             await self.service.suppress_learning_categories(source, categories, permit)
+            self._turn_ops = [("suppress", category) for category in categories]
             self._report("category_suppressed")
             return
         self._stage = "extraction"
@@ -562,6 +708,9 @@ class PersonalLearningRuntime:
             status = result.status
             if status == "committed":
                 self._committed += len(result.assertion_ids)
+                self._turn_ops = [
+                    (m.action, _mutation_label(m, catalog)) for m in plan.mutations
+                ]
                 committed = {
                     m.ordinal: m.predicate
                     for m in plan.mutations
@@ -760,6 +909,7 @@ class PersonalLearningRuntime:
             try:
                 if item:
                     source, grant = item
+                    self._turn_ops = []
                     self._inflight_receipt = receipt
                     self._inflight = asyncio.create_task(
                         self._process(receipt, source, grant)
@@ -807,6 +957,13 @@ class PersonalLearningRuntime:
                     self._processed += 1
             finally:
                 if item:
+                    self.receipts.learning_finished(
+                        item[0].session_id,
+                        item[0].turn_id,
+                        self._reason,
+                        self._turn_ops,
+                    )
+                    self._turn_ops = []
                     self.authority.release_source(item[1], receipt)
                 self._pending.pop(receipt, None)
                 self._controls.pop(receipt, None)
@@ -815,6 +972,8 @@ class PersonalLearningRuntime:
                 self._queue.task_done()
 
     async def drain(self):
+        while self._admissions:
+            await asyncio.gather(*tuple(self._admissions), return_exceptions=True)
         await self._queue.join()
 
     async def close(self):
@@ -830,6 +989,12 @@ class PersonalLearningRuntime:
             self._queue.task_done()
         self._seen.clear()
         self._vetoed.clear()
+        admissions = tuple(self._admissions)
+        for task in admissions:
+            task.cancel()
+        # Their done callbacks finish the receipts of turns still awaiting
+        # speaker evidence.
+        await asyncio.gather(*admissions, return_exceptions=True)
         for adapter in {
             id(self.extractor): self.extractor,
             id(self.resolver): self.resolver,

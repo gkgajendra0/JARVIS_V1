@@ -162,17 +162,29 @@ class ConversationSession:
         *,
         interrupted: bool = False,
         external_item_id: str | None = None,
+        activity_epoch: int | None = None,
     ) -> ConversationTurn:
+        """Accept one turn. A user turn belongs to the latest user activity
+        unless ``activity_epoch`` names the earlier activity it transcribes (a
+        late provider transcript); it can never name a future one."""
         if self._status is not ConversationStatus.ACTIVE:
             raise RuntimeError(
                 f"cannot add a turn to a {self._status.value} conversation"
             )
         generation: int | None = None
-        activity_epoch: int | None = None
+        requested = activity_epoch
+        activity_epoch = None
         if role is ConversationRole.USER:
             self._user_utterance_generation += 1
             generation = self._user_utterance_generation
             activity_epoch = self._user_activity_epoch or None
+            if (
+                isinstance(requested, int)
+                and not isinstance(requested, bool)
+                and activity_epoch is not None
+                and 1 <= requested <= activity_epoch
+            ):
+                activity_epoch = requested
         turn = ConversationTurn(
             role=role,
             text=text,

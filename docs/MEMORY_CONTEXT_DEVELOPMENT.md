@@ -355,3 +355,31 @@ structural rule is not a semantic/negation classifier; distinct contradictory
 phrases and answer attribution still require the existing owner confirmation
 and future delivery binding. New generic overlap and Unicode cases preserve
 that boundary. All frozen acceptance files unchanged. New CI required.
+
+### S3/S5 integrated-source checkpoint
+
+Isolated two-parent integration of the pinned R5 head
+`2c12826e81bcdcb37b1410b43dc434df01a32ae5` into the coordinator
+checkpoint `5ff19839253c43156e8cad444867b56a9c8fa9de`.
+Common ancestor `b17d8a0c1019b80db02e042a7edcbb2c7883c686`.
+Exact recursive tree comparisons identified 76 R5-only changed/added
+files, 7 overlapping source files and no R5 deletions. R5-only blob SHAs
+were copied from the pinned tree; both patch sides of every overlap were
+reconstructed from the common ancestor and compared byte-for-byte to
+the respective source before combining. Overlaps: learning_runtime,
+agent, livekit_session, memory_tools, personal_context,
+personal_memory_acceptance, project_voice. Same-location insertions
+preserve both project request-first instructions and R4 date guidance,
+speaker/request parameters and the immutable personal clock. Project
+preload retains R5 owner/currentness checks; calendar-only injection does
+not mark private project content released. R5 request-first verified
+context reuse now requires a matching accepted-request date/offset from
+the existing preparation result or repair; missing/malformed/changed
+calendar or transport switch forces fresh preparation. Non-request-first
+preload retains its date/offset rollover check. Regression tests cover
+clock packet consistency, unchanged day, timezone/date changes and
+verified audio withholding after rollover. No actual provider delivery
+acknowledgement is implied by returning a blocking tool result; S4 remains
+open. R5 original branch, R4 original branch, main and frozen files are
+not changed. This is a real isolated merge commit, not a production merge.
+Exact-head CI and independent review required before owner tests.

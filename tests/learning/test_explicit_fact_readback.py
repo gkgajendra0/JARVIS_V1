@@ -289,3 +289,25 @@ async def test_remember_memory_picks_the_readable_shape_for_the_session(
         "diet_preference", Sensitivity.STANDARD
     )
     assert not tools._readable_only_as_personal_fact("home_city", Sensitivity.PRIVATE)
+
+
+def test_the_receipt_names_the_fact_in_words():
+    from jarvis.voice.memory_tools import _receipt_label
+
+    assert _receipt_label({"predicate": "home_city"}) == "home city"
+    assert (
+        _receipt_label({"predicate": "personal_fact_ab12", "label": "home city"})
+        == "home city"
+    )
+
+
+def test_memory_status_is_never_an_answer_about_stored_facts():
+    import inspect
+
+    from jarvis.memory.memory_receipts import MemoryReceipts
+    from jarvis.voice.memory_tools import MemoryAgentTools
+
+    doc = inspect.getsource(MemoryAgentTools)
+    assert "not an answer about stored facts" in doc
+    rule = MemoryReceipts().view("s", [])["rule"]
+    assert "never answers what a stored fact is" in rule

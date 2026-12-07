@@ -197,7 +197,17 @@ async def test_a_slow_answer_alone_is_released_under_the_session_approval(
     _, rows, error = await replay(
         empty_access, authority_parts, clock, tmp_path, answer_seconds=answer_seconds
     )
-    assert error is None
+    failures = [
+        {
+            "question_id": row["question_id"],
+            "error": row.get("error"),
+            "error_message": row.get("error_message"),
+            "coordinator_stage": row.get("coordinator_stage"),
+        }
+        for row in rows.values()
+        if row["status"] == "failed"
+    ]
+    assert error is None, failures
     followup = rows["travel_ambiguous_followup"]
     assert followup["status"] == "completed"
     assert followup["personal"]["selected_facts"] == [FACT]
