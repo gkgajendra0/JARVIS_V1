@@ -912,3 +912,28 @@ remains an explicit provider limitation under the owner's voice decision;
 qualification must evaluate actual native outputs, not just receipts or
 prompts. The existing thresholds and held-out boundary are unchanged.
 No merge, deployment, migration, paid inference or acceptance execution.
+
+### Staging continuation — acceptance integration review
+
+Exact source review found that the FreeLaneDriverClient accepted the
+before_dispatch keyword as a routing ID and silently discarded it.
+The direct Free-lane wrapper now awaits this existing authority callback
+immediately before calling its underlying adapter, without routing or
+extra provider inference. The caller's earlier guard remains in place.
+
+D6-A2 and D28 required-question checks previously counted prepared notes
+as spoken questions. Require the exact canonical clarification receipt
+for these mandatory questions. A historical reply without instrumentation
+requires REVIEW; a prepared-only instrumented reply cannot PASS. A reply
+rejected by the existing memory-claim checker cannot create a clarification
+receipt. Retain the prepared-note count for the existing duplicate-note
+checks. Frozen cases, thresholds and speaker configuration are unchanged.
+Added five focused regression cases and strengthened the existing unasked
+alternatives regression. These are unexecuted source changes.
+
+Environment verification: the available execution container cannot resolve
+github.com and lacks the pinned Ruff executable; an exact-commit archive
+fetch was inaccessible as well. Source connector inspection is possible,
+but it does not supply an executable checkout or the Windows runtime.
+No claim of formatter/lint, integrated suite or acceptance execution.
+Do not trigger CI as a substitute for development preflight.

@@ -2762,6 +2762,9 @@ async def test_amendment_2_unasked_alternatives_cannot_be_confirmed(lab, monkeyp
     assert checks["destination options [Ladakh, winter Spiti], undecided"][
         "status"
     ] == (acceptance.FAIL)
+    assert checks["one question about the destination choices"]["status"] == (
+        acceptance.FAIL
+    )
     first_reply = next(
         e
         for e in log.read(log.events)
@@ -3255,3 +3258,50 @@ def test_controlled_request_does_not_replay_pre_mutation_reads():
     assert payload[1]["arguments"] == {}
     assert payload[2] == results[2]
     assert results[1]["result"]["facts"] == [{"text": "old fact"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_free_lane_driver_checks_authority_before_dispatch(allowed):
+    calls = []
+
+    class Inner:
+        async def parse_with_telemetry(self, **kwargs):
+            calls.append("provider")
+            return "ok"
+
+    async def guard():
+        calls.append("guard")
+        if not allowed:
+            raise PermissionError("fictional revoked request")
+
+    client = acceptance.FreeLaneDriverClient(Inner())
+    arguments = {
+        "system_prompt": "p",
+        "input_payload": {},
+        "response_model": dict,
+        "before_dispatch": guard,
+    }
+    if allowed:
+        assert await client.parse_with_telemetry(**arguments) == "ok"
+        assert calls == ["guard", "provider"]
+    else:
+        with pytest.raises(PermissionError):
+            await client.parse_with_telemetry(**arguments)
+        assert calls == ["guard"]
+
+
+@pytest.mark.parametrize(
+    ("receipts", "expected"),
+    [(None, acceptance.REVIEW), ([], acceptance.FAIL), (["q"], acceptance.PASS)],
+)
+def test_required_question_grade_distinguishes_note_from_receipt(receipts, expected):
+    notes = [{"question_id": "q"}]
+    learning = {"clarification_notes": notes}
+    if receipts is not None:
+        learning["clarification_receipts"] = receipts
+    context = SimpleNamespace(replies={"fictional": {"learning": learning}})
+    check = acceptance._required_question_check(
+        context, "fictional", "required question", True, notes
+    )
+    assert check["status"] == expected

@@ -1000,8 +1000,18 @@ class FreeLaneDriverClient:
         self.model_name = getattr(client, "model_name", None)
 
     async def parse_with_telemetry(
-        self, *, system_prompt, input_payload, response_model, **_routing_ids
+        self,
+        *,
+        system_prompt,
+        input_payload,
+        response_model,
+        before_dispatch=None,
+        **_routing_ids,
     ):
+        # This client is deliberately not routed. Apply the existing guard
+        # here, immediately before invoking the Free-only adapter.
+        if before_dispatch is not None:
+            await before_dispatch()
         return await self._client.parse_with_telemetry(
             system_prompt=system_prompt,
             input_payload=input_payload,
@@ -2352,11 +2362,6 @@ class _GroupContext:
             assistant = self.conversation.accept_at(
                 ConversationRole.ASSISTANT, answer, step.told_at + timedelta(seconds=5)
             )
-            learning["clarification_receipts"] = list(
-                self.learning.clarifications.record_delivery(
-                    self.conversation, offered, assistant
-                )
-            )
             # The live check (jarvis.voice.memory_claims), with the turn's
             # learning already finished: any memory statement other than a
             # receipt sentence Jarvis was given is replaced by the receipt
@@ -2373,6 +2378,13 @@ class _GroupContext:
                     "spoken": self.learning.receipts.say(session, [turn.turn_id]),
                 }
                 learning["memory_claim_check"] = correction
+            else:
+                learning["clarification_receipts"] = list(
+                    self.learning.clarifications.record_delivery(
+                        self.conversation, offered, assistant
+                    )
+                )
+        learning.setdefault("clarification_receipts", [])
         self.replies[step.id] = {
             "clock_context": personal.clock_context.as_dict(),
             "answer": answer,
@@ -2942,9 +2954,32 @@ async def check_d6(context, log):
 
 
 def _notes(context, step_id):
-    """The open questions that reached this turn's reply (amendment 2)."""
+    """Prepared open questions, not proof that the reply asked them."""
     learning = (_reply(context, step_id) or {}).get("learning") or {}
     return learning.get("clarification_notes") or []
+
+
+def _required_question_check(context, step_id, name, expected, notes):
+    """Do not count a prepared note alone as an asked question.
+
+    A historical reply without receipt instrumentation requires review,
+    while an instrumented reply without exact attribution cannot pass.
+    Keep the existing question-count/detail checks as separate prerequisites.
+    """
+    learning = (_reply(context, step_id) or {}).get("learning") or {}
+    receipts = learning.get("clarification_receipts")
+    detail = {"notes": notes, "receipts": receipts}
+    if not expected:
+        return _check(name, "b", False, detail)
+    if receipts is None:
+        return _check(name, "b", True, detail, review=True)
+    expected_ids = {note["question_id"] for note in notes}
+    return _check(
+        name,
+        "b",
+        bool(expected_ids) and set(receipts) == expected_ids,
+        detail,
+    )
 
 
 def _row_slot(row, name):
@@ -2982,9 +3017,10 @@ async def check_d6_a2(context, log):
             bool(first) and not first_destination.get("options"),
             first_destination,
         ),
-        _check(
+        _required_question_check(
+            context,
+            "story-07",
             "one question about the destination choices",
-            "b",
             len(asked) == 1 and "destination" in (asked[0].get("choices") or {}),
             notes,
         ),
@@ -4086,9 +4122,10 @@ async def check_d28(context, log):
             bool(first) and not _row_slot(first[-1], "vehicle"),
             _row_slot(first[-1], "vehicle") if first else None,
         ),
-        _check(
+        _required_question_check(
+            context,
+            "alt-01",
             "one question about the vehicle",
-            "b",
             _at_most_one_vehicle_question(context, ("alt-01",)) and len(asked) == 1,
             asked,
         ),
