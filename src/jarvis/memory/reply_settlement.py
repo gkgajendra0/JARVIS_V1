@@ -192,9 +192,12 @@ class ReplySettlement:
         request = self.bind_request()
         if request is None or request != self._latest_user:
             return None
-        if self._speech_feed and self._chain_epoch is not None:
-            if self._chain_pre_turn or self.activity_epoch() != self._chain_epoch:
-                return None
+        if (
+            self._speech_feed
+            and self._chain_epoch is not None
+            and (self._chain_pre_turn or self.activity_epoch() != self._chain_epoch)
+        ):
+            return None
         return request
 
     def latest_user(self) -> str | None:

@@ -404,3 +404,13 @@ private injection still marks disclosure conservatively before the await.
 Existing private and explicit mutation authority remains unchanged.
 New CI must run on the actual integrated head. S4 transport proof and
 bounded continuation still open.
+
+### Integrated validation checkpoint
+
+CI [47757449405](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47757449405)
+for cd2a2933 formatted all 1,451 files, but Ruff rejected a nested if
+(SIM102) and unused noqa (RUF100); all behavioral checks were skipped.
+Correct both exactly, and make the new personal-interloper test start a real
+activity before observing its canonical owner turn, rather than borrowing the
+text fixture's activity-free transcript. No access rule or frozen evaluator
+is relaxed. Await the next exact-head Linux/Windows checks before promotion.

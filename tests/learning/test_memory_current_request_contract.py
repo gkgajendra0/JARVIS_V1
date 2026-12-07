@@ -61,7 +61,8 @@ async def test_personal_query_refuses_an_interloper_before_any_release(learning)
     await seed_item(learning, "Fictional vehicle")
     async with context_session(learning, "What vehicles do I own?") as (s, c, _):
         tracker = _tracker(c)
-        original = s._latest_turn()
+        c.begin_user_activity()
+        original = c.accept_turn(ConversationRole.USER, "What vehicles do I own?")
         tracker.observe(original)
         tracker.speech_started()
         assert tracker.bind_current_request() == original.turn_id
@@ -78,7 +79,7 @@ async def test_personal_query_refuses_an_interloper_before_any_release(learning)
 
 
 @pytest.mark.asyncio
-async def test_project_tool_cannot_rebind_an_older_chain(lab):  # noqa: F811
+async def test_project_tool_cannot_rebind_an_older_chain(lab):
     voice = await lab.runtime()
     wake = Wake(voice)
     await wake.ask("create project called Glacier trip", "Done.")
