@@ -53,6 +53,10 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from jarvis.conversation import ConversationRole, ConversationSession
+from jarvis.memory.context_response_claims import (
+    ContextResponseClaim,
+    validate_context_claims,
+)
 from jarvis.provider_retry import policy_summary
 
 KIND = "personal-memory-slice1-dev-acceptance-v1"
@@ -848,12 +852,24 @@ JSON action matching the schema: either call one tool or give the final spoken
 answer. Tool results so far are in tool_results; never repeat an identical call.
 Tools available on this turn are listed in available_tools with their exact
 descriptions. Answer in short natural speech, in the owner's language.
+For a final answer that states personal facts from selected tool results, include
+claims using the zero-based tool_result_index, the fact's evidence_ref, its role,
+field path and exact value_json (a JSON-encoded value copied from that fact).
+Use event_time with the entire calendar.acquired/disposed/temporal object;
+telling_time with told.date or first_told.date; recorded_time only with recorded_at;
+ownership with state; plan_status with plan_status; plan_outcome with
+temporal.date_status; plan_detail with the entire slots.<detail> object.
+For other facts cite the matching text, location, reason, details, certainty,
+freshness or scope_key. Never cite an omitted fact or infer a missing value.
+Do not speak claim metadata. A claim declaration must match what you actually say;
+no claim is needed for general advice without a personal factual assertion.
 """
 
 
 class _Answer(BaseModel):
     model_config = ConfigDict(extra="forbid")
     answer: str = Field(min_length=1, max_length=4000)
+    claims: list[ContextResponseClaim] = Field(default_factory=list, max_length=16)
 
 
 def _driver_model(tools):
@@ -1155,8 +1171,19 @@ class TextDriver:
             if self.pacer is not None:
                 await self.pacer.wait()
 
-            def request(payload=payload, names=names, index=index):
-                return self.client.parse_with_telemetry(
+            selected = any(
+                entry.get("tool") == "read_personal_context_for_question"
+                and entry.get("result", {}).get("status") == "selected"
+                and entry["result"].get("facts")
+                for entry in payload["tool_results"]
+            )
+
+            async def request(payload=payload, names=names, index=index):
+                # The controlled request is stateless; never resend a
+                # previously prepared fact after the bound read is invalidated.
+                if selected and not await personal.validate_transport_restore():
+                    raise PermissionError("Prepared personal evidence is no longer current")
+                return await self.client.parse_with_telemetry(
                     system_prompt=self.system_prompt(clock),
                     input_payload=payload,
                     response_model=_driver_model(names),
@@ -1192,9 +1219,21 @@ class TextDriver:
                 "usage": dict(getattr(telemetry, "usage", {}) or {}),
                 "latency_ms": round((time.perf_counter() - started) * 1000),
             }
-            self.log.event(row)
             if isinstance(action, _Answer):
+                row["claim_validation"] = validate_context_claims(
+                    action.claims, evidence
+                )
+                if selected and not await personal.validate_transport_restore():
+                    row["claim_validation"]["status"] = "stale_evidence"
+                if row["claim_validation"]["status"] in {"invalid", "stale_evidence"}:
+                    # Keep the actual model output in the existing isolated
+                    # lab log; do not make a rejected answer a canonical turn.
+                    row["status"] = "answer_rejected"
+                    self.log.event(row)
+                    raise AcceptanceInterrupted("Controlled factual claim rejected")
+                self.log.event(row)
                 return action.answer, results
+            self.log.event(row)
             # Omitted optional arguments are absent, as in a live tool call.
             name, arguments = next(
                 iter(action.model_dump(mode="json", exclude_none=True).items())

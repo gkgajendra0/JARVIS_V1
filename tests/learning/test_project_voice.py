@@ -706,3 +706,37 @@ async def test_new_utterance_without_new_vad_activity_is_still_gated(lab):
     result = await wake.turns.prepare()
     assert result["status"] == "ready" and wake.response()[0] is True
     assert voice.metrics.saved_user_turns == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("obsolete", [False, True])
+async def test_registered_project_result_requires_exact_wire_receipt(
+    lab, monkeypatch, obsolete
+):
+    voice = await lab.runtime()
+    wake = Wake(voice)
+    await wake.ask("create project called Nepal trip", "Done.")
+    await wake.ask("We will take the Jimny.", "Noted.")
+    wake.close()
+
+    voice = await lab.runtime()
+    wake = Wake(voice)
+    confirmed = False
+    receipt = SimpleNamespace(confirmed=lambda _: confirmed)
+    monkeypatch.setattr(project_voice, "bind_prepared_context", lambda *_: receipt)
+    wake.speech()
+    source = wake.transcript("Which vehicle are we taking?")
+    result = await wake.turns.prepare()
+    assert result["status"] == "ready"
+    assert result["history"]
+    key = (source.user_activity_epoch, source.turn_id)
+    assert not wake.turns._is_delivered(key)
+    assert not wake.turns._delivered_ids
+    assert wake.turns.private_released  # conservative disclosure protection
+    if obsolete:
+        wake.speech()
+        wake.transcript("Another request.")
+    confirmed = True
+    assert wake.turns._is_delivered(key) is not obsolete
+    assert bool(wake.turns._delivered_ids) is not obsolete
+    wake.close()

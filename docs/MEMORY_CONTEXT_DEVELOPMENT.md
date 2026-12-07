@@ -599,3 +599,63 @@ Native SDK queue/transport delivery, project delivery accounting/gating,
 and typed factual response validation before speech remain open. No
 implementation or qualification is declared complete from this checkpoint.
 Exact-head CI pending; no merge, deploy, migration or sealed case access.
+
+### Consolidated development batch — 2026-12-07
+
+Owner instruction: finish the remaining implementation as one coherent
+development batch before further full CI. The PR ref stays at 8390d542 while
+the batch is staged outside the PR. Do not trigger incremental CI or
+change workflow gates. Existing repository workflows run code-quality on
+main pushes and PRs; a staging branch with no PR is outside those triggers.
+No test or paid/live qualification is run by this development checkpoint.
+
+Latest actual CI 47821061841: all 1451 files passed formatting, then Ruff
+SIM114 at learning_clarification.py:688 stopped lint; both pytest jobs were
+skipped. Combine exactly the reported branches. Also fence obsolete
+clarification IDs in board.close and after extractor return.
+
+S4 implementation:
+- `voice/context_delivery.py`: bounded connection-local digest receipts for
+  actual successful context-tool wire sends; exact provider call ID and
+  payload, no owner fact body in the index. Native Free uses a narrowly
+  scoped wrapper around the pinned SDK sender's existing wire method;
+  controlled Live records at its own send_tool_response await. Failed,
+  obsolete, conflicting and closed-connection receipts are not accepted.
+  This proves local send completion only, not server acknowledgement or
+  model-visible semantic consumption.
+- `voice/project_voice.py`: supported registered native tool results remain
+  pending until the exact wire receipt is matched to the current accepted
+  project request. Only then mark those IDs delivered/deduplicable and
+  allow the existing context gate to treat the request as delivered.
+  Keep potentially released context private before the send. Discard stale
+  pending deliveries on newer requests, close or transport switch. Direct
+  callers and unsupported transports retain the old application gate,
+  explicitly unqualified. Repair and preload remain context-update-returned
+  stages, not proved wire or provider receipts.
+- `memory/context_response_claims.py` and controlled text driver: typed
+  claim declarations validate role, exact evidence reference, exact JSON
+  field/value, calendar precision/basis, telling versus recording date,
+  plan outcome and undecided slot status. Reject invalid declarations and
+  stale protected evidence before accepting the text answer. Missing
+  declarations and complete prose coverage remain unverified. No extra
+  model call or altered frozen acceptance cases. Native speech does not
+  use this structured controlled response schema.
+- Tests cover exact wire sender return, failed/obsolete send, connection
+  scope and conflicting IDs; project prepared versus wire-confirmed gate
+  and stale request; incorrect date role/precision/outcome/choice and
+  omitted/denied/missing evidence; obsolete question closure.
+
+Remaining implementation limits / readiness: native free-form streaming
+cannot guarantee typed factual validation before audio, because audio and
+transcript are independently produced before the final complete answer.
+The pinned public API exposes no per-tool server acknowledgement proving
+model consumption. Do not turn a local send receipt into that claim.
+Native personal audio delivery gating across handoff, repair/preload wire
+attribution, actual language/clarification reliability, and native
+pre-speech validation remain open; choosing a different answer path or
+buffering/validation contract needs an explicit design review against
+latency and interruption requirements. S6 remains unrun; no merge, deploy,
+migration or held-out opening. The staging batch is source-reviewed only,
+not a completion or qualification verdict. Use exact pinned Ruff formatting
+and lint, targeted regression tests, full offline suite, independent
+integrated review, then a single consolidated PR update and full CI.

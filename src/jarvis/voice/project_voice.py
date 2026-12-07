@@ -46,6 +46,7 @@ from jarvis.memory.project_routing import (
 )
 from jarvis.memory.request_clock import RequestClock, clock_calendar_key
 from jarvis.voice import reply_diagnostics
+from jarvis.voice.context_delivery import PreparedContextWire, bind_prepared_context
 from jarvis.voice.voice_output_safety import (
     note_generation_instructions,
     register_internal_text,
@@ -366,6 +367,14 @@ class _Delivered:
     turn: object
     outcome: _Outcome
     result: dict
+
+
+@dataclass
+class _PendingProjectDelivery:
+    prepared: _Delivered
+    epoch: int
+    identities: tuple[str, ...]
+    receipts: list[PreparedContextWire]
 
 
 class VoiceProjectMemory:
@@ -816,6 +825,7 @@ class VoiceProjectTurns:
         self._personal_epochs: set[int] = set()
         self._withheld_handles: list = []
         self._delivered: _Delivered | None = None
+        self._pending_wire: _PendingProjectDelivery | None = None
         self._delivered_epoch: int | None = None
         self._delivered_turns: set[str] = set()
         self._fallback_key: tuple | None = None
@@ -1158,6 +1168,10 @@ class VoiceProjectTurns:
         ]
 
     def observe_transport_switch(self, items) -> None:
+        # A prepared but unconfirmed result cannot become a replay source.
+        if self._pending_wire is not None:
+            self._pending_wire = None
+            self._delivered = None
         # A history handoff is not proof the new transport received a clock.
         self._fast_calendar = None
         if self.request_first:
@@ -1218,6 +1232,7 @@ class VoiceProjectTurns:
     def close(self) -> None:
         if self._closed:
             return
+        self._pending_wire = None
         self._closed = True
         self._turn_ready.set()
         self._user_turn_seen.set()
@@ -1540,19 +1555,67 @@ class VoiceProjectTurns:
         if not self._tool_request_current(source, activity):
             reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
+        self._promote_wire_delivery()
         delivered = self._delivered
         if delivered is not None and delivered.turn is source:
             self.metrics.duplicate_calls += 1
+            pending = self._pending_wire
+            if pending is not None:
+                receipt = bind_prepared_context(
+                    self._session, "prepare_project_turn", delivered.result
+                )
+                if receipt is not None and len(pending.receipts) < 4:
+                    pending.receipts.append(receipt)
             return delivered.result
         outcome = await asyncio.shield(self._outcome_future(source))
         if not self._tool_request_current(source, activity):
             reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         result, new_ids = model_view(outcome, self._delivered_ids)
-        self._remember_delivered(new_ids, result.get("history", ()))
         self._delivered = _Delivered(source, outcome, result)
-        self._delivered_turns.add(source.turn_id)
         self.metrics.tool_path_turns += 1
+        receipt = bind_prepared_context(self._session, "prepare_project_turn", result)
+        if receipt is not None:
+            # Treat potentially released private rows conservatively, but
+            # don't mark them delivered/deduplicable before the exact wire send.
+            self.private_released |= bool(new_ids)
+            self._pending_wire = _PendingProjectDelivery(
+                self._delivered, activity, new_ids, [receipt]
+            )
+            self._diag("context_tool_prepared", epoch=activity, status=result["status"])
+        else:
+            # Direct callers and unsupported transports retain the historical
+            # application gate, explicitly not a transport qualification.
+            self._pending_wire = None
+            self._commit_tool_delivery(
+                self._delivered, activity, new_ids, stage="tool_result_prepared"
+            )
+        return result
+
+    def _promote_wire_delivery(self) -> None:
+        pending = self._pending_wire
+        if pending is None:
+            return
+        if not self._read_current(pending.prepared.turn, pending.epoch):
+            self._pending_wire = None
+            if self._delivered is pending.prepared:
+                self._delivered = None
+            return
+        if not any(receipt.confirmed(self._session) for receipt in pending.receipts):
+            return
+        self._pending_wire = None
+        self._commit_tool_delivery(
+            pending.prepared,
+            pending.epoch,
+            pending.identities,
+            stage="wire_send_returned",
+        )
+
+    def _commit_tool_delivery(self, prepared, activity, new_ids, *, stage):
+        source, outcome, result = prepared.turn, prepared.outcome, prepared.result
+        self._remember_delivered(new_ids, result.get("history", ()))
+        self._delivered = prepared
+        self._delivered_turns.add(source.turn_id)
         if outcome.status == "ready":
             # The prepared tool result carries this project's context and clock.
             self._fast_selection = outcome.packet.selection
@@ -1560,12 +1623,14 @@ class VoiceProjectTurns:
         self._mark_delivered(activity, source)
         self._diag(
             "delivered_to_model",
+            # The stage distinguishes legacy preparation from exact wire send.
+            evidence_stage=stage,
             epoch=activity,
             status=result["status"],
             new_rows=len(result.get("history", ())),
             already_provided=result.get("earlier_history_already_provided", 0),
             referenced_projects=result.get("referenced_projects", []),
-            # Sealed lab diagnostics only: what the model was actually given.
+            # Sealed lab diagnostics: exact prepared history, not a receipt.
             history=[
                 {k: r[k] for k in ("role", "text", "from_project") if k in r}
                 for r in result.get("history", ())
@@ -1576,10 +1641,10 @@ class VoiceProjectTurns:
         self.metrics.delivered_bytes.append(
             len(json.dumps(result, ensure_ascii=False).encode())
         )
-        return result
 
     def _mark_delivered(self, epoch, source) -> None:
-        # The model now holds this utterance's outcome (or knows it has none).
+        # Legacy response-gate marker: the application prepared/handed off
+        # the result. It does not certify provider consumption.
         self._delivered_epoch = epoch
 
     # -- audio gate decision --------------------------------------------------
@@ -1592,6 +1657,7 @@ class VoiceProjectTurns:
         return epoch, None
 
     def _is_delivered(self, key) -> bool:
+        self._promote_wire_delivery()
         epoch, turn_id = key
         if turn_id is None:
             # No transcript yet: only if the tool already ran in this activity.
@@ -1835,6 +1901,7 @@ class VoiceProjectTurns:
             return False
         if not self._still(epoch):
             return False
+        self._pending_wire = None
         self._remember_delivered(new_ids, result.get("history", ()))
         self._delivered = _Delivered(source, outcome, result)
         self._delivered_turns.add(source.turn_id)
@@ -1846,6 +1913,7 @@ class VoiceProjectTurns:
         self.metrics.repair_deliveries += 1
         self._diag(
             "delivered_to_model",
+            evidence_stage="context_update_returned",
             epoch=epoch,
             via="repair",
             status=result["status"],
@@ -2262,6 +2330,7 @@ class VoiceProjectTurns:
         self.metrics.preload_bytes.append(size)
         self._diag(
             "context_preloaded",
+            evidence_stage="context_update_returned",
             epoch=self._conversation.user_activity_epoch,
             project=entry.title if entry else None,
             rows=len(rows),
@@ -2336,6 +2405,9 @@ class VoiceProjectTurns:
         return self._partials.get(epoch)
 
     def _fast_path_allows(self, epoch) -> bool:
+        self._promote_wire_delivery()
+        if self._pending_wire is not None:
+            return False
         if self.request_first:
             return self._verified_context_allows(epoch)
         if self._fast_calendar != clock_calendar_key(RequestClock.now().as_dict()):

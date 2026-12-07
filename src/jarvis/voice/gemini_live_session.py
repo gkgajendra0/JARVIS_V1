@@ -15,6 +15,10 @@ from livekit.agents import llm
 from livekit.agents.types import NOT_GIVEN
 from livekit.agents.utils import is_given
 
+from jarvis.voice.context_delivery import (
+    ContextWireReceipts,
+    capture_context_responses,
+)
 from jarvis.voice.gemini_live_events import LiveResponse, sanitized_live_error
 
 
@@ -35,6 +39,8 @@ class ControlledGeminiLiveSession(llm.RealtimeSession):
         self._response = None
         self._lease = None
         self._client = self._connection = self._wire = None
+        self._jarvis_context_receipts = ContextWireReceipts()
+        self._context_receipt_connection = None
         self._receiver = self._timer = None
         self._connection_entered = False
         self._worker_started = False
@@ -409,6 +415,7 @@ class ControlledGeminiLiveSession(llm.RealtimeSession):
             model=self.model.model, config=self._config()
         )
         self._wire = await self._connection.__aenter__()
+        self._context_receipt_connection = self._jarvis_context_receipts.begin()
         self._connection_entered = True
         await self._check()
         # Only text from accepted canonical projection; no historical raw tool
@@ -476,7 +483,12 @@ class ControlledGeminiLiveSession(llm.RealtimeSession):
                 for item in results
             ]
             await self._check()
-            await self._wire.send_tool_response(function_responses=responses)
+            wire = self._wire
+            connection = self._context_receipt_connection
+            receipts = capture_context_responses(responses)
+            await wire.send_tool_response(function_responses=responses)
+            if self._wire is wire and self.model.state.current:
+                self._jarvis_context_receipts.record(connection, receipts)
             self._pending_tools.clear()
         elif self._activity:
             await self._check()
@@ -802,6 +814,8 @@ class ControlledGeminiLiveSession(llm.RealtimeSession):
         connection, self._connection = self._connection, None
         entered, self._connection_entered = self._connection_entered, False
         wire, self._wire = self._wire, None
+        self._jarvis_context_receipts.end(self._context_receipt_connection)
+        self._context_receipt_connection = None
         client, self._client = self._client, None
         grace = getattr(self, "_close_grace", 1.0)
         closed = False
