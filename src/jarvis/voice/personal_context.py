@@ -113,7 +113,10 @@ def annotate_lookup(result, requests):
             scope: found.get(scope, status) for scope in scopes
         } or found
         result["absence_rule"] = ABSENCE_RULE
-        if "no_named_match" in result["scopes"].values():
+        if "no_named_match" in result["scopes"].values() or any(
+            target["status"] == "no_named_match"
+            for target in result.get("target_outcomes", ())
+        ):
             result["named_miss_rule"] = NAMED_MISS_RULE
     else:
         result.pop("scopes", None)
@@ -921,6 +924,29 @@ class PersonalContextSession:
             omitted=self._required_omitted,
             can_continue=token is not None,
         )
+        if projection.target_outcomes:
+            result["target_outcomes"] = projection.target_results
+        unresolved = projection.unresolved_targets
+        if unresolved:
+            if result["paging"]["complete"]:
+                result["paging"]["list_rule"] = (
+                    "All selected facts are prepared, not all requested targets."
+                )
+            result["paging"]["complete"] = False
+            for scope, _, _ in unresolved:
+                if scope in result["paging"]["scopes"]:
+                    result["paging"]["scopes"][scope]["complete"] = False
+            for selection in result["selection"].values():
+                selection["exhaustive"] = False
+            result["paging"]["list_rule"] += (
+                " Some named targets are missing, ambiguous or withheld. Check "
+                "target_outcomes and explain each unresolved target; do not infer "
+                "that another match resolves it or that its category is empty."
+            )
+            if coverage is not None:
+                coverage["unresolved_targets"] = len(unresolved)
+                if coverage["status"] == "prepared":
+                    coverage["status"] = "incomplete"
         if coverage is not None:
             result["required_evidence"] = coverage
             if coverage["remaining"] or coverage["omitted"]:
@@ -1046,6 +1072,8 @@ class PersonalContextSession:
                         result["reason"] = projection.reason
                     if projection.scope_results:
                         result["scopes"] = dict(projection.scope_results)
+                    if projection.target_outcomes:
+                        result["target_outcomes"] = projection.target_results
                     return result
                 self._released = {}
                 self._released_bytes = 0

@@ -188,11 +188,29 @@ class ContextProjection:
     # Resolved named evidence is a prefix of the stable page order.
     required_count: int = 0
     required_omitted: int = 0  # this page only; session tracks cumulative
+    # Per quoted target, not per scope; selection is not provider delivery.
+    target_outcomes: tuple[tuple[str, str, str], ...] = ()
+
+    @property
+    def unresolved_targets(self):
+        return tuple(
+            (scope, quote, status)
+            for scope, quote, status in self.target_outcomes
+            if status not in {"selected", "generic_target"}
+        )
+
+    @property
+    def target_results(self):
+        return [
+            {"scope_key": scope, "target_quote": quote, "status": status}
+            for scope, quote, status in self.target_outcomes
+        ]
 
     @property
     def selection(self):
         outcomes = dict(self.scope_results)
         totals = {scope: total for scope, total, _ in self.scope_counts}
+        unresolved = {scope for scope, _, _ in self.unresolved_targets}
         return {
             scope: {
                 "purpose": purpose,
@@ -202,9 +220,11 @@ class ContextProjection:
                 "identity_resolved": purpose == "identify"
                 and outcomes.get(scope) == "selected"
                 and scope not in self.generic_targets
+                and scope not in unresolved
                 and totals.get(scope) == 1,
                 "exhaustive": purpose == "list"
                 and outcomes.get(scope) == "selected"
+                and scope not in unresolved
                 and self.complete,
             }
             for scope, purpose in self.purposes
@@ -694,8 +714,19 @@ def project_personal_context(
     provenance = dict(snapshot.provenance)
 
     outcome = {}
+    target_outcome = {}
+
+    def target_results():
+        for (scope, quote), status in sorted(target_outcome.items()):
+            if (
+                status in {"selected", "generic_target"}
+                and outcome[scope] == "clarification_required"
+            ):
+                status = "withheld"
+            yield scope, quote, status
 
     def result(status, reason=None, facts=(), selected=(), signature="", **paging):
+        targets = () if status == "unavailable" else tuple(target_results())
         return ContextProjection(
             status,
             reason,
@@ -709,12 +740,19 @@ def project_personal_context(
             **paging,
             generic_targets=tuple(sorted(set(generic))),
             purposes=tuple(sorted({(r.scope_key, r.purpose) for r in requests})),
+            target_outcomes=targets,
         )
 
     generic = []
 
-    def settle(scope, status):
-        # Within one scope: clarification outranks a match, a match outranks none.
+    def settle(request, status, *, generic_target=False):
+        scope = request.scope_key
+        if request.target_quote is not None:
+            target_outcome[scope, request.target_quote] = (
+                "generic_target" if generic_target and status == "selected" else status
+            )
+        # Preserve the conservative scope-level release rule. Individual quoted
+        # targets retain their own outcomes even when another target matches.
         rank = {
             "no_match": 0,
             "no_named_match": 0,
@@ -763,7 +801,7 @@ def project_personal_context(
                 )
                 if unclear:
                     clarification = clarification or unclear
-                    settle(request.scope_key, "clarification_required")
+                    settle(request, "clarification_required")
                     continue
             elif request.target_quote is not None:
                 labels = [(r, _current_label(r, request.scope_key)) for r in candidates]
@@ -798,14 +836,18 @@ def project_personal_context(
                     elif not candidates and not unclear and labels:
                         # The quote named no saved item, but the category is
                         # not empty: never report that as absence.
-                        settle(request.scope_key, "no_named_match")
+                        settle(request, "no_named_match")
                         continue
                 if unclear:
                     # That scope releases nothing; matched scopes still do.
                     clarification = clarification or unclear
-                    settle(request.scope_key, "clarification_required")
+                    settle(request, "clarification_required")
                     continue
-            settle(request.scope_key, "selected" if candidates else "no_match")
+            settle(
+                request,
+                "selected" if candidates else "no_match",
+                generic_target=generic_target,
+            )
             if (
                 request.purpose == "identify"
                 and len(candidates) == 1

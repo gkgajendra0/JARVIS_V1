@@ -450,3 +450,32 @@ identified two formatter findings in the new test only. Both are addressed
 in the subsequent formatting checkpoints. No integrated full-test result
 is established yet. Keep the exact candidate stationary through CI; do not
 cancel another full-suite attempt by stacking speculative changes.
+
+### S1c — Per-target coverage after independent review
+
+Owner authorized continuation after the read-only audit. The candidate at
+0c83c3fb had 69/69 focused local tests pass, but the exact-head CI run
+[47759016427](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47759016427)
+failed the same 14 Linux and Windows tests. Neither qualifies the release.
+The audit identified a scope aggregation gap: a selected named item could
+mask a second missing named item within the same scope.
+
+Preserve the conservative existing scope-level release decision and separately
+record each validated quoted target's outcome in
+`memory/personal_context_projection.py`. A matched target in a scope blocked
+by ambiguity is withheld, not delivered. The actual registered personal
+query in `voice/personal_context.py` now exposes target outcomes and cannot
+describe all requested named evidence as prepared while a target is unresolved.
+The named prefix still uses the same pagination, permit, scope and byte
+limits; no new retrieval, authority, model call, storage or provider receipt.
+Target outcomes are selection metadata, not proof of model visibility or
+speech. Add same-scope miss, reversed request order, ambiguity-withholding
+and authorized registered-tool/aggregated-page regressions in
+`tests/learning/test_memory_context_coordinator.py`. No existing test is
+weakened. Source reviewed; execution pending exact-head CI, not claimed green.
+
+Next: verify this checkpoint; investigate the 13 fixture-path incompatibilities
+and owner barge-in failure without weakening originating-request checks.
+Delivery-bound clarification, native provider handoff/claim validation,
+project continuity, lifecycle warning and S6 qualification remain open.
+No merge to main, deployment, migration, provider call or held-out access.

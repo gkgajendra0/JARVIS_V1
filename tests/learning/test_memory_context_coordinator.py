@@ -39,11 +39,11 @@ def _plan(label, ident, **changes):
     )
 
 
-def _projection(rows, requests=REQUESTS, offset=0):
+def _projection(rows, requests=REQUESTS, offset=0, question=QUESTION):
     return project_personal_context(
         ScopedContextSnapshot(tuple(rows), ()),
-        parse_context_requests(requests, question=QUESTION),
-        question=QUESTION,
+        parse_context_requests(requests, question=question),
+        question=question,
         offset=offset,
     )
 
@@ -100,6 +100,113 @@ def test_ambiguous_named_scope_does_not_gain_priority_or_release():
     assert dict(page.scope_results)["plan"] == "clarification_required"
     assert page.required_count == 0
     assert [f["scope_key"] for f in page.facts] == ["owned_item.vehicle"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_missing_target_is_not_hidden_by_same_scope_match(reverse):
+    scope = "owned_item.vehicle"
+    requests = [
+        {"scope_key": scope, "target_quote": name}
+        for name in ("Vehicle 00", "Vehicle 99")
+    ]
+    if reverse:
+        requests.reverse()
+    page = _projection(
+        [(record("Vehicle 00", "v0"), scope)],
+        requests,
+        question="Compare Vehicle 00 and Vehicle 99.",
+    )
+    assert page.status == "selected"
+    assert page.required_count == 1
+    assert page.target_outcomes == (
+        (scope, "Vehicle 00", "selected"),
+        (scope, "Vehicle 99", "no_named_match"),
+    )
+    assert not page.selection[scope]["identity_resolved"]
+    assert page.unresolved_targets == ((scope, "Vehicle 99", "no_named_match"),)
+
+
+def test_ambiguous_scope_withholds_other_named_match():
+    scope = "owned_item.vehicle"
+    names = ("City", "Nexon")
+    requests = [{"scope_key": scope, "target_quote": name} for name in names]
+    page = _projection(
+        [
+            (record("City", "v0"), scope),
+            (record("Nexon", "v1"), scope),
+            (record("Nexon", "v2"), scope),
+        ],
+        requests,
+        question="Compare City and Nexon.",
+    )
+    assert page.status == "clarification_required"
+    assert not page.facts
+    assert page.target_outcomes == (
+        (scope, "City", "withheld"),
+        (scope, "Nexon", "clarification_required"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_registered_query_reports_missing_named_target(learning):
+    from jarvis.voice.personal_context import PersonalContextAgentTools
+
+    await seed_vehicles(learning, 1)
+    scope = "owned_item.vehicle"
+    requests = [
+        {"scope_key": scope, "target_quote": name}
+        for name in ("Vehicle 00", "Vehicle 99")
+    ]
+    question = "Compare Vehicle 00 and Vehicle 99."
+    async with context_session(learning, question) as (session, _, _):
+        tool = PersonalContextAgentTools(session).read_personal_context_for_question
+        result = await tool({"requests": requests})
+        assert result["status"] == "selected"
+        assert len(result["facts"]) == 1
+        assert result["target_outcomes"] == [
+            {"scope_key": scope, "target_quote": "Vehicle 00", "status": "selected"},
+            {
+                "scope_key": scope,
+                "target_quote": "Vehicle 99",
+                "status": "no_named_match",
+            },
+        ]
+        assert result["required_evidence"]["status"] == "incomplete"
+        assert result["required_evidence"]["unresolved_targets"] == 1
+        assert result["required_evidence"]["prepared_through"] == 1
+        assert not result["paging"]["complete"]
+        assert not result["paging"]["scopes"][scope]["complete"]
+        assert "named_miss_rule" in result
+        assert "target_outcomes" in result["paging"]["list_rule"]
+
+
+@pytest.mark.asyncio
+async def test_missing_target_survives_blocking_page_aggregation(learning):
+    from jarvis.voice.personal_context import PersonalContextAgentTools
+
+    await seed_vehicles(
+        learning, 2, details=lambda i: f"{i} " + "fictional touring kit " * 38
+    )
+    scope = "owned_item.vehicle"
+    names = ("Vehicle 00", "Vehicle 01", "Vehicle 99")
+    requests = [{"scope_key": scope, "target_quote": name} for name in names]
+    question = "Compare Vehicle 00, Vehicle 01 and Vehicle 99."
+    async with context_session(learning, question) as (session, _, _):
+        tool = PersonalContextAgentTools(session).read_personal_context_for_question
+        result = await tool({"requests": requests})
+        assert result["status"] == "selected"
+        assert len(result["facts"]) == 2
+        assert result["paging"]["prepared_pages"] == [
+            {"from": 1, "to": 1},
+            {"from": 2, "to": 2},
+        ]
+        assert result["required_evidence"]["status"] == "incomplete"
+        assert result["required_evidence"]["prepared_through"] == 2
+        assert result["required_evidence"]["remaining"] == 0
+        assert result["required_evidence"]["unresolved_targets"] == 1
+        assert result["target_outcomes"][-1]["target_quote"] == "Vehicle 99"
+        assert result["target_outcomes"][-1]["status"] == "no_named_match"
+        assert not result["paging"]["complete"]
 
 
 def test_oversized_named_evidence_is_never_counted_as_prepared():
