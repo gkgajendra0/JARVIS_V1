@@ -52,6 +52,7 @@ class ReplySettlement:
         speech_feed: bool = False,
         clock=monotonic,
         activity_epoch=None,
+        speech_owner=None,
     ):
         self._limit = limit
         self._events: OrderedDict[str, asyncio.Event] = OrderedDict()
@@ -64,6 +65,11 @@ class ReplySettlement:
         self._turn_epochs: dict[str, int] = {}
         self._epoch_turns: dict[int, str] = {}
         self._speech_epoch = None
+        # Native speech handles own their chain through their own completion.
+        self._speech_owner = speech_owner or (lambda: None)
+        self._chain_serial = 0
+        self._speech_handles = {}
+        self._provider_input = None
         # A reply can start before the first transcript of a wake exists.
         # Missing request identity is not the absence of an active chain.
         self._chain_active = False
@@ -99,6 +105,7 @@ class ReplySettlement:
                     old_epoch = self._turn_epochs.pop(old_turn)
                     if self._epoch_turns.get(old_epoch) == old_turn:
                         self._epoch_turns.pop(old_epoch, None)
+            self._accept_provider_request(turn)
             pending = [t for t, e in self._events.items() if not e.is_set()]
             if self._chain_active:
                 self._waiting.update(pending)
@@ -137,8 +144,8 @@ class ReplySettlement:
 
     # --- reply chain (speech handles and tools) ---------------------------
 
-    def speech_started(self) -> None:
-        if not self._speech_feed:
+    def speech_started(self, *, handle=None, provider_input_id=None) -> None:
+        if not self._speech_feed or self._closed:
             return
         self._expire()
         if not self._chain_active:
@@ -149,11 +156,27 @@ class ReplySettlement:
         except Exception:  # noqa: BLE001 - no epoch: per-generation binding off
             self._speech_epoch = None
         self._open += 1
+        if handle is not None:
+            self._speech_handles[id(handle)] = (handle, self._chain_serial)
+            if (
+                provider_input_id
+                and self._chain_epoch is not None
+                and self._speech_epoch is not None
+                and self._speech_epoch > self._chain_epoch
+            ):
+                # Generation creation alone proves nothing about its input.
+                self._provider_input = (handle, self._speech_epoch, provider_input_id)
         self._last_activity = self._clock()
 
-    def speech_finished(self, *, tool_call: bool, interrupted: bool) -> None:
-        if not self._speech_feed:
+    def speech_finished(
+        self, *, tool_call: bool, interrupted: bool, handle=None
+    ) -> None:
+        if not self._speech_feed or self._closed:
             return
+        if handle is not None:
+            owner = self._speech_handles.pop(id(handle), None)
+            if owner is None or owner[1] != self._chain_serial:
+                return  # completion from an older, retired chain
         self._open = max(0, self._open - 1)
         self._last_activity = self._clock()
         if (interrupted or not tool_call) and self._open == 0:
@@ -161,11 +184,61 @@ class ReplySettlement:
         elif self._open == 0:
             self._arm_expiry()
 
-    def tool_started(self) -> None:
-        if not self._speech_feed:
+    def _owns_current_chain(self) -> bool:
+        handle = self._speech_owner()
+        if handle is None:
+            return True  # callers outside an SDK speech task
+        owner = self._speech_handles.get(id(handle))
+        return (
+            owner is not None
+            and owner[1] == self._chain_serial
+            and self._chain_active
+            and not handle.interrupted
+        )
+
+    def _accept_provider_request(self, turn) -> None:
+        """A fresh native input can replace an interrupted/finished chain.
+
+        Require its exact provider input identity, a newer current activity,
+        and no unrelated live speech handle. A continuation, raw VAD onset,
+        or arbitrary newer canonical turn cannot transfer authority.
+        """
+        candidate = self._provider_input
+        if candidate is None or not self._chain_active:
+            return
+        handle, epoch, identity = candidate
+        if (
+            getattr(turn, "external_item_id", None) != identity
+            or self._latest_epoch != epoch
+            or self.activity_epoch() != epoch
+            or self._chain_epoch is None
+            or epoch <= self._chain_epoch
+            or handle.interrupted
+        ):
+            return
+        handles = [
+            speech
+            for speech, serial in self._speech_handles.values()
+            if serial == self._chain_serial
+        ]
+        if len(handles) != self._open or not any(h is handle for h in handles):
+            return
+        if any(h is not handle and not (h.interrupted or h.done()) for h in handles):
+            return
+        # Retire only the previous chain. Its late completions are still
+        # tagged with the old serial and cannot settle the new request.
+        self._end_chain()
+        self._start_chain()
+        self._open = 1
+        self._speech_handles[id(handle)] = (handle, self._chain_serial)
+
+    def tool_started(self, *, existing_only=False) -> None:
+        if not self._speech_feed or self._closed or not self._owns_current_chain():
             return
         self._expire()
         if not self._chain_active:
+            if existing_only:
+                return  # a late tool-completion event cannot start a chain
             self._start_chain()
         self._chain_tool = True
         self._last_activity = self._clock()
@@ -176,6 +249,8 @@ class ReplySettlement:
         docstring), never simply whichever turn is latest now."""
         if not self._speech_feed:
             return self._latest_user
+        if not self._owns_current_chain():
+            return None
         self.tool_started()
         return self._chain_request
 
@@ -214,7 +289,7 @@ class ReplySettlement:
         """
         if not callable(callback):
             raise TypeError("request claim callback must be callable")
-        if self._closed:
+        if self._closed or not self._owns_current_chain():
             return None
         if not self._speech_feed:
             request = self._latest_user
@@ -283,6 +358,7 @@ class ReplySettlement:
         return newest
 
     def _start_chain(self) -> None:
+        self._chain_serial += 1
         self._chain_active = True
         self._chain_request = self._latest_user
         try:
@@ -302,6 +378,7 @@ class ReplySettlement:
         if self._latest_user != self._chain_request:
             settled.discard(self._latest_user)
             self._waiting.discard(self._latest_user)
+        self._provider_input = None
         self._chain_active = False
         self._chain_request = None
         self._chain_tool = False
@@ -344,6 +421,8 @@ class ReplySettlement:
     def close(self) -> None:
         self._closed = True
         self._pending_claims.clear()
+        self._speech_handles.clear()
+        self._provider_input = None
         self._chain_active = False
         self._chain_request = None
         if self._expiry is not None:

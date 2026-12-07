@@ -509,3 +509,33 @@ must retain their denial contract. No production source, authorization,
 frozen evaluation, provider configuration or architecture changed in
 this checkpoint. Exact-head CI required. S1/S2/S3/S4/S5/S6 gates remain
 as documented; no merge or production promotion.
+
+### S3d — Native interruption request-chain lifecycle
+
+Checkpoint db6b2d55 reduced Linux failures from 14 to one in
+[47792140710](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47792140710).
+The verification coroutine warning was not reported in that Linux log.
+The remaining adapter regression reported activity 3, speech epoch 3,
+old chain epoch 2, zero open handles and mismatched latest request.
+
+The pinned LiveKit Google 1.8.3 adapter creates a generation/input ID
+before emitting speech_created and publishes that exact input ID on the
+canonical final transcript. Generation creation and VAD do not prove new
+input. In `memory/reply_settlement.py`, associate native speech handles with
+the existing chain serial. A newer provider generation may supersede a
+chain only on its matching accepted final input, matching current activity,
+and no unrelated live (non-interrupted/non-finished) handles. Retire the
+old chain, not the new request; late old-handle completion and tool tasks
+cannot claim the replacement request. Preserve exact current request,
+speaker verification, permits and mutation guards. Tool-completion events
+cannot create a new chain. `voice/canonical_active_speaker_runtime.py` wires
+the pinned SDK speech handle context and provider input identity into the
+existing settlement owner; unsupported identities remain conservative.
+No added model calls, retrieval, or authority.
+
+Regression coverage in `tests/learning/test_reply_settlement_identity.py`
+checks positive transition, late old callbacks and explicit claims, missing
+or wrong input identity, a still-live old handle and late completion.
+Keep the real native owner/non-owner interruption and existing interloper
+tests unchanged. Source reasoning only; exact-head CI and native
+qualification pending. No merge, live migration or deployment.

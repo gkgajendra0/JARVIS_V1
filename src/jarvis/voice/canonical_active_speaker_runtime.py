@@ -364,11 +364,14 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
             self._owner_evidence = owner_evidence
             # Per conversation: when the reply to an owner turn is over, and
             # which owner turn a tool chain acts for (request binding).
+            from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+
             from jarvis.memory.reply_settlement import ReplySettlement
 
             settlement = ReplySettlement(
                 speech_feed=True,
                 activity_epoch=lambda: bridge.conversation.user_activity_epoch,
+                speech_owner=lambda: _SpeechHandleContextVar.get(None),
             )
             self._reply_settlement = settlement
             bridge.add_accepted_turn_observer(settlement.observe)
@@ -897,8 +900,26 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                         work_runtime.set_interactive_brain_active(False)
 
             def track_speech(event):
-                settlement.speech_started()
-                if not getattr(event, "user_initiated", True):
+                provider_initiated = not getattr(event, "user_initiated", True)
+                input_id = None
+                if provider_initiated:
+                    # Pinned native adapter creates the input ID before
+                    # speech_created and publishes it on its final transcript.
+                    try:
+                        native = session.current_agent.realtime_llm_session
+                        for _ in range(4):
+                            inner = getattr(native, "inner", None)
+                            if inner is None:
+                                break
+                            native = inner
+                        generation = getattr(native, "_current_generation", None)
+                        input_id = getattr(generation, "input_id", None)
+                    except Exception:  # noqa: BLE001 - unsupported transport
+                        input_id = None
+                settlement.speech_started(
+                    handle=event.speech_handle, provider_input_id=input_id
+                )
+                if provider_initiated:
                     self._provider_reply_started(bridge.conversation, settlement)
 
                 def finished(handle):
@@ -907,6 +928,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                             isinstance(item, FunctionCall) for item in handle.chat_items
                         ),
                         interrupted=bool(handle.interrupted),
+                        handle=handle,
                     )
                     if personal is None or self._live_session is not session:
                         return
@@ -917,7 +939,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 event.speech_handle.add_done_callback(finished)
 
             session.on(
-                "function_tools_executed", lambda _event: settlement.tool_started()
+                "function_tools_executed",
+                lambda _event: settlement.tool_started(existing_only=True),
             )
 
             session.on("agent_state_changed", track_agent_state)

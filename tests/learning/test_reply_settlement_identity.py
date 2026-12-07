@@ -291,3 +291,91 @@ async def test_real_memory_tool_rejection_before_transcript_vetoes_late_learning
     finally:
         settlement.close()
         await r.close()
+
+
+class _Handle:
+    def __init__(self):
+        self.interrupted = False
+
+    def done(self):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_new_native_input_retires_interrupted_chain_not_its_late_callbacks():
+    c = ConversationSession()
+    c.start()
+    owner = [None]
+    s = ReplySettlement(
+        speech_feed=True,
+        activity_epoch=lambda: c.user_activity_epoch,
+        speech_owner=lambda: owner[0],
+    )
+    c.begin_user_activity()
+    old = _accept(c, s, "Earlier request")
+    old_handle = _Handle()
+    s.speech_started(handle=old_handle, provider_input_id="old-input")
+    owner[0] = old_handle
+    assert s.bind_current_request() == old.turn_id
+    c.begin_user_activity()
+    old_handle.interrupted = True
+    new_handle = _Handle()
+    s.speech_started(handle=new_handle, provider_input_id="new-input")
+    owner[0] = new_handle
+    assert s.bind_current_request() is None
+    current = c.accept_turn(
+        ConversationRole.USER, "New request", external_item_id="new-input"
+    )
+    s.observe(current)
+    assert s.bind_current_request() == current.turn_id
+    assert await s.wait(old.turn_id, 0.01)
+    assert not await s.wait(current.turn_id, 0.001)
+    owner[0] = old_handle
+    assert s.bind_current_request() is None
+    claims = []
+    assert s.claim_request(claims.append) is None
+    assert not claims
+    s.speech_finished(handle=old_handle, tool_call=True, interrupted=True)
+    s.tool_started(existing_only=True)
+    owner[0] = new_handle
+    assert s.bind_current_request() == current.turn_id
+    assert not await s.wait(current.turn_id, 0.001)
+    s.speech_finished(handle=new_handle, tool_call=False, interrupted=False)
+    assert await s.wait(current.turn_id, 0.01)
+    s.close()
+
+
+@pytest.mark.parametrize(
+    ("identity", "interrupted"),
+    [("different-input", True), ("new-input", False), (None, True)],
+)
+def test_new_activity_without_exact_safe_provider_boundary_does_not_rebind(
+    identity, interrupted
+):
+    c, s = _session()
+    c.begin_user_activity()
+    original = _accept(c, s, "Original request")
+    previous = _Handle()
+    s.speech_started(handle=previous, provider_input_id="original-input")
+    s.tool_started()
+    c.begin_user_activity()
+    previous.interrupted = interrupted
+    s.speech_started(handle=_Handle(), provider_input_id="new-input")
+    newer = c.accept_turn(
+        ConversationRole.USER, "Another turn", external_item_id=identity
+    )
+    s.observe(newer)
+    assert s.bind_request() == original.turn_id
+    assert s.bind_current_request() is None
+    s.close()
+
+
+def test_late_tool_completion_cannot_open_a_new_reply_chain():
+    c, s = _session()
+    c.begin_user_activity()
+    _accept(c, s, "Original request")
+    s.speech_started()
+    s.speech_finished(tool_call=False, interrupted=False)
+    s.tool_started(existing_only=True)
+    assert not s._chain_active
+    s.close()
