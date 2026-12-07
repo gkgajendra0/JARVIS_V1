@@ -861,3 +861,54 @@ criteria or permission to represent that guarantee as implemented.
 
 No change to existing voice configuration, runtime playback, acceptance
 thresholds, original PR or CI. No tests executed at this checkpoint.
+
+### Staging continuation — pre-dispatch authority and native grounding
+
+Keep the owner-approved native Gemini voice, tone, language and personality.
+No alternate renderer, new generation, paid call or change to playback
+configuration. The existing query instructions now explicitly distinguish
+per-target coverage from a scope match and explain aggregated prepared
+pages, incomplete required information and undecided details.
+
+Close the gap between tool preparation and actual tool-response dispatch:
+the observed connection's bounded receipt book now also owns one-shot
+admissions for exact call ID, tool, digest, original connection and current
+application authority. Personal registered results use their existing
+request-bound permit/facts-current validator (unprotected results retain
+the ordinary request contract). Project registered results use exact
+accepted request, original connection, existing owner-verification and
+archive grant/local revision. Recheck each admission's synchronous
+currentness after all async validations. The pinned native sender and
+controlled Live serialized sender check before sending, not only after
+audio begins. A missing, changed, stale or replayed admission fails closed
+rather than being assumed delivered. Data-free refusal packets may still
+travel without a private admission. Direct synthetic transports that do
+not register a context authority remain observation-only; they are not
+production delivery qualification. Content injection/preload has its
+previous separate receipt/currentness contract; do not infer that the tool
+admission registry covers every SDK content event. No new authority or
+store is introduced.
+
+The controlled text driver now freezes the actual per-call payload,
+revalidates protected query AND legacy target-resolution reads before
+dispatch and before accepting an answer, and retires read packets before
+resending a mutation result in its stateless model loop. Original tool
+results remain in the isolated acceptance evidence, not in subsequent
+model input. Keep the scripted fixture's existing expected forget outcome;
+the fixture checks the final mutation receipt before looking at the
+retired catalog. Added six regression cases: exact current, changed,
+stale, reconnected and replayed tool admissions; an admission invalidated
+while another is checked; retired pre-mutation reads. The current case
+also explicitly checks one-shot consumption. None of these tests have run.
+
+Readiness boundary: the integrated candidate requires exact-head offline
+formatter/lint, targeted regressions, full offline suite and independent
+review before PR update/full CI. Source inspection alone is not a pass.
+No executable checkout of the private Windows development environment
+is available through the GitHub source connector. Do not continue
+inventing new renderers or treating repeated CI pushes as development
+verification. S4 native semantic entailment before unrestricted audio
+remains an explicit provider limitation under the owner's voice decision;
+qualification must evaluate actual native outputs, not just receipts or
+prompts. The existing thresholds and held-out boundary are unchanged.
+No merge, deployment, migration, paid inference or acceptance execution.

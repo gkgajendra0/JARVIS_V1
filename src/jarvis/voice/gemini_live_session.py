@@ -486,6 +486,12 @@ class ControlledGeminiLiveSession(llm.RealtimeSession):
             wire = self._wire
             connection = self._context_receipt_connection
             receipts = capture_context_responses(responses)
+            if not await self._jarvis_context_receipts.authorize_send(
+                connection, responses
+            ):
+                raise llm.RealtimeError("Context result no longer authorized")
+            if self._wire is not wire or not self.model.state.current:
+                raise llm.RealtimeError("Context transport no longer current")
             await wire.send_tool_response(function_responses=responses)
             if self._wire is wire and self.model.state.current:
                 self._jarvis_context_receipts.record(connection, receipts)

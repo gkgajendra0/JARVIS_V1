@@ -246,3 +246,56 @@ async def test_native_injected_content_receipt_uses_exact_sdk_message(outcome):
         finish.set()
         await asyncio.wait_for(task, timeout=1)
     assert not prepared.confirmed(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["current", "stale", "reconnect", "changed"])
+async def test_pre_send_authorization_is_exact_and_consumed_once(outcome):
+    book = ContextWireReceipts()
+    connection = book.begin()
+    (receipt,) = capture_context_responses([_response()])
+    prepared = PreparedContextWire(
+        book, connection, receipt.call_id, receipt.tool, receipt.payload_sha256
+    )
+    current = True
+
+    async def validate():
+        return current
+
+    assert book.admit_prepared(prepared, validate, still_current=lambda: current)
+    response = _response()
+    if outcome == "stale":
+        current = False
+    elif outcome == "reconnect":
+        connection = book.begin()
+    elif outcome == "changed":
+        response = _response(packet={"status": "selected", "facts": [{"text": "other"}]})
+    assert await book.authorize_send(connection, [response]) is (outcome == "current")
+    if outcome == "current":
+        assert not await book.authorize_send(connection, [response])
+
+
+@pytest.mark.asyncio
+async def test_pre_send_rechecks_earlier_result_after_later_authority_check():
+    book = ContextWireReceipts()
+    connection = book.begin()
+    current = True
+
+    async def first():
+        return current
+
+    async def second():
+        nonlocal current
+        current = False
+        return True
+
+    responses = [_response("first"), _response("second")]
+    for receipt, check in zip(
+        capture_context_responses(responses), (first, second), strict=True
+    ):
+        prepared = PreparedContextWire(
+            book, connection, receipt.call_id, receipt.tool, receipt.payload_sha256
+        )
+        still = (lambda: current) if receipt.call_id == "first" else (lambda: True)
+        assert book.admit_prepared(prepared, check, still_current=still)
+    assert not await book.authorize_send(connection, responses)

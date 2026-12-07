@@ -255,13 +255,13 @@ class PersonalContextSession:
         if current_context_call_id(tool) is None:
             return {"status": "denied", "reason": "unbound_context_call"}
         connection = book.connection
+        book.require_admission()
         self._wire_pending += 1
         try:
             result = await operation(*args, **kwargs)
             if self._closed:
                 return {"status": "denied", "reason": "context_request_closed"}
-            if not self._protected:
-                return result
+            protected = self._protected
             receipt = bind_prepared_context(session, tool, result)
             if (
                 receipt is None
@@ -269,11 +269,41 @@ class PersonalContextSession:
                 or receipt.connection is not connection
                 or receipt.book is not book
                 or len(self._wire_receipts) >= MAX_RECEIPTS
-                or not self._same(self._binding)
+                or (protected and not self._same(self._binding))
             ):
                 self.close(reason="context_wire_unconfirmed")
                 return {"status": "denied", "reason": "context_wire_unconfirmed"}
-            self._wire_receipts.append(receipt)
+            binding, operation = self._binding, self._operation
+            request = self._current(activity=False)
+
+            def still_current():
+                if not protected:
+                    return (
+                        not self._closed
+                        and not self._protected
+                        and self._conversation.status is ConversationStatus.ACTIVE
+                        and self._current(activity=False) == request
+                    )
+                return (
+                    not self._closed
+                    and self._operation == operation
+                    and self._binding == binding
+                    and self._same(binding)
+                    and not self._mutation_inflight
+                )
+
+            async def current():
+                return still_current() and (
+                    not protected or await self.validate_transport_restore()
+                )
+
+            if not book.admit_prepared(
+                receipt, current, still_current=still_current
+            ):
+                self.close(reason="context_wire_unconfirmed")
+                return {"status": "denied", "reason": "context_wire_unconfirmed"}
+            if protected:
+                self._wire_receipts.append(receipt)
             return result
         except asyncio.CancelledError:
             if self._protected:

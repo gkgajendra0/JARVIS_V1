@@ -1118,6 +1118,30 @@ class TextDriver:
             + (clock.instructions() if clock is not None else "")
         )
 
+    @staticmethod
+    def _request_results(results):
+        """A stateless retry must not redisclose pre-mutation read packets."""
+        reads = {
+            "read_personal_context_for_question",
+            "personal_context_catalog",
+            "read_personal_context",
+        }
+        mutations = {"remember_memory", "correct_memory", "forget_memory"}
+        last_mutation = max(
+            (i for i, row in enumerate(results) if row["tool"] in mutations),
+            default=-1,
+        )
+        return [
+            {
+                "tool": row["tool"],
+                "arguments": {},
+                "result": {"status": "retired_after_mutation"},
+            }
+            if i < last_mutation and row["tool"] in reads
+            else deepcopy(row)
+            for i, row in enumerate(results)
+        ]
+
     async def reply(
         self,
         *,
@@ -1157,7 +1181,7 @@ class TextDriver:
                 "latest_owner_utterance": step.text,
                 # Freeze this request's evidence, not the subsequently growing
                 # tool-result list. This is the actual input to this model step.
-                "tool_results": deepcopy(results),
+                "tool_results": self._request_results(results),
                 "available_tools": [
                     {"name": n, "description": descriptions[n]} for n in names
                 ],
@@ -1171,24 +1195,34 @@ class TextDriver:
             if self.pacer is not None:
                 await self.pacer.wait()
 
-            selected = any(
-                entry.get("tool") == "read_personal_context_for_question"
-                and entry.get("result", {}).get("status") == "selected"
-                and entry["result"].get("facts")
+            protected_read = personal.protected and any(
+                entry.get("tool") in {
+                    "read_personal_context_for_question",
+                    "personal_context_catalog",
+                    "read_personal_context",
+                }
+                and entry.get("result", {}).get("status") not in {
+                    "retired_after_mutation", "denied", "unavailable",
+                    "invalid_selection", "invalid_page_token",
+                }
                 for entry in payload["tool_results"]
             )
 
-            async def request(payload=payload, names=names, index=index):
-                # The controlled request is stateless; never resend a
-                # previously prepared fact after the bound read is invalidated.
-                if selected and not await personal.validate_transport_restore():
+            async def guard(protected_read=protected_read):
+                if protected_read and not await personal.validate_transport_restore():
                     raise PermissionError("Prepared personal evidence is no longer current")
+
+            async def request(payload=payload, names=names, index=index, guard=guard):
+                # Recheck before model invocation and inside its actual dispatch.
+                # This includes legacy target-resolution reads, not only queries.
+                await guard()
                 return await self.client.parse_with_telemetry(
                     system_prompt=self.system_prompt(clock),
                     input_payload=payload,
                     response_model=_driver_model(names),
                     scope_id=f"{group}:{step.id}",
                     operation_id=f"reply-{index}",
+                    before_dispatch=guard,
                 )
 
             telemetry, attempt, started = await self._model_step(
@@ -1223,7 +1257,7 @@ class TextDriver:
                 row["claim_validation"] = validate_context_claims(
                     action.claims, evidence
                 )
-                if selected and not await personal.validate_transport_restore():
+                if protected_read and not await personal.validate_transport_restore():
                     row["claim_validation"]["status"] = "stale_evidence"
                 if row["claim_validation"]["status"] in {"invalid", "stale_evidence"}:
                     # Keep the actual model output in the existing isolated

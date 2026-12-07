@@ -1581,7 +1581,7 @@ class VoiceProjectTurns:
         self._wire_transport = observed
         return observed
 
-    def _wire_result(self, tool, payload, transport):
+    def _wire_result(self, tool, payload, transport, *, source, epoch):
         if self._sync_wire_transport() != transport:
             raise PermissionError("Project context transport changed")
         receipt = bind_prepared_context(self._session, tool, payload)
@@ -1592,14 +1592,41 @@ class VoiceProjectTurns:
             or receipt.connection is not transport[1]
         ):
             raise PermissionError("Project context transport changed or unbound")
+        if receipt is not None and transport is not None:
+            access = self._owner.access
+            revision = access.local_revision
+
+            def still_current():
+                return (
+                    self._read_current(source, epoch)
+                    and self._owner.access is access
+                    and access.local_revision == revision
+                    and self._sync_wire_transport() == transport
+                )
+
+            async def current():
+                try:
+                    return (
+                        still_current()
+                        and await self._owner_verified(source)
+                        and await asyncio.to_thread(access.current)
+                        and still_current()
+                    )
+                except PermissionError:
+                    return False
+
+            if not receipt.book.admit_prepared(
+                receipt, current, still_current=still_current
+            ):
+                raise PermissionError("Project context admission unavailable")
         return receipt
 
     async def prepare(self) -> dict:
         transport = self._sync_wire_transport()
-        if transport is not None and current_context_call_id(
-            "prepare_project_turn"
-        ) is None:
-            return {"status": "denied", "reason": "unbound_context_call"}
+        if transport is not None:
+            transport[0].require_admission()
+            if current_context_call_id("prepare_project_turn") is None:
+                return {"status": "denied", "reason": "unbound_context_call"}
         activity = self._conversation.user_activity_epoch
         reply_diagnostics.note("request_preparation_started", self._speech)
         self._tool_epochs.add(activity)
@@ -1623,7 +1650,11 @@ class VoiceProjectTurns:
             self.metrics.duplicate_calls += 1
             try:
                 receipt = self._wire_result(
-                    "prepare_project_turn", pending.prepared.result, transport
+                    "prepare_project_turn",
+                    pending.prepared.result,
+                    transport,
+                    source=source,
+                    epoch=activity,
                 )
             except PermissionError:
                 return {"status": "denied", "reason": "context_transport_changed"}
@@ -1633,6 +1664,16 @@ class VoiceProjectTurns:
         delivered = self._delivered
         if delivered is not None and delivered.turn is source:
             self.metrics.duplicate_calls += 1
+            try:
+                self._wire_result(
+                    "prepare_project_turn",
+                    delivered.result,
+                    transport,
+                    source=source,
+                    epoch=activity,
+                )
+            except PermissionError:
+                return {"status": "denied", "reason": "context_transport_changed"}
             return delivered.result
         outcome = await asyncio.shield(self._outcome_future(source))
         if not self._tool_request_current(source, activity):
@@ -1642,7 +1683,9 @@ class VoiceProjectTurns:
         prepared = _Delivered(source, outcome, result)
         self.metrics.tool_path_turns += 1
         try:
-            receipt = self._wire_result("prepare_project_turn", result, transport)
+            receipt = self._wire_result(
+                "prepare_project_turn", result, transport, source=source, epoch=activity
+            )
         except PermissionError:
             return {"status": "denied", "reason": "context_transport_changed"}
         if receipt is not None:
@@ -3008,10 +3051,10 @@ class VoiceProjectTurns:
         from jarvis.memory.project_routing import owner_search_scope
 
         transport = self._sync_wire_transport()
-        if transport is not None and current_context_call_id(
-            "search_project_history"
-        ) is None:
-            return {"status": "denied", "reason": "unbound_context_call"}
+        if transport is not None:
+            transport[0].require_admission()
+            if current_context_call_id("search_project_history") is None:
+                return {"status": "denied", "reason": "unbound_context_call"}
         self._promote_wire_delivery()
         self._promote_search_deliveries()
         epoch, turn = await self._current_source()
@@ -3105,25 +3148,28 @@ class VoiceProjectTurns:
             return _SPEAKER_NOT_VERIFIED
         elapsed = round((monotonic() - started) * 1000, 1)
         if status == "no_match_in_named_project" and not rows and not already:
-            return {
+            payload = {
                 "status": "no_match",
                 "history": [],
                 "already_in_conversation": 0,
                 "guidance": "Nothing about that is saved in the project the owner "
                 "named. Say so; do not answer from any other project.",
             }
-        payload = {
-            "status": status if rows or already else "no_match",
-            "history": rows,
-            "already_in_conversation": already,
-            "guidance": "Saved conversation, oldest first. When rows disagree, the "
-            "newest owner statement is current. Rows with from_project belong to "
-            "that other project, not the current one: name that project when you "
-            "use them. Missing is not proof it never happened.",
-            "history_rules": HISTORY_RULES,
-        }
+        else:
+            payload = {
+                "status": status if rows or already else "no_match",
+                "history": rows,
+                "already_in_conversation": already,
+                "guidance": "Saved conversation, oldest first. When rows disagree, the "
+                "newest owner statement is current. Rows with from_project belong to "
+                "that other project, not the current one: name that project when you "
+                "use them. Missing is not proof it never happened.",
+                "history_rules": HISTORY_RULES,
+            }
         try:
-            receipt = self._wire_result("search_project_history", payload, transport)
+            receipt = self._wire_result(
+                "search_project_history", payload, transport, source=turn, epoch=epoch
+            )
         except PermissionError:
             return {"status": "denied", "reason": "context_transport_changed"}
         if receipt is not None:

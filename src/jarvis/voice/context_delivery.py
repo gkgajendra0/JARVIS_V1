@@ -99,6 +99,8 @@ class ContextWireReceipts:
         self._changed = asyncio.Event()
         self._content: OrderedDict[str, str | None] = OrderedDict()
         self.content_supported = False
+        self._admissions = {}
+        self._admission_required = False
 
     def _notify(self):
         self._changed.set()
@@ -108,6 +110,7 @@ class ContextWireReceipts:
         self._connection = object()
         self._receipts.clear()
         self._content.clear()
+        self._admissions.clear()
         self.content_supported = False
         self._notify()
         return self._connection
@@ -117,6 +120,7 @@ class ContextWireReceipts:
             self._connection = None
             self._receipts.clear()
             self._content.clear()
+            self._admissions.clear()
             self.content_supported = False
             self._notify()
 
@@ -135,6 +139,99 @@ class ContextWireReceipts:
             while len(self._receipts) > MAX_RECEIPTS:
                 self._receipts.popitem(last=False)
         self._notify()
+
+    def require_admission(self):
+        # Sticky across socket replacement. An old queued result may not use
+        # a fresh empty receipt index as permission.
+        self._admission_required = True
+
+    def admit_prepared(self, receipt, current, *, still_current):
+        if (
+            receipt.book is not self
+            or receipt.connection is None
+            or receipt.connection is not self._connection
+            or receipt.call_id in self._admissions
+            or len(self._admissions) >= MAX_RECEIPTS
+        ):
+            return False
+        self.require_admission()
+        self._admissions[receipt.call_id] = (receipt, current, still_current)
+        return True
+
+    async def authorize_send(self, connection, responses):
+        """Recheck prepared context immediately before the actual wire send.
+
+        Direct synthetic transports that never register an authority retain
+        their observation-only contract. Once enabled, every non-empty
+        context result needs admission, except a minimal no-data refusal.
+        A failed or stale check aborts this send rather than widening access.
+        """
+        if not self._admission_required:
+            return True
+        if connection is None or connection is not self._connection:
+            return False
+        checked = {}
+        for response in responses or ():
+            if getattr(response, "name", None) not in CONTEXT_TOOLS:
+                continue
+            envelope = getattr(response, "response", None)
+            if not isinstance(envelope, dict):
+                return False
+            call_id = getattr(response, "id", None)
+            if call_id in checked:
+                return False
+            admission = self._admissions.get(call_id)
+            if admission is None:
+                # Only a data-free failure can travel without an admission.
+                # Never treat a no_match carrying counts/metadata as empty.
+                try:
+                    payload = envelope.get("output")
+                    if isinstance(payload, str):
+                        payload = json.loads(payload)
+                except (TypeError, ValueError):
+                    return False
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get("status") not in {
+                        "denied",
+                        "unavailable",
+                        "invalid_selection",
+                        "invalid_page_token",
+                        "no_match",
+                    }
+                    or set(payload) - {
+                        "status", "reason", "facts", "history", "message", "guidance"
+                    }
+                    or payload.get("facts")
+                    or payload.get("history")
+                ):
+                    return False
+                continue
+            expected, current, still_current = admission
+            observed = capture_context_responses((response,))
+            if (
+                len(observed) != 1
+                or expected.tool != observed[0].tool
+                or expected.digest != observed[0].payload_sha256
+                or expected.connection is not connection
+                or not still_current()
+                or not await current()
+                or not still_current()
+                or self._connection is not connection
+                or self._admissions.get(call_id) is not admission
+            ):
+                return False
+            checked[call_id] = admission
+        # Recheck after every asynchronous authority check; an admission
+        # revoked while another packet was validated cannot be consumed.
+        if self._connection is not connection or any(
+            self._admissions.get(call_id) is not admission or not admission[2]()
+            for call_id, admission in checked.items()
+        ):
+            return False
+        for call_id in checked:
+            self._admissions.pop(call_id)
+        return True
 
     def record_content(self, connection, ids, digest):
         if connection is None or connection is not self._connection:
@@ -374,6 +471,13 @@ def enable_native_context_receipts(model):
                 if responses is None and args:
                     responses = args[0]
                 receipts = capture_context_responses(responses)
+                if not await book.authorize_send(connection, responses):
+                    raise PermissionError("Context result no longer authorized")
+                if (
+                    getattr(native, "_active_session", None) is not wire
+                    or native._session_should_close.is_set()
+                ):
+                    raise PermissionError("Context transport no longer current")
                 result = await send_tool(*args, **kwargs)
                 if (
                     getattr(native, "_active_session", None) is wire
