@@ -436,7 +436,21 @@ async def _prepared(wake, question):
     turns = wake.runtime._project_turns
     previous = turns.metrics.tool_path_turns
     wake.gemini_prepare(question)
-    assert await _until(lambda: turns.metrics.tool_path_turns > previous, 3)
+    if not await _until(lambda: turns.metrics.tool_path_turns > previous, 3):
+        # Diagnose the real generation boundary without relaxing authorization
+        # or printing private request content. Keep the original success gate.
+        binding = wake.runtime._reply_settlement
+        pytest.fail(
+            f"Project prepare did not complete: "
+            f"activity={wake.conversation.user_activity_epoch}, "
+            f"chain_epoch={binding._chain_epoch}, "
+            f"speech_epoch={binding.speech_epoch()}, "
+            f"chain_active={binding._chain_active}, "
+            f"open_handles={binding._open}, "
+            f"awaiting_transcript={binding._chain_pre_turn}, "
+            f"latest_matches_chain={binding.latest_user() == binding._chain_request}, "
+            f"wake_ended={wake.ended}"
+        )
 
 
 @pytest_asyncio.fixture

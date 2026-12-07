@@ -122,7 +122,8 @@ async def test_normal_controller_routes_registered_query_and_guarded_audio(
     controller._active_end = asyncio.Event()
     controller._session_factory(config)
     bridge.conversation.start()
-    bridge.conversation.accept_turn(ConversationRole.USER, question)
+    bridge.conversation.begin_user_activity()
+    bridge._accept_canonical_turn(ConversationRole.USER, question)
     output = controller._session_audio_output(bridge, sink)
     try:
         tools = controller._vision_tools.tools

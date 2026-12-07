@@ -510,6 +510,8 @@ async def run_window(monkeypatch, events, *, bounded, enforce=False, verdicts=No
     loop = asyncio.get_running_loop()
     now = [events[0][0]]
     timers = []
+    real_call_soon = loop.call_soon
+    existing_tasks = asyncio.all_tasks()
 
     def call_later(delay, callback, *args):
         handle = SimpleNamespace(
@@ -519,8 +521,12 @@ async def run_window(monkeypatch, events, *, bounded, enforce=False, verdicts=No
         timers.append(handle)
         return handle
 
-    def call_soon(callback, *args):
-        return call_later(0.0, callback, *args)
+    def call_soon(callback, *args, context=None):
+        # Only the simulated inactivity rearm belongs to the virtual clock.
+        # Task scheduling must remain on the real event loop.
+        if callback == runtime._arm_timeout:
+            return call_later(0.0, callback, *args)
+        return real_call_soon(callback, *args, context=context)
 
     ended = None
     with monkeypatch.context() as patch:
@@ -563,6 +569,16 @@ async def run_window(monkeypatch, events, *, bounded, enforce=False, verdicts=No
                         turn.turn_id, score=verdicts[rest[0]], reason="scored"
                     )
         runtime._cancel_timeout()
+    # The simulation does not yield while its clock is patched. Cancel and
+    # join the private disclosure checks owned by this simulated wake.
+    guards = [
+        task
+        for task in asyncio.all_tasks() - existing_tasks
+        if task.get_name() == "jarvis-private-disclosure-guard"
+    ]
+    for task in guards:
+        task.cancel()
+    await asyncio.gather(*guards, return_exceptions=True)
     return ended, runtime
 
 

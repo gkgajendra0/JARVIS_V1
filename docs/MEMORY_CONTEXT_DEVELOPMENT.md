@@ -479,3 +479,33 @@ and owner barge-in failure without weakening originating-request checks.
 Delivery-bound clarification, native provider handoff/claim validation,
 project continuity, lifecycle warning and S6 qualification remain open.
 No merge to main, deployment, migration, provider call or held-out access.
+
+### S3c — Reconcile production test request lifecycle
+
+S1c checkpoint 436eb160 passed Ruff, Windows Hello and DPAPI; Linux pytest
+in [47788527534](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47788527534)
+reported exactly the same 14 failures as the earlier integrated head. No
+new failure was reported; Windows full pytest was still running at review.
+
+Correct the synthetic request setup in three existing production-path test
+files: start the user activity and accept the canonical turn through the
+bridge so ReplySettlement receives the same identity used by the real voice
+path. Also route the synthetic follow-up through that bridge. The same
+assertions, consent checks, audio requirements and denial policy remain.
+This addresses the shared setup incompatibility behind 13 failing cases,
+pending actual test execution. In the virtual-clock speaker evidence test,
+keep inactivity rearming on the virtual clock but delegate real asyncio
+task scheduling (including the context keyword) to the event loop and
+cancel/join the guard tasks owned by the simulated wake. This addresses a
+plausible cause of the unawaited verification coroutine warning; verify it
+rather than claiming the warning is resolved.
+
+The native owner barge-in regression remains open. Add a failure-only
+diagnostic to the real adapter test's preparation assertion to expose
+activity, chain epoch, speech epoch, handle count and request-match state
+without recording private content. Do not reset or rebind a stale chain
+on newer speech merely to pass this test; the existing interloper tests
+must retain their denial contract. No production source, authorization,
+frozen evaluation, provider configuration or architecture changed in
+this checkpoint. Exact-head CI required. S1/S2/S3/S4/S5/S6 gates remain
+as documented; no merge or production promotion.

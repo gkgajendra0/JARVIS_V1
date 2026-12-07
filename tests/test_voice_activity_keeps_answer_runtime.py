@@ -49,6 +49,7 @@ async def controller(personal, question):
         "agent_state_changed",
         SimpleNamespace(old_state="initializing", new_state="listening"),
     )
+    bridge.conversation.begin_user_activity()
     bridge._accept_canonical_turn(ConversationRole.USER, question)
     context = runtime._personal_context
     catalog = await context.catalog()
