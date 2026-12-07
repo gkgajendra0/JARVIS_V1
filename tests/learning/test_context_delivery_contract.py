@@ -11,8 +11,10 @@ from livekit.plugins.google.realtime.realtime_api import RealtimeSession
 from jarvis.voice.context_delivery import (
     MAX_RECEIPTS,
     ContextWireReceipts,
+    PreparedContextWire,
     capture_context_responses,
     enable_native_context_receipts,
+    wait_for_context_wire,
 )
 
 TOOL = "read_personal_context_for_question"
@@ -127,3 +129,26 @@ async def test_pinned_native_sender_attests_only_current_successful_send(outcome
         finish.set()
         await asyncio.wait_for(task, timeout=1)
     assert not book.snapshot()  # closed wire cannot attest a later request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_wait_for_receipt_resolves_send_race_without_rebinding(reconnect):
+    book = ContextWireReceipts()
+    connection = book.begin()
+    (receipt,) = capture_context_responses([_response()])
+    prepared = PreparedContextWire(
+        book, connection, receipt.call_id, receipt.tool, receipt.payload_sha256
+    )
+    session = SimpleNamespace(
+        current_agent=SimpleNamespace(
+            realtime_llm_session=SimpleNamespace(_jarvis_context_receipts=book)
+        )
+    )
+    pending = asyncio.create_task(wait_for_context_wire(session, (prepared,)))
+    await asyncio.sleep(0)
+    assert not pending.done()
+    if reconnect:
+        book.begin()
+    book.record(connection, (receipt,))
+    assert await pending is not reconnect

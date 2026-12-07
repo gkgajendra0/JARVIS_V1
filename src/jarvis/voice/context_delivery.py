@@ -95,16 +95,23 @@ class ContextWireReceipts:
     def __init__(self):
         self._connection = None
         self._receipts: OrderedDict[str, ContextWireReceipt | None] = OrderedDict()
+        self._changed = asyncio.Event()
+
+    def _notify(self):
+        self._changed.set()
+        self._changed = asyncio.Event()
 
     def begin(self):
         self._connection = object()
         self._receipts.clear()
+        self._notify()
         return self._connection
 
     def end(self, connection):
         if connection is self._connection:
             self._connection = None
             self._receipts.clear()
+            self._notify()
 
     def record(self, connection, receipts):
         if connection is None or connection is not self._connection:
@@ -120,6 +127,7 @@ class ContextWireReceipts:
             self._receipts.move_to_end(call_id)
             while len(self._receipts) > MAX_RECEIPTS:
                 self._receipts.popitem(last=False)
+        self._notify()
 
     @property
     def connection(self):
@@ -180,24 +188,61 @@ class PreparedContextWire:
         )
 
 
+def current_context_call_id(tool):
+    from livekit.agents.voice.agent import _get_activity_task_info
+
+    task = asyncio.current_task()
+    info = _get_activity_task_info(task) if task is not None else None
+    call = getattr(info, "function_call", None)
+    if call is None or call.name != tool:
+        return None
+    return call.call_id or None
+
+
+async def wait_for_context_wire(agent_session, receipts, *, timeout=0.5):
+    """Bound a send/receive scheduling race; never infer delivery on timeout.
+
+    The receipt set belongs to one exact transport. A close, reconnect or
+    conflicting result must not let an earlier connection certify this one.
+    """
+    if not receipts:
+        return True
+    book = receipts[0].book
+    connection = receipts[0].connection
+    try:
+        async with asyncio.timeout(timeout):
+            while (
+                book is context_wire_book(agent_session)
+                and connection is not None
+                and book.connection is connection
+                and all(
+                    receipt.book is book and receipt.connection is connection
+                    for receipt in receipts
+                )
+            ):
+                if all(receipt.confirmed(agent_session) for receipt in receipts):
+                    return True
+                changed = book._changed
+                await changed.wait()
+    except TimeoutError:
+        pass
+    return False
+
+
 def bind_prepared_context(agent_session, tool, payload):
     """Bind a result to the pinned SDK task, never to the latest speech event.
 
     Non-SDK callers (controlled text/direct test harnesses) and unsupported
     transports have no wire proof; they retain their existing separate contract.
     """
-    from livekit.agents.voice.agent import _get_activity_task_info
-
-    task = asyncio.current_task()
-    info = _get_activity_task_info(task) if task is not None else None
-    call = getattr(info, "function_call", None)
+    call_id = current_context_call_id(tool)
     book = context_wire_book(agent_session)
-    if book is None or call is None or call.name != tool or not call.call_id:
+    if book is None or call_id is None:
         return None
     return PreparedContextWire(
         book,
         book.connection,
-        call.call_id,
+        call_id,
         tool,
         hashlib.sha256(_encoded(payload)).hexdigest(),
     )

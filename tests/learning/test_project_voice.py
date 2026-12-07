@@ -732,6 +732,7 @@ async def test_registered_project_result_requires_exact_wire_receipt(
     key = (source.user_activity_epoch, source.turn_id)
     assert not wake.turns._is_delivered(key)
     assert not wake.turns._delivered_ids
+    assert wake.turns._delivered is None
     assert wake.turns.private_released  # conservative disclosure protection
     if obsolete:
         wake.speech()

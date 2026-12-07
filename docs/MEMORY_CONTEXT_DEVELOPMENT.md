@@ -659,3 +659,37 @@ migration or held-out opening. The staging batch is source-reviewed only,
 not a completion or qualification verdict. Use exact pinned Ruff formatting
 and lint, targeted regression tests, full offline suite, independent
 integrated review, then a single consolidated PR update and full CI.
+
+### Staging continuation — personal protected playback
+
+Continue on the no-PR staging branch. The candidate's existing read permit,
+facts-current checks, speaker guard, privacy retirement and memory store
+remain the authorities. Register the native voice session with the existing
+PersonalContextSession. At each registered personal-context SDK tool call,
+bind the prepared packet to the exact SDK call ID, wire book and connection
+that existed before preparation. Direct/unsupported fixture paths are not
+transport-qualified. A retired connection cannot attest its replacement.
+
+Before the existing protected audio gate approves a frame, require every
+registered private context packet for that session to have an exact
+successful wire receipt; allow a bounded 0.5-second send/receive scheduling
+race, not a speculative acknowledgement. Missing receipts, in-flight
+private tool results, excessive receipt count, or connection replacement
+deny protected playback and retire the wake. Recheck after asynchronous
+permit and evidence validation. Do not buffer unrestricted audio, add an
+LLM call, widen authorization, or reinterpret VAD noise as a new request.
+
+Separate project preparation from the committed delivery pointer. Pending
+wire results are cached only as pending, so an assistant observer cannot
+mistake them for a delivered archive result. Tests added for personal
+receipt match/missing/reconnect, bounded receipt wait and stale project
+bookkeeping. These are source-level regressions awaiting execution; no
+CI/test run was initiated.
+
+This does not claim verified server/model consumption, repair/preload
+content-send attribution, or typed validation of native free-form speech
+before playback. The remaining limitation is intrinsic to the current
+audio-first provider interface; controlled structured text validation is
+not a replacement for native speech qualification. Keep that requirement
+open rather than mark it done. No workflow, release, promotion or sealed
+acceptance changes.

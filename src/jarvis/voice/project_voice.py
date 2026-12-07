@@ -1169,9 +1169,7 @@ class VoiceProjectTurns:
 
     def observe_transport_switch(self, items) -> None:
         # A prepared but unconfirmed result cannot become a replay source.
-        if self._pending_wire is not None:
-            self._pending_wire = None
-            self._delivered = None
+        self._pending_wire = None
         # A history handoff is not proof the new transport received a clock.
         self._fast_calendar = None
         if self.request_first:
@@ -1556,23 +1554,25 @@ class VoiceProjectTurns:
             reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         self._promote_wire_delivery()
+        pending = self._pending_wire
+        if pending is not None and pending.prepared.turn is source:
+            self.metrics.duplicate_calls += 1
+            receipt = bind_prepared_context(
+                self._session, "prepare_project_turn", pending.prepared.result
+            )
+            if receipt is not None and len(pending.receipts) < 4:
+                pending.receipts.append(receipt)
+            return pending.prepared.result
         delivered = self._delivered
         if delivered is not None and delivered.turn is source:
             self.metrics.duplicate_calls += 1
-            pending = self._pending_wire
-            if pending is not None:
-                receipt = bind_prepared_context(
-                    self._session, "prepare_project_turn", delivered.result
-                )
-                if receipt is not None and len(pending.receipts) < 4:
-                    pending.receipts.append(receipt)
             return delivered.result
         outcome = await asyncio.shield(self._outcome_future(source))
         if not self._tool_request_current(source, activity):
             reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         result, new_ids = model_view(outcome, self._delivered_ids)
-        self._delivered = _Delivered(source, outcome, result)
+        prepared = _Delivered(source, outcome, result)
         self.metrics.tool_path_turns += 1
         receipt = bind_prepared_context(self._session, "prepare_project_turn", result)
         if receipt is not None:
@@ -1580,7 +1580,7 @@ class VoiceProjectTurns:
             # don't mark them delivered/deduplicable before the exact wire send.
             self.private_released |= bool(new_ids)
             self._pending_wire = _PendingProjectDelivery(
-                self._delivered, activity, new_ids, [receipt]
+                prepared, activity, new_ids, [receipt]
             )
             self._diag("context_tool_prepared", epoch=activity, status=result["status"])
         else:
@@ -1588,7 +1588,7 @@ class VoiceProjectTurns:
             # application gate, explicitly not a transport qualification.
             self._pending_wire = None
             self._commit_tool_delivery(
-                self._delivered, activity, new_ids, stage="tool_result_prepared"
+                prepared, activity, new_ids, stage="tool_result_prepared"
             )
         return result
 
@@ -1598,8 +1598,6 @@ class VoiceProjectTurns:
             return
         if not self._read_current(pending.prepared.turn, pending.epoch):
             self._pending_wire = None
-            if self._delivered is pending.prepared:
-                self._delivered = None
             return
         if not any(receipt.confirmed(self._session) for receipt in pending.receipts):
             return
