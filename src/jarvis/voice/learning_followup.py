@@ -55,7 +55,13 @@ def _latest_owner_turn(conversation):
 
 
 async def inject_learning_note(
-    session, notes, *, register=None, is_current=None
+    session,
+    notes,
+    *,
+    register=None,
+    is_current=None,
+    on_completed=None,
+    on_dispatch=None,
 ) -> bool:
     """Add the note as a completed exchange and request the question.
 
@@ -94,12 +100,34 @@ async def inject_learning_note(
     context.items.extend(items)
     delivered = False
     try:
+        if on_dispatch is not None:
+            on_dispatch()
         await agent.update_chat_ctx(context)
         if (is_current is not None and not is_current()) or getattr(
             session, "current_agent", None
         ) is not agent:
             return False
-        session.generate_reply(allow_interruptions=True)
+        handle = session.generate_reply(allow_interruptions=True)
+        if on_completed is not None and callable(
+            getattr(handle, "add_done_callback", None)
+        ):
+
+            def completed(speech):
+                try:
+                    if (
+                        not speech.interrupted
+                        and speech.exception() is None
+                        and getattr(session, "current_agent", None) is agent
+                        and (is_current is None or is_current())
+                    ):
+                        on_completed(notes, speech)
+                except Exception as exc:  # noqa: BLE001 - no receipt on failure
+                    LOGGER.warning(
+                        "Learning question completion not verified | error=%s",
+                        type(exc).__name__,
+                    )
+
+            handle.add_done_callback(completed)
         delivered = True
         return True
     finally:

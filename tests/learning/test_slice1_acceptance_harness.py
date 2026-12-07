@@ -437,7 +437,10 @@ DRIVER = {
         "You sold the Tigor last week, around 9 to 15 November.",
     ),
     "Which vehicles do I own?": ("read", ["owned_item.vehicle"], None),
-    "I'm planning a Ladakh or winter Spiti trip in January.": ("answer", "Nice."),
+    "I'm planning a Ladakh or winter Spiti trip in January.": (
+        "answer",
+        "Are you still deciding between Ladakh and winter Spiti?",
+    ),
     "Maybe we'll do Goa this winter.": ("answer", "Okay."),
     "Kaza or Manali, which has better fuel stations?": (
         "answer",
@@ -2718,6 +2721,33 @@ async def test_amendment_2_alternatives_need_the_owners_confirmation(lab, monkey
     assert note["question"] == "confirm_alternatives"
     assert note["choices"] == {"destination": ["Ladakh", "winter Spiti"]}
     assert note["already_known"] == {"when": "January"}
+
+
+@pytest.mark.asyncio
+async def test_amendment_2_unasked_alternatives_cannot_be_confirmed(lab, monkeypatch):
+    # Keep the extractor's confirmation proposal: the answer driver never
+    # actually asks the question, so the proposal cannot settle the options.
+    monkeypatch.setitem(
+        DRIVER,
+        "I'm planning a Ladakh or winter Spiti trip in January.",
+        ("answer", "Nice."),
+    )
+    runner, log = lab.runner()
+    summary = await runner.run(groups=("story",))
+    checks = {c["check"]: c for c in summary["cases"]["D6-A2"]["checks"]}
+    assert checks["no destination options stored before confirmation"]["status"] == (
+        acceptance.PASS
+    )
+    assert checks["destination options [Ladakh, winter Spiti], undecided"]["status"] == (
+        acceptance.FAIL
+    )
+    first_reply = next(
+        e
+        for e in log.read(log.events)
+        if e.get("step_id") == "story-07" and e.get("kind") == "reply"
+    )
+    assert first_reply["learning"]["clarification_notes"]
+    assert first_reply["learning"]["clarification_receipts"] == []
 
 
 @pytest.mark.asyncio

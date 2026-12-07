@@ -189,6 +189,12 @@ class PersonalLearningRuntime:
                 turn,
                 now=self.clock(),
             )
+            source = replace(
+                source,
+                clarification_ids=self.clarifications.answerable_ids(
+                    conversation, turn
+                ),
+            )
             if len(self._seen) >= 4096:
                 raise PermissionError("input limit")
             self._seen.add(turn.turn_id)
@@ -810,6 +816,11 @@ class PersonalLearningRuntime:
                 details=list(note.details),
             )
             route, reason = clarification_answer_route(note, answer.answer, current)
+            if route in {"confirm", "dismiss"} and (
+                note.question_id not in source.clarification_ids
+            ):
+                self._unusable(source, note, "question_delivery_unverified")
+                continue
             if route == "confirm":
                 confirmed.append(note)
             elif route == "choose":

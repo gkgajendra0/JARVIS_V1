@@ -2221,12 +2221,10 @@ class _GroupContext:
             )
         # Failed attempts followed by a successful retry are recorded above
         # and counted in the summary's first-attempt reliability.
-        notes = [
-            n.model_view()
-            for n in self.learning.clarifications.take(
-                self.conversation.session_id, turn.turn_id
-            )
-        ]
+        offered = self.learning.clarifications.take(
+            self.conversation.session_id, turn.turn_id
+        )
+        notes = [n.model_view() for n in offered]
         learning["clarification_notes"] = notes
         personal = PersonalContextSession(
             clock=lambda: step.told_at,
@@ -2263,8 +2261,13 @@ class _GroupContext:
             personal.close()
         correction = None
         if answer:
-            self.conversation.accept_at(
+            assistant = self.conversation.accept_at(
                 ConversationRole.ASSISTANT, answer, step.told_at + timedelta(seconds=5)
+            )
+            learning["clarification_receipts"] = list(
+                self.learning.clarifications.record_delivery(
+                    self.conversation, offered, assistant
+                )
             )
             # The live check (jarvis.voice.memory_claims), with the turn's
             # learning already finished: any memory statement other than a

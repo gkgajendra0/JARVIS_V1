@@ -38,8 +38,11 @@ and leaves the question open.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from uuid import uuid4
+
+from jarvis.conversation import ConversationRole, ConversationStatus
 
 from .learning_values import SLOT_NAMES, slot_disposition, slot_options
 
@@ -569,6 +572,8 @@ class ClarificationBoard:
         self._limit = limit
         self._open: dict[tuple, LearningClarification] = {}
         self._asked: set[tuple] = set()
+        # Question identity -> canonical assistant turn. Dispatch is not delivery.
+        self._delivered: dict[str, str] = {}
 
     def offer(self, note: LearningClarification) -> bool:
         """Open a question unless this fact and detail already have one."""
@@ -588,6 +593,7 @@ class ClarificationBoard:
     def close(self, note) -> None:
         self._open.pop(note.key, None)
         self._asked.discard(note.key)
+        self._delivered.pop(note.question_id, None)
 
     def by_id(self, session_id, question_id):
         return next(
@@ -636,6 +642,93 @@ class ClarificationBoard:
         ]
         self._asked.update(n.key for n in notes)
         return notes
+
+    def record_delivery(self, conversation, notes, assistant_turn) -> tuple[str, ...]:
+        """Record an attributed completed, canonical clarification response.
+
+        The transport establishes completion before calling this method.
+        Exact option/subject surfaces are conservative attribution anchors,
+        not proof of semantic understanding or physical audibility.
+        """
+        turns = conversation.turns
+        if (
+            conversation.status is not ConversationStatus.ACTIVE
+            or not turns
+            or turns[-1] is not assistant_turn
+            or assistant_turn.role is not ConversationRole.ASSISTANT
+            or assistant_turn.interrupted
+        ):
+            return ()
+        owner = next(
+            (t for t in reversed(turns) if t.role is ConversationRole.USER), None
+        )
+        if (
+            owner is None
+            or (owner.user_activity_epoch or 0) != conversation.user_activity_epoch
+        ):
+            return ()
+        pending = self.pending(conversation.session_id)
+        offered = {
+            n.question_id
+            for n in notes
+            if n.session_id == conversation.session_id
+            and n.turn_id == owner.turn_id
+            and self.by_id(n.session_id, n.question_id) is n
+        }
+        delivered = set()
+        for segment in assistant_turn.text.split("?")[:-1]:
+            question = re.split(r"[.!।\n]+", segment)[-1]
+            matches = []
+            for note in pending:
+                anchors = (
+                    tuple(option for _, options in note.choices for option in options)
+                    if note.kind == ALTERNATIVES
+                    else note.owner_words
+                )
+                if anchors and all(_whole(question, word) for word in anchors):
+                    matches.append(note)
+                elif (
+                    note.kind == UNCLEAR
+                    and _whole(question, note.subject)
+                    and any(_whole(question, detail) for detail in note.details)
+                ):
+                    matches.append(note)
+            if len(matches) > 1:
+                matches = [n for n in matches if _whole(question, n.subject)]
+            if len(matches) == 1 and matches[0].question_id in offered:
+                delivered.add(matches[0].question_id)
+        for question_id in delivered:
+            self._delivered[question_id] = assistant_turn.turn_id
+        return tuple(sorted(delivered))
+
+    def answerable_ids(self, conversation, owner_turn) -> tuple[str, ...]:
+        """Snapshot contextual answer eligibility at canonical owner admission.
+
+        An unrelated later assistant response supersedes the question as the
+        reply antecedent. Explicit grounded choices retain their existing
+        validation path; an open note alone cannot authorize yes/dismiss.
+        """
+        turns = conversation.turns
+        if (
+            conversation.status is not ConversationStatus.ACTIVE
+            or not turns
+            or turns[-1] is not owner_turn
+            or owner_turn.role is not ConversationRole.USER
+        ):
+            return ()
+        previous = next(
+            (t for t in reversed(turns[:-1]) if t.role is ConversationRole.ASSISTANT),
+            None,
+        )
+        if previous is None or previous.interrupted:
+            return ()
+        return tuple(
+            sorted(
+                note.question_id
+                for note in self.pending(conversation.session_id)
+                if self._delivered.get(note.question_id) == previous.turn_id
+            )
+        )
 
     def clear(self, session_id=None) -> None:
         for note in list(self._open.values()):

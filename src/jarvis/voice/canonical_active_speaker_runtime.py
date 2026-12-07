@@ -1649,18 +1649,39 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 and bridge.conversation.status is ConversationStatus.ACTIVE
             )
 
+        def mark_disclosed():
+            receipts = getattr(self, "_memory_receipts", None)
+            if receipts is not None:
+                # Context update may dispatch before its await returns.
+                receipts.mark_disclosed(bridge.conversation.session_id)
+
+        def completed(notes, speech):
+            # The pinned SDK adds forwarded assistant messages to this handle
+            # after playout. Bind to the exact canonical bridge item.
+            turns = bridge.conversation.turns
+            if not turns:
+                return
+            assistant = turns[-1]
+            if any(
+                getattr(item, "role", None) == "assistant"
+                and not item.interrupted
+                and item.id == assistant.external_item_id
+                for item in speech.chat_items
+            ):
+                learning.clarifications.record_delivery(
+                    bridge.conversation, notes, assistant
+                )
+
         follow_up = LearningFollowUp(
             learning.clarifications,
             bridge.conversation,
-            lambda notes, *, is_current: _note_learning_disclosure(
-                getattr(self, "_memory_receipts", None),
-                bridge.conversation.session_id,
-                inject_learning_note(
-                    session,
-                    notes,
-                    register=bridge.register_restored_context,
-                    is_current=is_current,
-                ),
+            lambda notes, *, is_current: inject_learning_note(
+                session,
+                notes,
+                register=bridge.register_restored_context,
+                is_current=is_current,
+                on_completed=completed,
+                on_dispatch=mark_disclosed,
             ),
             idle=idle,
         )

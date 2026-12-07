@@ -539,3 +539,42 @@ or wrong input identity, a still-live old handle and late completion.
 Keep the real native owner/non-owner interruption and existing interloper
 tests unchanged. Source reasoning only; exact-head CI and native
 qualification pending. No merge, live migration or deployment.
+
+### S2c — Clarification response attribution checkpoint
+
+Verified all six hosted checks passed on fd9e5a3b in
+[47796476637](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47796476637).
+This is an integrated software checkpoint, not live qualification.
+
+The existing clarification board recorded a note as taken before any
+completed response. A model could treat an unasked pending note as confirmed
+or dismissed. Keep the existing board, and record separately the exact
+canonical assistant turn containing an attributable question. Native
+`voice/learning_followup.py` and the controller obtain the exact completed
+uninterrupted speech handle and canonical assistant item; queued or failed
+generation is not a receipt. Mark disclosure conservatively before the
+context-update await. The controlled text driver records only its returned
+canonical response. `memory/learning_contracts.py` and
+`memory/learning_runtime.py` freeze eligible receipt IDs at owner-turn
+admission, then require them for contextual confirmation/dismissal. A later
+unrelated assistant response cannot inherit the prior receipt. Explicit
+choices still use the existing checked current-owner value/identity path.
+Open notes remain unresolved on unverified answers, with no new mutation
+authority. Receipt attribution uses generic exact owner option/detail
+surfaces in a question segment and refuses ambiguous matches, not scenario
+keywords. This conservative check can miss paraphrased or unpunctuated
+questions; it is not semantic proof or a physical playback guarantee.
+The model still proposes answer intent; live attribution and missed
+clarification measurement remain required.
+
+Existing replay fixtures now supply a scripted canonical clarification
+response instead of treating the learning observer as delivery.
+Added negative unoffered/obsolete confirmation and dismissal tests and
+native handle completion/interrupt/item identity tests. The controlled replay
+fixture now actually asks the D6 question instead of replying Nice; an
+additional driver regression retains Nice and checks that the subsequent
+confirmation cannot settle the plan. No frozen acceptance changes or new
+model call; exact-head CI pending.
+S2 remains subject to actual model/voice qualification. S4 provider
+dispatch versus model-visible evidence, typed claim validation and S6
+qualification remain open. No merge, deploy, migration or held-out access.

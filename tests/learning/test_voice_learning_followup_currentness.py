@@ -137,3 +137,81 @@ async def test_follow_up_checks_live_owner_turn_and_preserves_local_context(tran
     for close in closers:
         close()
     await follow_up.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion", ["completed", "interrupted", "wrong_item"])
+async def test_native_followup_records_only_exact_completed_canonical_question(
+    completion
+):
+    from jarvis.memory.learning_clarification import ALTERNATIVES
+
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.begin_user_activity()
+    owner = conversation.accept_turn(ConversationRole.USER, "Maybe train or bus.")
+    note = LearningClarification(
+        conversation.session_id,
+        owner.turn_id,
+        "plan",
+        "trip",
+        ("vehicle",),
+        ("train", "bus"),
+        kind=ALTERNATIVES,
+        choices=(("vehicle", ("train", "bus")),),
+    )
+    agent = PausingAgent(owner_message("owner:original", owner.text))
+    agent.resume_update.set()
+    callbacks = []
+    handle = SimpleNamespace(
+        interrupted=completion == "interrupted",
+        exception=lambda: None,
+        add_done_callback=callbacks.append,
+        chat_items=[],
+    )
+    session = LiveSession(agent)
+    session.generate_reply = lambda **_: handle
+    board = ClarificationBoard()
+    learning = SimpleNamespace(clarifications=board, clarification_observer=None)
+    closers = []
+    bridge = SimpleNamespace(
+        conversation=conversation,
+        register_restored_context=lambda _: None,
+        add_close_observer=closers.append,
+    )
+    runtime = SimpleNamespace(
+        _personal_learning=learning,
+        _live_session=session,
+        _user_is_speaking=False,
+        _agent_state="listening",
+    )
+    CanonicalActiveSpeakerRuntimeController._attach_learning_follow_up(
+        runtime, session, bridge
+    )
+    assert board.offer(note)
+    learning.clarification_observer(note)
+    follow_up = learning.clarification_observer.__self__
+    await asyncio.gather(*follow_up._tasks)
+    assert not board._delivered
+    assistant = conversation.accept_turn(
+        ConversationRole.ASSISTANT,
+        "Are you still deciding between train and bus?",
+        external_item_id="question",
+    )
+    handle.chat_items = [
+        ChatMessage(
+            id="other" if completion == "wrong_item" else assistant.external_item_id,
+            role="assistant",
+            content=[assistant.text],
+        )
+    ]
+    (callback,) = callbacks
+    callback(handle)
+    conversation.begin_user_activity()
+    reply = conversation.accept_turn(ConversationRole.USER, "Yes.")
+    assert board.answerable_ids(conversation, reply) == (
+        (note.question_id,) if completion == "completed" else ()
+    )
+    for close in closers:
+        close()
+    await follow_up.close()

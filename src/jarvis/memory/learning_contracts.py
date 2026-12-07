@@ -39,6 +39,8 @@ class AcceptedLearningSource:
     turns: tuple[ConversationTurn, ...]
     created_monotonic: float
     digest: str
+    # Runtime-owned question receipt snapshot; never owner evidence or authority.
+    clarification_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_turn(cls, runtime_id, conversation, turn, *, now, current_only=False):
