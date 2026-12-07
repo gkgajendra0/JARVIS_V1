@@ -236,9 +236,8 @@ async def test_failed_required_continuation_releases_no_batch(learning, monkeypa
         {"scope_key": "owned_item.vehicle", "target_quote": name}
         for name in ("Vehicle 00", "Vehicle 01")
     ]
-    async with context_session(
-        learning, "Compare Vehicle 00 and Vehicle 01."
-    ) as (session, _, _):
+    question = "Compare Vehicle 00 and Vehicle 01."
+    async with context_session(learning, question) as (session, _, _):
         original = session._query_for_question
 
         async def fail_next(requests, page_token, **kwargs):

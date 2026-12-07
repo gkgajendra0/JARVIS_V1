@@ -442,3 +442,11 @@ continuation test. SDK queue proof is not physical provider/output proof;
 tests and native acceptance remain necessary. Native streaming typed
 claim validation, confirmed delivery and actual learning-note attribution
 remain unqualified. Do not infer these from this preparation change.
+
+CI [47758154127](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47758154127)
+for e9f19ba5 passed Ruff, Windows Hello and DPAPI; both full pytest jobs
+were cancelled by the newer S4 candidate. CI 47758772071 for 7b6b5c7a
+identified two formatter findings in the new test only. Both are addressed
+in the subsequent formatting checkpoints. No integrated full-test result
+is established yet. Keep the exact candidate stationary through CI; do not
+cancel another full-suite attempt by stacking speculative changes.
