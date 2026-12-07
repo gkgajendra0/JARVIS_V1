@@ -1537,7 +1537,7 @@ class VoiceProjectTurns:
             reply_diagnostics.note("request_preparation_no_input", self._speech)
             self._mark_delivered(activity, None)
             return {"status": "unavailable", "reason": "no_current_request"}
-        if self._latest_user() is not source:
+        if not self._tool_request_current(source, activity):
             reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         delivered = self._delivered
@@ -1545,11 +1545,7 @@ class VoiceProjectTurns:
             self.metrics.duplicate_calls += 1
             return delivered.result
         outcome = await asyncio.shield(self._outcome_future(source))
-        if (
-            not self._active()
-            or self._conversation.user_activity_epoch != activity
-            or self._latest_user() is not source
-        ):
+        if not self._tool_request_current(source, activity):
             reply_diagnostics.note("request_preparation_superseded", self._speech)
             return {"status": "unavailable", "reason": "request_changed"}
         result, new_ids = model_view(outcome, self._delivered_ids)
@@ -2243,9 +2239,8 @@ class VoiceProjectTurns:
             return
         private_text = bool(text)
         text = "Application clock_context: " + json.dumps(clock.as_dict()) + "\n" + text
-        await self._inject_closed_context(agent, text)
+        await self._inject_closed_context(agent, text, private=private_text)
         self._fast_calendar = clock_calendar_key(clock.as_dict())
-        self.private_released |= private_text
         given = [*decisions, *rows]
         self._remember_delivered(
             [row.event.event_id for row in given],
@@ -2279,7 +2274,9 @@ class VoiceProjectTurns:
 
     _register_injected = None
 
-    async def _inject_closed_context(self, agent, text, *, request=None) -> None:
+    async def _inject_closed_context(
+        self, agent, text, *, request=None, private=True
+    ) -> None:
         """Add context as a COMPLETED exchange: the labelled memory message and
         a short Jarvis acknowledgement.
 
@@ -2292,8 +2289,9 @@ class VoiceProjectTurns:
         owner-side turn the very next generation answers; it is noted as
         Jarvis's own text so an echo of it is never spoken back or saved.
         """
-        # Saved project context is now in the live model context.
-        self.private_released = True
+        # Mark before dispatch: even a partially failed injection may have
+        # disclosed private rows. Calendar-only context contains no saved rows.
+        self.private_released |= private
         from livekit.agents.llm import ChatContext, ChatMessage
 
         identity = uuid4().hex[:12]
@@ -2632,6 +2630,12 @@ class VoiceProjectTurns:
             and self._conversation.user_activity_epoch == epoch
         )
 
+    def _tool_request_current(self, turn, epoch) -> bool:
+        if not self._read_current(turn, epoch):
+            return False
+        binding = getattr(self, "_request_binding", None)
+        return binding is None or binding.bind_current_request() == turn.turn_id
+
     async def _owner_verified(self, turn) -> bool:
         """Archive reads and history changes act for the owner only: with
         speaker enforcement, the request turn needs positive owner evidence
@@ -2644,11 +2648,12 @@ class VoiceProjectTurns:
     async def _current_source(self):
         activity = self._conversation.user_activity_epoch
         try:
-            return activity, await asyncio.wait_for(
+            turn = await asyncio.wait_for(
                 self._wait_source(activity), timeout=_SOURCE_WAIT_SECONDS
             )
         except TimeoutError:
             return activity, None
+        return activity, turn if self._tool_request_current(turn, activity) else None
 
     async def forget_history(self, words) -> dict:
         """Forget saved conversation that mentions what the owner named."""
@@ -2884,7 +2889,7 @@ class VoiceProjectTurns:
                 item["interrupted"] = True
             rows.append(item)
             given.append(event.event_id)
-        if not self._read_current(turn, epoch):
+        if not self._tool_request_current(turn, epoch):
             return _SPEAKER_NOT_VERIFIED
         self._remember_delivered(given, rows)
         elapsed = round((monotonic() - started) * 1000, 1)

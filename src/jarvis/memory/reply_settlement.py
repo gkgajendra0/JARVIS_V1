@@ -179,6 +179,24 @@ class ReplySettlement:
         self.tool_started()
         return self._chain_request
 
+    def bind_current_request(self) -> str | None:
+        """Fresh private tool access must act for the current accepted turn.
+
+        A continuation retains the original chain identity, not an
+        interloper. A chain waiting for its first transcript has no readable
+        request yet. This does not revoke an already-issued read or certify
+        speaker identity; existing authorization/currentness checks still run.
+        """
+        if self._closed:
+            return None
+        request = self.bind_request()
+        if request is None or request != self._latest_user:
+            return None
+        if self._speech_feed and self._chain_epoch is not None:
+            if self._chain_pre_turn or self.activity_epoch() != self._chain_epoch:
+                return None
+        return request
+
     def latest_user(self) -> str | None:
         return self._latest_user
 

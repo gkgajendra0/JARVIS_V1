@@ -383,3 +383,24 @@ acknowledgement is implied by returning a blocking tool result; S4 remains
 open. R5 original branch, R4 original branch, main and frozen files are
 not changed. This is a real isolated merge commit, not a production merge.
 Exact-head CI and independent review required before owner tests.
+
+### S3b shared originating-request access guard
+
+Integrated a451ef5e CI [47756874723](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47756874723)
+failed Ruff formatting on two lines/blank spacing before pytest. Corrected
+those exact formatter findings. No integrated test pass yet.
+`ReplySettlement.bind_current_request` now provides the common exact
+originating-request check for new private tool access: no accepted transcript,
+new activity, closed chain, or a newer accepted interloper cannot borrow an
+older chain. Personal consent/read authorization, legacy read/receipt speaker
+checks and project tool source/prepare/search checks use it. Existing issued
+read leases retain their original validation and renewal semantics; this is
+not a new authority, nor a claim that every background capture requires a live
+reply. Durable eligible project capture remains independent of model tools.
+New tests exercise pending final input, newer activity, interloper, actual
+personal session refusal and project archive refusal. Calendar-only preload
+now passes an explicit non-private flag through the actual injection helper;
+private injection still marks disclosure conservatively before the await.
+Existing private and explicit mutation authority remains unchanged.
+New CI must run on the actual integrated head. S4 transport proof and
+bounded continuation still open.

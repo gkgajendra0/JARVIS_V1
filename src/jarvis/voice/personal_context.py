@@ -420,10 +420,13 @@ class PersonalContextSession:
         return self._same(self._binding)
 
     async def _authorize(self, operation="read", mutation=None):
-        if self._request_binding is not None:
-            # Any personal-context tool call is part of its reply chain.
-            self._request_binding.tool_started()
         binding = self._current(activity=operation != "read")
+        request = self._request_binding
+        if request is not None:
+            # Bind the originating reply, not whichever turn became latest.
+            request_id = request.bind_current_request()
+            if binding is None or request_id != binding[1]:
+                return False
         if binding is None:
             return False
         # The speaker check awaits; the busy/permit checks below run after it

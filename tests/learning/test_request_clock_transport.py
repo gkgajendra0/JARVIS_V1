@@ -85,6 +85,7 @@ async def test_empty_preload_still_delivers_its_calendar(lab, monkeypatch):  # n
     wake.close()
     await voice.aclose()
 
+
 @pytest.mark.parametrize(
     "context",
     [

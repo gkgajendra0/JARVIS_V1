@@ -332,8 +332,8 @@ class MemoryAgentTools:
         epoch = self._conversation.user_activity_epoch
         binding = self._request_binding
         if binding is not None:
-            request = binding.bind_request()
-            if request is not None and request != getattr(turn, "turn_id", None):
+            request = binding.bind_current_request()
+            if request is None or request != getattr(turn, "turn_id", None):
                 return False
         book = self._speaker_evidence
         verified = (

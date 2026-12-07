@@ -56,9 +56,7 @@ def _distinct_uncertain_options(options) -> bool:
         set(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
         for text in options
     ]
-    return all(words) and not any(
-        a <= b or b <= a for a, b in combinations(words, 2)
-    )
+    return all(words) and not any(a <= b or b <= a for a, b in combinations(words, 2))
 
 
 def slot_disposition(slot) -> str:
