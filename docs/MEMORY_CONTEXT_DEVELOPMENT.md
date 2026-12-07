@@ -340,3 +340,18 @@ vendor research.
 ### S1/S2 verification checkpoint
 
 Exact 9befec07 CI [47693514815](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47693514815) passed formatting of 1,401 files, failed Ruff PYI025 (ambiguous abstract Set import), and skipped all pytest/Windows jobs. Fix the annotation to the actual built-in set used by the projection. This is not a behavioral failure or a green verification result. R4/R5 original refs remain unchanged. S3/S4 investigation continues while hosted software checks run.
+
+### S2b recorded ambiguity regression
+
+CI [47694773637](https://github.com/gkgajendra0/JARVIS_V1/actions/runs/47694773637)
+for 68e45c30 passed Ruff, Windows Hello and DPAPI; Linux and Windows full
+pytest each failed the same existing paid4 D9 replay. Its value-less uncertain
+proposal contains Thar/no Thar, not two reliably distinct identities. Keep
+that original test and its unclear outcome. The shared classifier now checks
+normalized whole-token containment for uncertain multi-option proposals;
+overlapping or un-tokenizable surfaces stay unclear. Distinct surfaces only
+permit a question, not a durable value. This deliberately conservative
+structural rule is not a semantic/negation classifier; distinct contradictory
+phrases and answer attribution still require the existing owner confirmation
+and future delivery binding. New generic overlap and Unicode cases preserve
+that boundary. All frozen acceptance files unchanged. New CI required.

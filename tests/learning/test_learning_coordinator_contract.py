@@ -29,6 +29,12 @@ def test_pending_options_require_owner_confirmation_across_every_detail(
     [
         (SlotValue(options=["A", "A"]), "unclear"),
         (SlotValue(value="A", certainty="uncertain"), "unclear"),
+        (SlotValue(options=["A", "no A"], certainty="uncertain"), "unclear"),
+        (
+            SlotValue(options=["North Bay", "Bay"], certainty="uncertain"),
+            "unclear",
+        ),
+        (SlotValue(options=["A", "Ａ"], certainty="uncertain"), "unclear"),
         (
             SlotValue(value="A", options=["A", "B"], certainty="uncertain"),
             "unclear",
