@@ -19,6 +19,7 @@ from weakref import ref
 
 LOGGER = logging.getLogger(__name__)
 MAX_RECEIPTS = 64
+MAX_ADMISSION_IDS = 1024
 CONTEXT_TOOLS = frozenset(
     {
         "read_personal_context_for_question",
@@ -90,8 +91,28 @@ def capture_context_responses(responses) -> tuple[ContextWireReceipt, ...]:
     return tuple(receipts)
 
 
+def _context_send_signature(responses):
+    """Exact ordered context envelopes, with unique provider call identities."""
+    signature = []
+    seen = set()
+    try:
+        for response in responses or ():
+            tool = getattr(response, "name", None)
+            if tool not in CONTEXT_TOOLS:
+                continue
+            call_id = response.id
+            if not isinstance(call_id, str) or not call_id or call_id in seen:
+                return None
+            seen.add(call_id)
+            digest = hashlib.sha256(_encoded(response.response)).hexdigest()
+            signature.append((call_id, tool, digest))
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return None
+    return tuple(signature)
+
+
 class ContextWireReceipts:
-    """One connection's bounded receipt index. Never an authorization gate."""
+    """Bounded connection-local receipts and dispatch fences for existing authority."""
 
     def __init__(self):
         self._connection = None
@@ -100,6 +121,7 @@ class ContextWireReceipts:
         self._content: OrderedDict[str, str | None] = OrderedDict()
         self.content_supported = False
         self._admissions = {}
+        self._admission_ids = set()
         self._admission_required = False
 
     def _notify(self):
@@ -111,6 +133,7 @@ class ContextWireReceipts:
         self._receipts.clear()
         self._content.clear()
         self._admissions.clear()
+        self._admission_ids.clear()
         self.content_supported = False
         self._notify()
         return self._connection
@@ -121,6 +144,7 @@ class ContextWireReceipts:
             self._receipts.clear()
             self._content.clear()
             self._admissions.clear()
+            self._admission_ids.clear()
             self.content_supported = False
             self._notify()
 
@@ -150,11 +174,13 @@ class ContextWireReceipts:
             receipt.book is not self
             or receipt.connection is None
             or receipt.connection is not self._connection
-            or receipt.call_id in self._admissions
+            or receipt.call_id in self._admission_ids
+            or len(self._admission_ids) >= MAX_ADMISSION_IDS
             or len(self._admissions) >= MAX_RECEIPTS
         ):
             return False
         self.require_admission()
+        self._admission_ids.add(receipt.call_id)
         self._admissions[receipt.call_id] = (receipt, current, still_current)
         return True
 
@@ -170,18 +196,22 @@ class ContextWireReceipts:
             return True
         if connection is None or connection is not self._connection:
             return False
+        signature = _context_send_signature(responses)
+        if signature is None:
+            return False
         checked = {}
-        for response in responses or ():
+        refusals = set()
+        for response in tuple(responses or ()):
             if getattr(response, "name", None) not in CONTEXT_TOOLS:
                 continue
             envelope = getattr(response, "response", None)
             if not isinstance(envelope, dict):
                 return False
             call_id = getattr(response, "id", None)
-            if call_id in checked:
-                return False
             admission = self._admissions.get(call_id)
             if admission is None:
+                if call_id in self._admission_ids:
+                    return False
                 # Only a data-free failure can travel without an admission.
                 # Never treat a no_match carrying counts/metadata as empty.
                 try:
@@ -206,6 +236,7 @@ class ContextWireReceipts:
                     or payload.get("history")
                 ):
                     return False
+                refusals.add(call_id)
                 continue
             expected, current, still_current = admission
             observed = capture_context_responses((response,))
@@ -224,11 +255,20 @@ class ContextWireReceipts:
             checked[call_id] = admission
         # Recheck after every asynchronous authority check; an admission
         # revoked while another packet was validated cannot be consumed.
-        if self._connection is not connection or any(
-            self._admissions.get(call_id) is not admission or not admission[2]()
-            for call_id, admission in checked.items()
+        if (
+            self._connection is not connection
+            or any(
+                self._admissions.get(call_id) is not admission or not admission[2]()
+                for call_id, admission in checked.items()
+            )
+            or refusals & self._admission_ids
+            or len(self._admission_ids) + len(refusals) > MAX_ADMISSION_IDS
+            or _context_send_signature(responses) != signature
         ):
             return False
+        # Never evict a consumed identity to make room: that would allow
+        # replay on the same connection. Exhaustion requires a new wake.
+        self._admission_ids.update(refusals)
         for call_id in checked:
             self._admissions.pop(call_id)
         return True

@@ -937,3 +937,40 @@ fetch was inaccessible as well. Source connector inspection is possible,
 but it does not supply an executable checkout or the Windows runtime.
 No claim of formatter/lint, integrated suite or acceptance execution.
 Do not trigger CI as a substitute for development preflight.
+
+### Staging continuation — executed local preflight (2026-12-07)
+
+Owner supplied the exact staging archive; its ZIP comment identifies
+02af2f7c7c1a74aed0ef224fb6838609deae3972. Extracted into an isolated Linux
+workspace, excluding held-out material. All 1204 Python files under src
+and tests compile with the available Python 3.13.5. The declared CI
+environment is Python 3.11; LiveKit, google-genai, number-parser, and Ruff
+0.16.5 are absent. Pip cannot obtain the required packages in this
+environment. The normal learning conftest cannot load; no dependency
+stubs or substitutes are introduced into repository code.
+
+Actual provider-independent admission regressions reproduced five
+failures before correction: consumed call re-admission, payload/identity/
+tool mutation during async validation, and duplicate refusal IDs. One
+existing negative case (appending an unadmitted selected result) passed.
+Retain bounded admitted/consumed IDs for a physical connection without
+eviction; deny new admissions at 1024 identities until connection
+replacement. Reject duplicate context IDs and recheck the complete
+ordered context envelope signature after all authority callbacks. This
+prevents a successful earlier check from admitting changed outbound
+content. No new provider, storage, authority, or voice configuration.
+
+Seven new tests in tests/test_context_wire_admission.py pass, including
+the identity bound/reconnect. Actual combined command:
+
+    python -m pytest --noconftest tests/learning/test_reply_settlement_identity.py tests/learning/test_learning_coordinator_contract.py tests/learning/test_context_projection.py tests/learning/test_context_response_claims.py tests/learning/test_context_query_contracts.py tests/test_context_wire_admission.py -q -o addopts='' -k 'not real_learning_waits and not explicit_request_before_first_transcript and not real_memory_tool_rejection and not ambiguous_normalized_label' --tb=short
+
+Result: 117 passed, 8 deselected (7 need the learning fixture; one
+requires number-parser). These are actual unit tests of the checked-out
+source, not native SDK/Windows/integrated qualification. The two tested
+Python blobs are f5ae8a1ea501f25f2f9aeb645979801b629cc823 and
+13629d961628a3188d521ec6eeac3cb48fe32879. Verify the Git tree contains
+these exact blobs before moving staging. No full CI, paid/live inference,
+deployment, migration, or held-out execution. Full pinned formatter/lint
+and integrated offline suite remain required. Do not declare S4/S6 or
+end-to-end development verification complete from the partial pass.
