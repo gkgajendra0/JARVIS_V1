@@ -120,11 +120,7 @@ def snapshot_for_turn(binding, source, board, conversation, owner, *, offered=()
     snapshot = snapshot_from_board(binding, source, board, offered=offered)
     # A previously delivered question cannot authorize a bare confirmation
     # after another owner turn has already intervened.
-    if (
-        len(turns) < 2
-        or turns[-2].role.value != "assistant"
-        or turns[-2].interrupted
-    ):
+    if len(turns) < 2 or turns[-2].role.value != "assistant" or turns[-2].interrupted:
         return replace(snapshot, answerable_ids=())
     return snapshot
 
