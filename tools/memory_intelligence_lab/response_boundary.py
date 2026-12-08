@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -63,10 +63,14 @@ def snapshot_from_board(binding, source, board, *, offered=()):
         or not hasattr(source, "clarification_ids")
     ):
         raise ValueError("Missing current canonical clarification snapshot")
+    window = {turn.turn_id for turn in source.turns}
     questions = []
     for note in board.pending(binding.session_id):
         if (
-            note.kind == "confirm_alternatives"
+            note.turn_id in window
+            and note.session_id == binding.session_id
+            and board.by_id(binding.session_id, note.question_id) is note
+            and note.kind == "confirm_alternatives"
             and len(note.details) == 1
             and len(note.choices) == 1
             and note.choices[0][0] == note.details[0]
@@ -91,6 +95,38 @@ def snapshot_from_board(binding, source, board, *, offered=()):
     return LifecycleSnapshot(
         binding, tuple(source.clarification_ids), offered_ids, tuple(questions)
     )
+
+
+def snapshot_for_turn(binding, source, board, conversation, owner, *, offered=()):
+    """Pre-reply adapter for a canonical, current owner turn in the lab.
+
+    Never grants eligibility beyond admission receipts. A superseding owner
+    turn, raw speech activity, closed session or intervening assistant response
+    invalidates this pre-reply snapshot. Authority is still checked elsewhere.
+    """
+    turns = conversation.turns
+    if (
+        conversation.status.value != "active"
+        or conversation.session_id != binding.session_id
+        or not turns
+        or turns[-1] is not owner
+        or owner.role.value != "user"
+        or owner.turn_id != binding.turn_id
+        or not source.turns
+        or source.turns[-1] is not owner
+        or (owner.user_activity_epoch or 0) != conversation.user_activity_epoch
+    ):
+        raise ValueError("Owner turn no longer current")
+    snapshot = snapshot_from_board(binding, source, board, offered=offered)
+    # A previously delivered question cannot authorize a bare confirmation
+    # after another owner turn has already intervened.
+    if (
+        len(turns) < 2
+        or turns[-2].role.value != "assistant"
+        or turns[-2].interrupted
+    ):
+        return replace(snapshot, answerable_ids=())
+    return snapshot
 
 
 def _valid_options(note: QuestionView) -> bool:

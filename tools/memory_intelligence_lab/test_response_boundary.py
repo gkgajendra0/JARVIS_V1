@@ -169,6 +169,7 @@ class ResponseBoundaryTests(unittest.TestCase):
             turn_id="t2",
             digest="digest",
             clarification_ids=("q1",),
+            turns=(SimpleNamespace(turn_id="t1"), SimpleNamespace(turn_id="t2")),
         )
         board = SimpleNamespace(
             pending=lambda session: [note], by_id=lambda session, key: note
@@ -181,6 +182,15 @@ class ResponseBoundaryTests(unittest.TestCase):
             self.route("confirm_alternatives", "q1", snapshot=snapshot).action,
             "clarify",
         )
+        source.turns = (SimpleNamespace(turn_id="t2"),)
+        source.clarification_ids = ("q1",)
+        expired = snapshot_from_board(self.turn, source, board)
+        self.assertEqual(expired.questions, ())
+        self.assertEqual(
+            self.route("confirm_alternatives", "q1", snapshot=expired).action,
+            "clarify",
+        )
+        source.clarification_ids = ()
         note.turn_id = "t2"
         offered = snapshot_from_board(self.turn, source, board, offered=(note,))
         self.assertEqual(offered.offered_ids, ("q1",))

@@ -87,3 +87,26 @@ Run all lab offline tests with the existing Python environment:
 
 No API call is needed to test this module. The interrupted session-boundary
 experiment is preserved; do not rerun the failed prompt arm.
+
+## Real board/admission probe
+
+`board_integration.py` is deliberately excluded from regular R4 discovery.
+Run it with PYTHONPATH pointing only to the clean preserved coordinator
+`f85fdf88a83280f8960e5f9cfa1610650bac9b16` worktree's src, using the existing
+Python environment. It calls real ConversationSession, ClarificationBoard
+and PersonalLearningRuntime.observe_turn; the authority/service and _route
+are mocked to capture the admission source without queueing, writing or
+dispatching inference. It does not claim authorization, voice delivery or
+write qualification.
+
+```powershell
+& $python -m unittest discover -s tools/memory_intelligence_lab -p board_integration.py -v
+```
+
+The probe tests 11 lifecycle cases, including dispatch versus completed
+question attribution, intervening turns, new sessions, expired source
+evidence, replacement identity, new speech activity and fresh offered notes.
+The pre-reply adapter refuses obsolete owner turns and narrows eligibility
+without granting new receipts. It does not handle production post-reply
+follow-ups or ensure exactly-once delivery by itself; reuse the actual
+follow-up owner and protected delivery gates during later integration.
