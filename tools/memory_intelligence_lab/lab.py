@@ -566,7 +566,9 @@ def summarize(plan, events, reviews, rubric):
     }
 
 
-async def run_free(jobs, out, *, system_prompt=PROMPT, max_calls=MAX_CALLS):
+async def run_free(
+    jobs, out, *, system_prompt=PROMPT, max_calls=MAX_CALLS, response_model=None
+):
     from pydantic import BaseModel, ConfigDict, Field
 
     from jarvis.ai_provider import gemini_credential_ref
@@ -591,7 +593,7 @@ async def run_free(jobs, out, *, system_prompt=PROMPT, max_calls=MAX_CALLS):
         return await run_jobs(
             jobs,
             client,
-            LabAnswer,
+            response_model or LabAnswer,
             out,
             retry_decider=retry_details,
             max_calls=max_calls,

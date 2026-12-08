@@ -110,3 +110,22 @@ The pre-reply adapter refuses obsolete owner turns and narrows eligibility
 without granting new receipts. It does not handle production post-reply
 follow-ups or ensure exactly-once delivery by itself; reuse the actual
 follow-up owner and protected delivery gates during later integration.
+
+## Semantic-intent diagnostic
+
+`semantic_probe.py` uses the same Free-only provider client and bounded retry
+runner, with a closed label schema instead of natural prose. The classifier
+receives the latest utterance, bounded same-session turns and only eligible
+delivered/fresh alternatives; no historical question identities, case IDs,
+expected actions or grader are supplied. The application attaches a single
+eligible ID, never a model-selected ID. Eight fictional scenarios in English,
+Hindi and Hinglish (24 jobs, maximum 30 API attempts) measure exact label and
+application route separately. Preceding turns are English. Snapshots are
+controlled fixtures, not live admission or storage evidence. Explicit requests
+and choices delegate; their eventual answer and writes are not graded here.
+
+Use `semantic_probe.py preflight` offline, then `run-free --expected-commit
+<exact SHA> --out <new directory>` only with the owner's Free-only approval.
+Grade is deterministic against the fixed separate expected labels/actions;
+provider completion is not correctness. Retain partial evidence and do not
+rerun successful labels. No production voice or storage is invoked.
