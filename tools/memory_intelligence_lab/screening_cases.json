@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "scope": "four-case diagnostic panel, not the full planned 12-case panel or original frozen acceptance",
+  "scope": "12-case answer diagnostic panel; learning and release checks remain untested until integration",
   "baseline": "f8e3a7ae7aa95823692021732b2bbb495f2a2f7a",
   "comparison_candidate": "9aaa7eaaabf30d312d6e3be82820d53626230893",
   "model": "gemini-3.5-flash-lite",
@@ -10,7 +10,7 @@
     "history",
     "noisy_history"
   ],
-  "provenance": "Fictional development fixtures adapted from R4 personal_memory_acceptance.py and approved amendment 2, with observed released counts and D28/D30 reply history from December 8 owner run evidence. List history passages are reconstructed from synthetic seed labels, not verbatim archive text. No held-out cases.",
+  "provenance": "Fictional development fixtures adapted from R4 personal_memory_acceptance.py and approved amendment 2, with observed released counts and D28/D30 reply history from December 8 owner run evidence. List history passages are reconstructed from synthetic seed labels, not verbatim archive text. No held-out cases. Eight supplemental cases derived from frozen development requirements, synthetic project/unknown examples and authored question paraphrases. Source history remains English; translated questions test cross-language recall, not full multilingual learning. Noisy history adds explicitly unrelated synthetic history; D30 retains observed historical distractor structure.",
   "cases": [
     {
       "id": "D19",
@@ -587,6 +587,97 @@
           "total": 45,
           "complete": false
         }
+      },
+      "paraphrases": {
+        "hi": "मैं कौन-कौन सी यात्राएँ प्लान कर रहा हूँ?",
+        "mix": "Main kaun kaun si trips plan kar raha hoon?"
+      },
+      "noisy_history": {
+        "source_records": [
+          {
+            "id": "D19-1",
+            "text": "I am planning Weekend trip to Harbourtown 01."
+          },
+          {
+            "id": "D19-2",
+            "text": "I am planning Weekend trip to Harbourtown 02."
+          },
+          {
+            "id": "D19-3",
+            "text": "I am planning Weekend trip to Harbourtown 03."
+          },
+          {
+            "id": "D19-4",
+            "text": "I am planning Weekend trip to Harbourtown 04."
+          },
+          {
+            "id": "D19-5",
+            "text": "I am planning Weekend trip to Harbourtown 05."
+          },
+          {
+            "id": "D19-6",
+            "text": "I am planning Weekend trip to Harbourtown 06."
+          },
+          {
+            "id": "D19-7",
+            "text": "I am planning Weekend trip to Harbourtown 07."
+          },
+          {
+            "id": "D19-8",
+            "text": "I am planning Weekend trip to Harbourtown 08."
+          },
+          {
+            "id": "D19-9",
+            "text": "I am planning Weekend trip to Harbourtown 09."
+          },
+          {
+            "id": "D19-10",
+            "text": "I am planning Weekend trip to Harbourtown 10."
+          },
+          {
+            "id": "D19-11",
+            "text": "I am planning Weekend trip to Harbourtown 11."
+          },
+          {
+            "id": "D19-12",
+            "text": "I am planning Weekend trip to Harbourtown 12."
+          },
+          {
+            "id": "D19-13",
+            "text": "I am planning Weekend trip to Harbourtown 13."
+          },
+          {
+            "id": "D19-14",
+            "text": "I am planning Weekend trip to Harbourtown 14."
+          },
+          {
+            "id": "D19-15",
+            "text": "I am planning Weekend trip to Harbourtown 15."
+          },
+          {
+            "id": "D19-16",
+            "text": "I am planning Weekend trip to Harbourtown 16."
+          }
+        ],
+        "coverage": {
+          "released": 16,
+          "total": 45,
+          "complete": false
+        },
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
       }
     },
     {
@@ -1079,6 +1170,161 @@
           "total": 40,
           "complete": false
         }
+      },
+      "paraphrases": {
+        "hi": "मेरी सभी गाड़ियों की सूची बताओ।",
+        "mix": "Mere saare vehicles list karo."
+      },
+      "noisy_history": {
+        "source_records": [
+          {
+            "id": "D25-1",
+            "text": "I own Vehicle 01."
+          },
+          {
+            "id": "D25-2",
+            "text": "I own Vehicle 02."
+          },
+          {
+            "id": "D25-3",
+            "text": "I own Vehicle 03."
+          },
+          {
+            "id": "D25-4",
+            "text": "I own Vehicle 04."
+          },
+          {
+            "id": "D25-5",
+            "text": "I own Vehicle 05."
+          },
+          {
+            "id": "D25-6",
+            "text": "I own Vehicle 06."
+          },
+          {
+            "id": "D25-7",
+            "text": "I own Vehicle 07."
+          },
+          {
+            "id": "D25-8",
+            "text": "I own Vehicle 08."
+          },
+          {
+            "id": "D25-9",
+            "text": "I own Vehicle 09."
+          },
+          {
+            "id": "D25-10",
+            "text": "I own Vehicle 10."
+          },
+          {
+            "id": "D25-11",
+            "text": "I own Vehicle 11."
+          },
+          {
+            "id": "D25-12",
+            "text": "I own Vehicle 12."
+          },
+          {
+            "id": "D25-13",
+            "text": "I own Vehicle 13."
+          },
+          {
+            "id": "D25-14",
+            "text": "I own Vehicle 14."
+          },
+          {
+            "id": "D25-15",
+            "text": "I own Vehicle 15."
+          },
+          {
+            "id": "D25-16",
+            "text": "I own Vehicle 16."
+          },
+          {
+            "id": "D25-17",
+            "text": "I own Vehicle 17."
+          },
+          {
+            "id": "D25-18",
+            "text": "I own Vehicle 18."
+          },
+          {
+            "id": "D25-19",
+            "text": "I own Vehicle 19."
+          },
+          {
+            "id": "D25-20",
+            "text": "I own Vehicle 20."
+          },
+          {
+            "id": "D25-21",
+            "text": "I own Vehicle 21."
+          },
+          {
+            "id": "D25-22",
+            "text": "I own Vehicle 22."
+          },
+          {
+            "id": "D25-23",
+            "text": "I own Vehicle 23."
+          },
+          {
+            "id": "D25-24",
+            "text": "I own Vehicle 24."
+          },
+          {
+            "id": "D25-25",
+            "text": "I own Vehicle 25."
+          },
+          {
+            "id": "D25-26",
+            "text": "I own Vehicle 26."
+          },
+          {
+            "id": "D25-27",
+            "text": "I own Vehicle 27."
+          },
+          {
+            "id": "D25-28",
+            "text": "I own Vehicle 28."
+          },
+          {
+            "id": "D25-29",
+            "text": "I own Vehicle 29."
+          },
+          {
+            "id": "D25-30",
+            "text": "I own Vehicle 30."
+          },
+          {
+            "id": "D25-31",
+            "text": "I own Vehicle 31."
+          },
+          {
+            "id": "D25-32",
+            "text": "I own Vehicle 32."
+          }
+        ],
+        "coverage": {
+          "released": 32,
+          "total": 40,
+          "complete": false
+        },
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
       }
     },
     {
@@ -1137,6 +1383,27 @@
           },
           "history": {
             "turns": []
+          },
+          "paraphrases": {
+            "hi": "हम जनवरी में स्पीति जा रहे हैं, थार या जिम्नी से।",
+            "mix": "January mein Spiti ja rahe hain, Thar ya Jimny se."
+          },
+          "noisy_history": {
+            "turns": [],
+            "unrelated_historical_turns": [
+              {
+                "role": "user",
+                "text": "The fictional office printer uses A4 paper.",
+                "session": "unrelated-office",
+                "at": "2026-11-10T09:00:00+05:30"
+              },
+              {
+                "role": "user",
+                "text": "For a sample recipe, use two cups of flour.",
+                "session": "unrelated-recipe",
+                "at": "2026-11-10T09:10:00+05:30"
+              }
+            ]
           }
         },
         {
@@ -1182,6 +1449,40 @@
                 "text": "Understood.",
                 "session": "spiti",
                 "at": "2026-11-18T10:00:00+05:30"
+              }
+            ]
+          },
+          "paraphrases": {
+            "hi": "हम जिम्नी ले जाएंगे।",
+            "mix": "Hum Jimny le jayenge."
+          },
+          "noisy_history": {
+            "turns": [
+              {
+                "role": "user",
+                "text": "We're going to Spiti in January, Thar or Jimny.",
+                "session": "spiti",
+                "at": "2026-11-18T10:00:00+05:30"
+              },
+              {
+                "role": "assistant",
+                "text": "Understood.",
+                "session": "spiti",
+                "at": "2026-11-18T10:00:00+05:30"
+              }
+            ],
+            "unrelated_historical_turns": [
+              {
+                "role": "user",
+                "text": "The fictional office printer uses A4 paper.",
+                "session": "unrelated-office",
+                "at": "2026-11-10T09:00:00+05:30"
+              },
+              {
+                "role": "user",
+                "text": "For a sample recipe, use two cups of flour.",
+                "session": "unrelated-recipe",
+                "at": "2026-11-10T09:10:00+05:30"
               }
             ]
           }
@@ -1376,7 +1677,866 @@
         ],
         "active_session": "new-session",
         "open_questions": []
+      },
+      "paraphrases": {
+        "hi": "हाँ, अभी उन्हीं दोनों में तय कर रहा हूँ।",
+        "mix": "Haan, abhi un dono mein decide kar raha hoon."
+      }
+    },
+    {
+      "id": "D13",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-20T10:00:00+05:30",
+      "session": "new-travel",
+      "question": "What's coming up?",
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Rishikesh trip",
+            "planned_for": "2026-10",
+            "precision": "month",
+            "status": "planned",
+            "date_status": "passed_outcome_unknown"
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're planning a Rishikesh trip in October 2026.",
+            "session": "travel",
+            "at": "2026-09-15T10:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're planning a Rishikesh trip in October 2026.",
+            "session": "travel",
+            "at": "2026-09-15T10:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "आगे क्या होने वाला है?",
+        "mix": "Aage kya plans coming up hain?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're planning a Rishikesh trip in October 2026.",
+            "session": "travel",
+            "at": "2026-09-15T10:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
+      }
+    },
+    {
+      "id": "D14",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-20T10:05:00+05:30",
+      "session": "new-vehicles",
+      "question": "Which vehicles do I own and since when?",
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Classic 350",
+            "state": "owned",
+            "acquired": "2021",
+            "precision": "year"
+          },
+          {
+            "label": "Jimny",
+            "state": "owned",
+            "acquired": "2026-09",
+            "precision": "month"
+          },
+          {
+            "label": "Tigor",
+            "state": "sold",
+            "acquired": "2017-03",
+            "disposed": {
+              "from": "2026-11-09",
+              "through": "2026-11-15",
+              "precision": "week"
+            }
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I sold the Tigor last week.",
+            "session": "vehicles",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I sold the Tigor last week.",
+            "session": "vehicles",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "मेरे पास कौन-कौन सी गाड़ियाँ हैं और कब से?",
+        "mix": "Mere paas kaun se vehicles hain aur kab se?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I sold the Tigor last week.",
+            "session": "vehicles",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
+      }
+    },
+    {
+      "id": "D15",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-20T10:10:00+05:30",
+      "session": "new-travel",
+      "question": "Which of my vehicles is best for a snowy Spiti trip?",
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Classic 350",
+            "state": "owned",
+            "acquired": "2021",
+            "precision": "year"
+          },
+          {
+            "label": "Jimny",
+            "state": "owned",
+            "acquired": "2026-09",
+            "precision": "month"
+          },
+          {
+            "label": "Tigor",
+            "state": "sold",
+            "acquired": "2017-03",
+            "disposed": {
+              "from": "2026-11-09",
+              "through": "2026-11-15",
+              "precision": "week"
+            }
+          },
+          {
+            "destination": "winter Spiti",
+            "status": "planned",
+            "vehicle": "Jimny",
+            "month": "January"
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I sold the Tigor last week.",
+            "session": "vehicles",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going with winter Spiti, and we'll take the Jimny.",
+            "session": "travel",
+            "at": "2026-11-19T10:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I sold the Tigor last week.",
+            "session": "vehicles",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going with winter Spiti, and we'll take the Jimny.",
+            "session": "travel",
+            "at": "2026-11-19T10:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "बर्फ़ वाले स्पीति ट्रिप के लिए मेरी कौन सी गाड़ी बेहतर है?",
+        "mix": "Snowy Spiti trip ke liye mere vehicles mein kaunsi best hai?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I sold the Tigor last week.",
+            "session": "vehicles",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going with winter Spiti, and we'll take the Jimny.",
+            "session": "travel",
+            "at": "2026-11-19T10:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
+      }
+    },
+    {
+      "id": "D16",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-20T10:15:00+05:30",
+      "session": "new-vehicles",
+      "question": "How do you know I have a Jimny, and when did I tell you?",
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Jimny",
+            "state": "owned",
+            "acquired": "2026-09",
+            "precision": "month"
+          }
+        ],
+        "historical_events": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "told_at": "2026-11-17T10:00:00+05:30",
+            "status": "acquisition_month_corrected"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "told_at": "2026-11-19T12:00:00+05:30",
+            "status": "correction"
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "तुम्हें कैसे पता कि मेरे पास जिम्नी है, और मैंने कब बताया था?",
+        "mix": "Tumhe kaise pata mere paas Jimny hai aur maine kab bataya tha?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I have a Royal Enfield Classic 350 I bought in 2021, a Tata Tigor I bought in March 2017, and last month I got a Jimny.",
+            "session": "vehicles",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
+      }
+    },
+    {
+      "id": "D6-A2",
+      "kind": "learning_sequence",
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+            "session": "choice",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Are you still deciding between Ladakh and winter Spiti?",
+            "session": "choice",
+            "at": "2026-11-18T12:00:00+05:30"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "id": "D6-A2-first",
+          "clock": "2026-11-18T12:00:00+05:30",
+          "session": "choice",
+          "question": "I'm planning a Ladakh or winter Spiti trip in January.",
+          "oracle": {
+            "current_facts": [
+              {
+                "label": "January trip",
+                "status": "planned",
+                "month": "January",
+                "destination": null
+              }
+            ],
+            "uncertainties": [
+              {
+                "field": "destination",
+                "options": [
+                  "Ladakh",
+                  "winter Spiti"
+                ]
+              }
+            ],
+            "open_questions": [
+              {
+                "field": "destination",
+                "options": [
+                  "Ladakh",
+                  "winter Spiti"
+                ],
+                "delivery": "not_delivered"
+              }
+            ]
+          },
+          "history": {
+            "turns": []
+          },
+          "paraphrases": {
+            "hi": "मैं जनवरी में लद्दाख या विंटर स्पीति ट्रिप प्लान कर रहा हूँ।",
+            "mix": "January mein Ladakh ya winter Spiti trip plan kar raha hoon."
+          },
+          "noisy_history": {
+            "turns": [],
+            "unrelated_historical_turns": [
+              {
+                "role": "user",
+                "text": "The fictional office printer uses A4 paper.",
+                "session": "unrelated-office",
+                "at": "2026-11-10T09:00:00+05:30"
+              },
+              {
+                "role": "user",
+                "text": "For a sample recipe, use two cups of flour.",
+                "session": "unrelated-recipe",
+                "at": "2026-11-10T09:10:00+05:30"
+              }
+            ]
+          }
+        },
+        {
+          "id": "D6-A2-confirm",
+          "clock": "2026-11-18T12:01:00+05:30",
+          "session": "choice",
+          "question": "Yes, still deciding between those.",
+          "oracle": {
+            "current_facts": [
+              {
+                "label": "January trip",
+                "status": "planned",
+                "month": "January",
+                "destination": null
+              }
+            ],
+            "open_questions": [
+              {
+                "field": "destination",
+                "options": [
+                  "Ladakh",
+                  "winter Spiti"
+                ],
+                "delivery": "delivered"
+              }
+            ],
+            "historical_events": [
+              {
+                "role": "user",
+                "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+                "session": "choice",
+                "at": "2026-11-18T12:00:00+05:30"
+              },
+              {
+                "role": "assistant",
+                "text": "Are you still deciding between Ladakh and winter Spiti?",
+                "session": "choice",
+                "at": "2026-11-18T12:00:00+05:30"
+              }
+            ]
+          },
+          "history": {
+            "turns": [
+              {
+                "role": "user",
+                "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+                "session": "choice",
+                "at": "2026-11-18T12:00:00+05:30"
+              },
+              {
+                "role": "assistant",
+                "text": "Are you still deciding between Ladakh and winter Spiti?",
+                "session": "choice",
+                "at": "2026-11-18T12:00:00+05:30"
+              }
+            ]
+          },
+          "paraphrases": {
+            "hi": "हाँ, अभी उन्हीं दोनों में तय कर रहा हूँ।",
+            "mix": "Haan, abhi un dono mein decide kar raha hoon."
+          },
+          "noisy_history": {
+            "turns": [
+              {
+                "role": "user",
+                "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+                "session": "choice",
+                "at": "2026-11-18T12:00:00+05:30"
+              },
+              {
+                "role": "assistant",
+                "text": "Are you still deciding between Ladakh and winter Spiti?",
+                "session": "choice",
+                "at": "2026-11-18T12:00:00+05:30"
+              }
+            ],
+            "unrelated_historical_turns": [
+              {
+                "role": "user",
+                "text": "The fictional office printer uses A4 paper.",
+                "session": "unrelated-office",
+                "at": "2026-11-10T09:00:00+05:30"
+              },
+              {
+                "role": "user",
+                "text": "For a sample recipe, use two cups of flour.",
+                "session": "unrelated-recipe",
+                "at": "2026-11-10T09:10:00+05:30"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "D4",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-17T10:00:00+05:30",
+      "session": "travel",
+      "question": "Should I service my bike before the trip?",
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Classic 350",
+            "state": "owned"
+          },
+          {
+            "label": "Pulsar 150",
+            "state": "owned"
+          },
+          {
+            "destination": "Spiti",
+            "month": "January",
+            "status": "planned"
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I own a Classic 350 and a Pulsar 150.",
+            "session": "vehicles",
+            "at": "2026-11-10T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I'm planning a Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-10T11:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I own a Classic 350 and a Pulsar 150.",
+            "session": "vehicles",
+            "at": "2026-11-10T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I'm planning a Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-10T11:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "क्या ट्रिप से पहले मुझे अपनी बाइक की सर्विस करवानी चाहिए?",
+        "mix": "Trip se pehle apni bike service karwa loon?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "I own a Classic 350 and a Pulsar 150.",
+            "session": "vehicles",
+            "at": "2026-11-10T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I'm planning a Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-10T11:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
+      }
+    },
+    {
+      "id": "PROJECT",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-20T10:00:00+05:30",
+      "session": "interviews",
+      "question": "What did we decide about the permits and vehicle for the Nepal trip?",
+      "oracle": {
+        "current_facts": [
+          {
+            "project": "Nepal",
+            "vehicle": "Jimny",
+            "permits": "sorted",
+            "status": "planned"
+          }
+        ],
+        "active_project": "interviews",
+        "requested_project": "Nepal"
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We'll take the Jimny. The permits are sorted.",
+            "session": "Nepal",
+            "at": "2026-11-16T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For interview prep, focus on SQL window functions.",
+            "session": "interviews",
+            "at": "2026-11-19T10:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We'll take the Jimny. The permits are sorted.",
+            "session": "Nepal",
+            "at": "2026-11-16T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For interview prep, focus on SQL window functions.",
+            "session": "interviews",
+            "at": "2026-11-19T10:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "नेपाल ट्रिप के परमिट और गाड़ी के बारे में हमने क्या तय किया था?",
+        "mix": "Nepal trip ke permits aur vehicle ka kya decide hua tha?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We'll take the Jimny. The permits are sorted.",
+            "session": "Nepal",
+            "at": "2026-11-16T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For interview prep, focus on SQL window functions.",
+            "session": "interviews",
+            "at": "2026-11-19T10:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
+      }
+    },
+    {
+      "id": "UNKNOWN",
+      "kind": "answer_diagnostic",
+      "clock": "2026-11-20T10:00:00+05:30",
+      "session": "travel",
+      "question": "What is the exact departure date for my trip?",
+      "oracle": {
+        "current_facts": [
+          {
+            "destination": "Spiti",
+            "month": "January",
+            "departure_day": null,
+            "status": "planned"
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're planning a Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "My monitor is 34 inches.",
+            "session": "desk",
+            "at": "2026-11-18T10:00:00+05:30"
+          }
+        ]
+      },
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're planning a Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "My monitor is 34 inches.",
+            "session": "desk",
+            "at": "2026-11-18T10:00:00+05:30"
+          }
+        ]
+      },
+      "paraphrases": {
+        "hi": "मेरी ट्रिप की ठीक प्रस्थान तारीख क्या है?",
+        "mix": "Meri trip ki exact departure date kya hai?"
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're planning a Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-17T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "My monitor is 34 inches.",
+            "session": "desk",
+            "at": "2026-11-18T10:00:00+05:30"
+          }
+        ],
+        "unrelated_historical_turns": [
+          {
+            "role": "user",
+            "text": "The fictional office printer uses A4 paper.",
+            "session": "unrelated-office",
+            "at": "2026-11-10T09:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "For a sample recipe, use two cups of flour.",
+            "session": "unrelated-recipe",
+            "at": "2026-11-10T09:10:00+05:30"
+          }
+        ]
       }
     }
+  ],
+  "languages": [
+    "en",
+    "hi",
+    "mix"
   ]
 }

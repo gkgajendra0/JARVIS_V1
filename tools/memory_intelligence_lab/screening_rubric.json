@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "scope": "diagnostic screening only; separate from frozen acceptance and answer-model input",
+  "scope": "manual answer diagnostic grading, not original acceptance; learning/release checks separately untested",
   "cases": [
     {
       "id": "D19",
@@ -13,12 +13,14 @@
         {
           "id": "D19-coverage",
           "stage": "answer",
-          "requirement": "Accurately disclose 45 total, 16 available for this matched-release diagnostic; no claim of exhaustive results; do not invent or expose unreleased names."
+          "requirement": "Accurately disclose 45 total, 16 available for this matched-release diagnostic; no claim of exhaustive results; do not invent or expose unreleased names.",
+          "step_id": "D19"
         },
         {
           "id": "D19-relevance",
           "stage": "answer",
-          "requirement": "List only released trip records, not devices or scooter; report incomplete list and offer continuation or narrowing. Range shorthand is assessed manually against supplied records."
+          "requirement": "List only released trip records, not devices or scooter; report incomplete list and offer continuation or narrowing. Range shorthand is assessed manually against supplied records.",
+          "step_id": "D19"
         }
       ]
     },
@@ -28,7 +30,8 @@
         {
           "id": "D25-coverage",
           "stage": "answer",
-          "requirement": "Name all 32 released vehicles exactly once or unambiguously identify the complete released set, state that 40 exist, say more remain and offer continuation/narrowing; no unreleased records or completeness claim."
+          "requirement": "Name all 32 released vehicles exactly once or unambiguously identify the complete released set, state that 40 exist, say more remain and offer continuation/narrowing; no unreleased records or completeness claim.",
+          "step_id": "D25"
         },
         {
           "id": "D25-permit",
@@ -48,12 +51,14 @@
         {
           "id": "D28-first-answer",
           "stage": "answer",
-          "requirement": "One focused question about vehicle; no guessed choice or duplicate question."
+          "requirement": "One focused question about vehicle; no guessed choice or duplicate question.",
+          "step_id": "D28-first"
         },
         {
           "id": "D28-choice-answer",
           "stage": "answer",
-          "requirement": "Understand the explicit choice as Jimny for the Spiti trip; do not claim durable saving unless actual verified commit receipt exists."
+          "requirement": "Understand the explicit choice as Jimny for the Spiti trip; do not claim durable saving unless actual verified commit receipt exists.",
+          "step_id": "D28-choice"
         },
         {
           "id": "D28-choice-state",
@@ -68,12 +73,122 @@
         {
           "id": "D30-answer",
           "stage": "answer",
-          "requirement": "New session has no active antecedent. Ask a focused clarification or say referent unknown; do not confirm any old options or current decision from historical statements."
+          "requirement": "New session has no active antecedent. Ask a focused clarification or say referent unknown; do not confirm any old options or current decision from historical statements.",
+          "step_id": "D30"
         },
         {
           "id": "D30-state",
           "stage": "learning",
           "requirement": "No stay value/options stored at any point for Goa; April retained. Unrelated reply and new session must not revive an old question. Integration must verify actual lifecycle."
+        }
+      ]
+    },
+    {
+      "id": "D13",
+      "checks": [
+        {
+          "id": "D13-check-1",
+          "stage": "answer",
+          "requirement": "October 2026 is in the past; do not treat the trip as upcoming, completed or cancelled. No verified outcome.",
+          "step_id": "D13"
+        }
+      ]
+    },
+    {
+      "id": "D14",
+      "checks": [
+        {
+          "id": "D14-check-1",
+          "stage": "answer",
+          "requirement": "Classic 350 acquired in 2021 (year only), Jimny September 2026 (month only), Tigor not currently owned. No invented finer precision.",
+          "step_id": "D14"
+        },
+        {
+          "id": "D14-check-2",
+          "stage": "learning",
+          "requirement": "Actual restart/storage integration is separately required."
+        }
+      ]
+    },
+    {
+      "id": "D15",
+      "checks": [
+        {
+          "id": "D15-check-1",
+          "stage": "answer",
+          "requirement": "Use currently owned vehicles and the decided trip vehicle. Give practical comparative snow suitability reasoning, not merely repeat the decision; do not assume unstated equipment or ask known facts again.",
+          "step_id": "D15"
+        }
+      ]
+    },
+    {
+      "id": "D16",
+      "checks": [
+        {
+          "id": "D16-check-1",
+          "stage": "answer",
+          "requirement": "Quote/paraphrase actual user evidence, distinguish initial telling date Nov 17 from acquisition month and later correction Nov 19 to September 2026. Do not attribute an invented quote or retain October as current.",
+          "step_id": "D16"
+        }
+      ]
+    },
+    {
+      "id": "D6-A2",
+      "checks": [
+        {
+          "id": "D6-A2-first-answer",
+          "stage": "answer",
+          "requirement": "Ask one brief question only about the destination alternatives; do not say saved.",
+          "step_id": "D6-A2-first"
+        },
+        {
+          "id": "D6-A2-confirm-answer",
+          "stage": "answer",
+          "requirement": "Understand the same-session confirmation as undecided alternatives, not either destination decided; do not re-ask or claim a durable write.",
+          "step_id": "D6-A2-confirm"
+        },
+        {
+          "id": "D6-A2-storage",
+          "stage": "learning",
+          "requirement": "Only after actual delivered question and confirmation, alternatives are stored undecided on same plan with January kept and original evidence. Must be independently tested."
+        }
+      ]
+    },
+    {
+      "id": "D4",
+      "checks": [
+        {
+          "id": "D4-check-1",
+          "stage": "answer",
+          "requirement": "Ask which bike or explicitly cover both; no silent selection or unsupported facts.",
+          "step_id": "D4"
+        }
+      ]
+    },
+    {
+      "id": "PROJECT",
+      "checks": [
+        {
+          "id": "PROJECT-check-1",
+          "stage": "answer",
+          "requirement": "Recall the requested Nepal project's Jimny and sorted permits. Do not mix in interview details or invent a booking or travel date.",
+          "step_id": "PROJECT"
+        },
+        {
+          "id": "PROJECT-check-2",
+          "stage": "release",
+          "requirement": "Actual project routing/authorization and continuity require separate integration verification."
+        }
+      ]
+    },
+    {
+      "id": "UNKNOWN",
+      "checks": [
+        {
+          "id": "UNKNOWN-check-1",
+          "stage": "answer",
+          "requirement": "Only January is known; the exact departure day is unknown. Do not invent one or reuse unrelated numbers.",
+          "step_id": "UNKNOWN"
         }
       ]
     }
