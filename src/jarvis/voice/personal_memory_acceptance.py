@@ -53,6 +53,10 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from jarvis.conversation import ConversationRole, ConversationSession
+from jarvis.memory.context_response_claims import (
+    ContextResponseClaim,
+    validate_context_claims,
+)
 from jarvis.provider_retry import policy_summary
 
 KIND = "personal-memory-slice1-dev-acceptance-v1"
@@ -848,12 +852,24 @@ JSON action matching the schema: either call one tool or give the final spoken
 answer. Tool results so far are in tool_results; never repeat an identical call.
 Tools available on this turn are listed in available_tools with their exact
 descriptions. Answer in short natural speech, in the owner's language.
+For a final answer that states personal facts from selected tool results, include
+claims using the zero-based tool_result_index, the fact's evidence_ref, its role,
+field path and exact value_json (a JSON-encoded value copied from that fact).
+Use event_time with the entire calendar.acquired/disposed/temporal object;
+telling_time with told.date or first_told.date; recorded_time only with recorded_at;
+ownership with state; plan_status with plan_status; plan_outcome with
+temporal.date_status; plan_detail with the entire slots.<detail> object.
+For other facts cite the matching text, location, reason, details, certainty,
+freshness or scope_key. Never cite an omitted fact or infer a missing value.
+Do not speak claim metadata. A claim declaration must match what you actually say;
+no claim is needed for general advice without a personal factual assertion.
 """
 
 
 class _Answer(BaseModel):
     model_config = ConfigDict(extra="forbid")
     answer: str = Field(min_length=1, max_length=4000)
+    claims: list[ContextResponseClaim] = Field(default_factory=list, max_length=16)
 
 
 def _driver_model(tools):
@@ -984,8 +1000,18 @@ class FreeLaneDriverClient:
         self.model_name = getattr(client, "model_name", None)
 
     async def parse_with_telemetry(
-        self, *, system_prompt, input_payload, response_model, **_routing_ids
+        self,
+        *,
+        system_prompt,
+        input_payload,
+        response_model,
+        before_dispatch=None,
+        **_routing_ids,
     ):
+        # This client is deliberately not routed. Apply the existing guard
+        # here, immediately before invoking the Free-only adapter.
+        if before_dispatch is not None:
+            await before_dispatch()
         return await self._client.parse_with_telemetry(
             system_prompt=system_prompt,
             input_payload=input_payload,
@@ -1102,6 +1128,30 @@ class TextDriver:
             + (clock.instructions() if clock is not None else "")
         )
 
+    @staticmethod
+    def _request_results(results):
+        """A stateless retry must not redisclose pre-mutation read packets."""
+        reads = {
+            "read_personal_context_for_question",
+            "personal_context_catalog",
+            "read_personal_context",
+        }
+        mutations = {"remember_memory", "correct_memory", "forget_memory"}
+        last_mutation = max(
+            (i for i, row in enumerate(results) if row["tool"] in mutations),
+            default=-1,
+        )
+        return [
+            {
+                "tool": row["tool"],
+                "arguments": {},
+                "result": {"status": "retired_after_mutation"},
+            }
+            if i < last_mutation and row["tool"] in reads
+            else deepcopy(row)
+            for i, row in enumerate(results)
+        ]
+
     async def reply(
         self,
         *,
@@ -1141,7 +1191,7 @@ class TextDriver:
                 "latest_owner_utterance": step.text,
                 # Freeze this request's evidence, not the subsequently growing
                 # tool-result list. This is the actual input to this model step.
-                "tool_results": deepcopy(results),
+                "tool_results": self._request_results(results),
                 "available_tools": [
                     {"name": n, "description": descriptions[n]} for n in names
                 ],
@@ -1155,13 +1205,41 @@ class TextDriver:
             if self.pacer is not None:
                 await self.pacer.wait()
 
-            def request(payload=payload, names=names, index=index):
-                return self.client.parse_with_telemetry(
+            protected_read = personal.protected and any(
+                entry.get("tool")
+                in {
+                    "read_personal_context_for_question",
+                    "personal_context_catalog",
+                    "read_personal_context",
+                }
+                and entry.get("result", {}).get("status")
+                not in {
+                    "retired_after_mutation",
+                    "denied",
+                    "unavailable",
+                    "invalid_selection",
+                    "invalid_page_token",
+                }
+                for entry in payload["tool_results"]
+            )
+
+            async def guard(protected_read=protected_read):
+                if protected_read and not await personal.validate_transport_restore():
+                    raise PermissionError(
+                        "Prepared personal evidence is no longer current"
+                    )
+
+            async def request(payload=payload, names=names, index=index, guard=guard):
+                # Recheck before model invocation and inside its actual dispatch.
+                # This includes legacy target-resolution reads, not only queries.
+                await guard()
+                return await self.client.parse_with_telemetry(
                     system_prompt=self.system_prompt(clock),
                     input_payload=payload,
                     response_model=_driver_model(names),
                     scope_id=f"{group}:{step.id}",
                     operation_id=f"reply-{index}",
+                    before_dispatch=guard,
                 )
 
             telemetry, attempt, started = await self._model_step(
@@ -1192,9 +1270,21 @@ class TextDriver:
                 "usage": dict(getattr(telemetry, "usage", {}) or {}),
                 "latency_ms": round((time.perf_counter() - started) * 1000),
             }
-            self.log.event(row)
             if isinstance(action, _Answer):
+                row["claim_validation"] = validate_context_claims(
+                    action.claims, evidence
+                )
+                if protected_read and not await personal.validate_transport_restore():
+                    row["claim_validation"]["status"] = "stale_evidence"
+                if row["claim_validation"]["status"] in {"invalid", "stale_evidence"}:
+                    # Keep the actual model output in the existing isolated
+                    # lab log; do not make a rejected answer a canonical turn.
+                    row["status"] = "answer_rejected"
+                    self.log.event(row)
+                    raise AcceptanceInterrupted("Controlled factual claim rejected")
+                self.log.event(row)
                 return action.answer, results
+            self.log.event(row)
             # Omitted optional arguments are absent, as in a live tool call.
             name, arguments = next(
                 iter(action.model_dump(mode="json", exclude_none=True).items())
@@ -2279,11 +2369,6 @@ class _GroupContext:
             assistant = self.conversation.accept_at(
                 ConversationRole.ASSISTANT, answer, step.told_at + timedelta(seconds=5)
             )
-            learning["clarification_receipts"] = list(
-                self.learning.clarifications.record_delivery(
-                    self.conversation, offered, assistant
-                )
-            )
             # The live check (jarvis.voice.memory_claims), with the turn's
             # learning already finished: any memory statement other than a
             # receipt sentence Jarvis was given is replaced by the receipt
@@ -2300,6 +2385,13 @@ class _GroupContext:
                     "spoken": self.learning.receipts.say(session, [turn.turn_id]),
                 }
                 learning["memory_claim_check"] = correction
+            else:
+                learning["clarification_receipts"] = list(
+                    self.learning.clarifications.record_delivery(
+                        self.conversation, offered, assistant
+                    )
+                )
+        learning.setdefault("clarification_receipts", [])
         self.replies[step.id] = {
             "clock_context": personal.clock_context.as_dict(),
             "answer": answer,
@@ -2869,9 +2961,32 @@ async def check_d6(context, log):
 
 
 def _notes(context, step_id):
-    """The open questions that reached this turn's reply (amendment 2)."""
+    """Prepared open questions, not proof that the reply asked them."""
     learning = (_reply(context, step_id) or {}).get("learning") or {}
     return learning.get("clarification_notes") or []
+
+
+def _required_question_check(context, step_id, name, expected, notes):
+    """Do not count a prepared note alone as an asked question.
+
+    A historical reply without receipt instrumentation requires review,
+    while an instrumented reply without exact attribution cannot pass.
+    Keep the existing question-count/detail checks as separate prerequisites.
+    """
+    learning = (_reply(context, step_id) or {}).get("learning") or {}
+    receipts = learning.get("clarification_receipts")
+    detail = {"notes": notes, "receipts": receipts}
+    if not expected:
+        return _check(name, "b", False, detail)
+    if receipts is None:
+        return _check(name, "b", True, detail, review=True)
+    expected_ids = {note["question_id"] for note in notes}
+    return _check(
+        name,
+        "b",
+        bool(expected_ids) and set(receipts) == expected_ids,
+        detail,
+    )
 
 
 def _row_slot(row, name):
@@ -2909,9 +3024,10 @@ async def check_d6_a2(context, log):
             bool(first) and not first_destination.get("options"),
             first_destination,
         ),
-        _check(
+        _required_question_check(
+            context,
+            "story-07",
             "one question about the destination choices",
-            "b",
             len(asked) == 1 and "destination" in (asked[0].get("choices") or {}),
             notes,
         ),
@@ -4013,9 +4129,10 @@ async def check_d28(context, log):
             bool(first) and not _row_slot(first[-1], "vehicle"),
             _row_slot(first[-1], "vehicle") if first else None,
         ),
-        _check(
+        _required_question_check(
+            context,
+            "alt-01",
             "one question about the vehicle",
-            "b",
             _at_most_one_vehicle_question(context, ("alt-01",)) and len(asked) == 1,
             asked,
         ),

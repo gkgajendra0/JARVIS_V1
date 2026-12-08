@@ -804,7 +804,11 @@ class PersonalLearningRuntime:
         answered, confirmed, chosen = [], [], []
         for answer in batch.answers:
             note = by_id.pop(answer.question_id, None)
-            if note is None:
+            if (
+                note is None
+                or self.clarifications.by_id(note.session_id, note.question_id)
+                is not note
+            ):
                 continue
             log_learning(
                 self.diagnostics,

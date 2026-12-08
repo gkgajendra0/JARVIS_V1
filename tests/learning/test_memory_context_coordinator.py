@@ -1,5 +1,6 @@
 """Coordinator contracts across named, ranked and inventory reads."""
 
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -357,3 +358,50 @@ async def test_failed_required_continuation_releases_no_batch(learning, monkeypa
         assert packet["status"] == "denied"
         assert packet["facts"] == []
         assert not await session.allow_audio()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["confirmed", "missing", "reconnected"])
+async def test_registered_personal_read_requires_same_connection_wire_receipt(
+    learning, outcome
+):
+    from google.genai import types
+    from livekit.agents.voice.agent import _set_activity_task_info
+
+    from jarvis.voice.context_delivery import (
+        ContextWireReceipts,
+        capture_context_responses,
+    )
+    from jarvis.voice.personal_context import PersonalContextAgentTools
+
+    await seed_vehicles(learning, 1)
+    async with context_session(learning) as (session, _, retired):
+        book = ContextWireReceipts()
+        connection = book.begin()
+        native = SimpleNamespace(_jarvis_context_receipts=book)
+        agent = SimpleNamespace(realtime_llm_session=native)
+        session.bind_voice_session(SimpleNamespace(current_agent=agent))
+        name = "read_personal_context_for_question"
+        call = SimpleNamespace(name=name, call_id="fictional-personal-call")
+        task = asyncio.create_task(
+            PersonalContextAgentTools(session).read_personal_context_for_question(
+                {"requests": [{"scope_key": "owned_item.vehicle"}]}
+            )
+        )
+        _set_activity_task_info(task, function_call=call)
+        packet = await task
+        assert packet["status"] == "selected"
+        assert session.protected
+        assert len(session._wire_receipts) == 1
+        assert not book.snapshot()
+        if outcome != "missing":
+            response = types.FunctionResponse(
+                id=call.call_id,
+                name=name,
+                response={"output": json.dumps(packet)},
+            )
+            book.record(connection, capture_context_responses([response]))
+        if outcome == "reconnected":
+            book.begin()
+        assert await session.allow_audio() is (outcome == "confirmed")
+        assert bool(retired) is (outcome != "confirmed")

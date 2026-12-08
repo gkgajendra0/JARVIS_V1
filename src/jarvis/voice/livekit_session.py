@@ -329,10 +329,12 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
                 ),
             ),
         )
+        from jarvis.voice.context_delivery import enable_native_context_receipts
         from jarvis.voice.gemini_input_finality import enable_input_finality
 
         if not automatic_paid:
             enable_input_finality(model)
+        enable_native_context_receipts(model)
         if transport_state is not None:
             from jarvis.voice.gemini_transport import GuardedGeminiRealtimeModel
 

@@ -599,3 +599,389 @@ Native SDK queue/transport delivery, project delivery accounting/gating,
 and typed factual response validation before speech remain open. No
 implementation or qualification is declared complete from this checkpoint.
 Exact-head CI pending; no merge, deploy, migration or sealed case access.
+
+### Consolidated development batch — 2026-12-07
+
+Owner instruction: finish the remaining implementation as one coherent
+development batch before further full CI. The PR ref stays at 8390d542 while
+the batch is staged outside the PR. Do not trigger incremental CI or
+change workflow gates. Existing repository workflows run code-quality on
+main pushes and PRs; a staging branch with no PR is outside those triggers.
+No test or paid/live qualification is run by this development checkpoint.
+
+Latest actual CI 47821061841: all 1451 files passed formatting, then Ruff
+SIM114 at learning_clarification.py:688 stopped lint; both pytest jobs were
+skipped. Combine exactly the reported branches. Also fence obsolete
+clarification IDs in board.close and after extractor return.
+
+S4 implementation:
+- `voice/context_delivery.py`: bounded connection-local digest receipts for
+  actual successful context-tool wire sends; exact provider call ID and
+  payload, no owner fact body in the index. Native Free uses a narrowly
+  scoped wrapper around the pinned SDK sender's existing wire method;
+  controlled Live records at its own send_tool_response await. Failed,
+  obsolete, conflicting and closed-connection receipts are not accepted.
+  This proves local send completion only, not server acknowledgement or
+  model-visible semantic consumption.
+- `voice/project_voice.py`: supported registered native tool results remain
+  pending until the exact wire receipt is matched to the current accepted
+  project request. Only then mark those IDs delivered/deduplicable and
+  allow the existing context gate to treat the request as delivered.
+  Keep potentially released context private before the send. Discard stale
+  pending deliveries on newer requests, close or transport switch. Direct
+  callers and unsupported transports retain the old application gate,
+  explicitly unqualified. Repair and preload remain context-update-returned
+  stages, not proved wire or provider receipts.
+- `memory/context_response_claims.py` and controlled text driver: typed
+  claim declarations validate role, exact evidence reference, exact JSON
+  field/value, calendar precision/basis, telling versus recording date,
+  plan outcome and undecided slot status. Reject invalid declarations and
+  stale protected evidence before accepting the text answer. Missing
+  declarations and complete prose coverage remain unverified. No extra
+  model call or altered frozen acceptance cases. Native speech does not
+  use this structured controlled response schema.
+- Tests cover exact wire sender return, failed/obsolete send, connection
+  scope and conflicting IDs; project prepared versus wire-confirmed gate
+  and stale request; incorrect date role/precision/outcome/choice and
+  omitted/denied/missing evidence; obsolete question closure.
+
+Remaining implementation limits / readiness: native free-form streaming
+cannot guarantee typed factual validation before audio, because audio and
+transcript are independently produced before the final complete answer.
+The pinned public API exposes no per-tool server acknowledgement proving
+model consumption. Do not turn a local send receipt into that claim.
+Native personal audio delivery gating across handoff, repair/preload wire
+attribution, actual language/clarification reliability, and native
+pre-speech validation remain open; choosing a different answer path or
+buffering/validation contract needs an explicit design review against
+latency and interruption requirements. S6 remains unrun; no merge, deploy,
+migration or held-out opening. The staging batch is source-reviewed only,
+not a completion or qualification verdict. Use exact pinned Ruff formatting
+and lint, targeted regression tests, full offline suite, independent
+integrated review, then a single consolidated PR update and full CI.
+
+### Staging continuation — personal protected playback
+
+Continue on the no-PR staging branch. The candidate's existing read permit,
+facts-current checks, speaker guard, privacy retirement and memory store
+remain the authorities. Register the native voice session with the existing
+PersonalContextSession. At each registered personal-context SDK tool call,
+bind the prepared packet to the exact SDK call ID, wire book and connection
+that existed before preparation. Direct/unsupported fixture paths are not
+transport-qualified. A retired connection cannot attest its replacement.
+
+Before the existing protected audio gate approves a frame, require every
+registered private context packet for that session to have an exact
+successful wire receipt; allow a bounded 0.5-second send/receive scheduling
+race, not a speculative acknowledgement. Missing receipts, in-flight
+private tool results, excessive receipt count, or connection replacement
+deny protected playback and retire the wake. Recheck after asynchronous
+permit and evidence validation. Do not buffer unrestricted audio, add an
+LLM call, widen authorization, or reinterpret VAD noise as a new request.
+
+Separate project preparation from the committed delivery pointer. Pending
+wire results are cached only as pending, so an assistant observer cannot
+mistake them for a delivered archive result. Tests added for personal
+receipt match/missing/reconnect, bounded receipt wait and stale project
+bookkeeping. These are source-level regressions awaiting execution; no
+CI/test run was initiated.
+
+This does not claim verified server/model consumption, repair/preload
+content-send attribution, or typed validation of native free-form speech
+before playback. The remaining limitation is intrinsic to the current
+audio-first provider interface; controlled structured text validation is
+not a replacement for native speech qualification. Keep that requirement
+open rather than mark it done. No workflow, release, promotion or sealed
+acceptance changes.
+
+### Staging continuation — project content and search delivery
+
+The pinned LiveKit Google sender has separate LiveClientContent and
+LiveClientToolResponse sends. The _ChatCtxContent event contains exact
+application item IDs, but its queueing and local chat-context replacement
+are not actual sends. The controlled Live adapter's update_chat_ctx can
+also only change local state; it does not send private project injections
+on an already open wire.
+
+Extend the existing connection-local receipt book with bounded metadata
+for injected project item IDs and the serialized outgoing content digest.
+The native observer associates the exact queued event with its turns
+object via a weak event reference, and records only after the actual
+send_client_content await returns on the same live socket. No copy of the
+SDK sender, no new provider request, no separate store of owner content.
+Non-mutable or otherwise unsupported observed transports cannot promote
+a direct context update. They retain the existing blocking tool path;
+its actual provider compatibility and repair behavior still require
+qualification. Synthetic direct fixtures without a receipt book preserve
+their legacy contract and are not transport-qualified.
+
+Preload/repair promote their archive rows and fast-path status only after
+the matching content receipt, same current request/selection and same
+transport. Unsupported injection is refused before disclosure. Failed
+attempted injection remains conservatively private but is not deduplicated.
+Archive search results now remain pending until their matching wire
+receipt; they are not replay/answer dependencies merely because the
+search returned. Require exact SDK task identity on known personal and
+project transports. A new or replaced connection resets delivery-derived
+project deduplication and fast-path state, rather than assuming that a
+prepared handoff was sent. Preserve canonical storage and source access
+rules. The async audio gate allows a bounded send/receive scheduling
+window for outstanding blocking results without treating a timeout as
+receipt. No assertion of server-side model visibility.
+
+Added offline regression cases for real pinned sender content dispatch
+(success, failure, obsolete socket), unsupported/missing/stale preload,
+and archive search receipt/reconnect. All new tests remain unexecuted.
+
+### Native factual response boundary — unresolved design decision
+
+Do not declare end-to-end implementation complete yet. The existing
+native Gemini path outputs independently streamed audio and transcription.
+A local transport receipt, a model-proposed claim object, a matching
+partial transcript, or a final transcript inspected after playout is
+not sufficient to guarantee that every spoken factual claim was validated
+before the owner heard it. The controlled text declaration validator
+also checks only declared evidence, not entailment of arbitrary prose.
+
+Preserving unmodified audio-first streaming and adding this guarantee
+are incompatible without another enforceable answer boundary. Preferred
+design for review: keep native streaming for ordinary conversation,
+route only protected memory-dependent factual answers through an existing
+structured answer path (or a bounded explicit claim proposal), validate
+exact current evidence, deterministically realize validated factual
+content and use a controlled existing speech renderer. Preserve the
+normal interruption and speaker/permit checks and fail closed on
+unsupported facts. Do not rely on a second unconstrained model's approval
+or play audio whose text has not been validated. This would change
+answer rendering, potentially latency/call cost, and requires explicit
+architecture review against the charter; it has not been implemented or
+silently enabled here. Buffering the existing native audio alone does
+not prove semantic support. No new default model/paid calls, no workflow
+changes, no held-out opening or deployment.
+
+This is a consolidated staging checkpoint, not a finished development
+or qualification verdict. S4's full native output guarantee and S6 are
+open. Formatter/lint and offline integration tests have not been run.
+
+### Staging continuation — deterministic factual text preparation
+
+The current scripted speech renderer (voice/scripted_speech.py) uses
+a separate cloud TTS provider/credential lane. The Windows local status
+speaker (voice/local_status_speech.py) passes fixed status text in an
+encoded PowerShell command and writes temporary WAV data. Neither is
+approved for arbitrary protected owner facts by this charter. Reusing
+either silently would change data handling and/or cost. No new renderer
+is enabled.
+
+Extend the existing typed claim module with deterministic, bounded text
+preparation from validated evidence refs and canonical values only.
+Preserve record identity as a saved description; distinguish telling,
+recording, event dates and date basis; preserve undecided options and
+explicit unknown outcomes. Never return model-generated prose, claim
+an exhaustive inventory, or turn an unsupported/missing value into
+an invented fact. This is an English-only conservative contract;
+unsupported structured values fail closed, and there is no assertion
+that the chosen declarations fully answer the request. Five new source
+regression cases cover date roles, alternatives, past-outcome unknown,
+absent declarations, unsupported shapes, mismatches and output bounds.
+
+This text preparation is not wired into production speech. Remaining
+S4 design work is a protected renderer and native response arbitration
+that accepts only that validated script, binds to current authorization,
+handles playback cancellation and language, and never lets concurrent
+native audio bypass it. The same requirement remains for project factual
+answers. Existing native voice remains unchanged rather than disabling
+memory recall or asserting a guarantee from post-playout validation.
+A privacy-safe in-memory local speech route or expressly authorized
+provider-backed renderer needs an architecture choice. No CI, paid
+calls, live tests, deployment or qualification occurred.
+
+### Staging continuation — bounded local factual synthesis
+
+Microsoft System.Speech supports SetOutputToAudioStream(Stream,
+SpeechAudioFormatInfo) and selection of installed voices:
+https://learn.microsoft.com/en-us/dotnet/api/system.speech.synthesis.speechsynthesizer.setoutputtoaudiostream?view=netframework-4.8.1
+and
+https://learn.microsoft.com/en-us/dotnet/api/system.speech.synthesis.speechsynthesizer.getinstalledvoices?view=netframework-4.8.1.
+
+Add an isolated preparation component (voice/local_factual_speech.py):
+a fixed Windows PowerShell program reads the approved voice and prepared
+text over stdin, synthesizes 24 kHz mono PCM to MemoryStream, and returns
+bounded bytes over stdout. No private command-line argument, temporary
+WAV, external TTS request, output device access or raw subprocess error
+logging. Check caller-supplied currentness before and after synthesis;
+bound text/PCM/time, and kill/reap the process on cancellation or failure.
+The installed engine must itself be approved and qualified as local;
+System.Speech selection alone does not certify an arbitrary installed
+engine's data handling. Seven parameterized regression cases exercise
+the Python boundary with fake subprocesses. No real synthesis or tests
+have been executed.
+
+The component is not a new production speaker. Before choosing/activating
+it, owner must resolve the conflict between the original native streaming
+requirement and the strict pre-speech factual guarantee. Local rendering
+may have a different voice, weaker multilingual pronunciation, and
+different latency. No additional cloud or paid provider has been authorized.
+A native-only implementation can retain existing authorization, retrieval,
+receipt and interruption checks, but cannot enforce pre-playout factual
+entailment of unrestricted generated audio. The strict path requires
+a reviewed native-output arbitration and bounded response selection contract
+for both personal and project answers, not merely a text-to-audio module.
+Do not claim the coordinator end-to-end complete or silently switch voice.
+Keep PR and CI unchanged while the architecture decision is open.
+
+### Owner decision — preserve the native Gemini conversational experience
+
+The owner rejects a change in voice, tone or way of speaking for
+memory-dependent answers. The production conversation path must retain
+the existing native Gemini voice, conversational personality and natural
+language behavior. Do not introduce a Windows speech voice, a special
+memory-answer persona, fixed English scripts as audible responses, a
+second TTS provider or an automatic alternate voice. This supersedes the
+alternate-renderer proposal above; it does not authorize new paid calls
+or a change to privacy, speaker or read authority.
+
+Remove the unactivated local synthesis experiment and its experiment-only
+tests from the active staging tree. The experiment remains inspectable in
+commit 47b9ad90. Keep the deterministic factual-text helper as an
+unwired reference/testing contract, not an audible response or an
+additional source of truth.
+
+Continue S4 on the same native conversational route: prepare and validate
+current authorized evidence before dependent generation, retain original
+request/clock/source identities and bounded continuation, enforce the
+existing output/currentness guards, preserve exact temporal roles and
+uncertainty, and assess actual native answers against the source evidence.
+Do not equate a prompt, local wire send, structured declaration or later
+transcript check with proof that unrestricted native audio is factually
+correct before it is played. The strict pre-playout entailment guarantee
+remains unqualified under the current provider interface. This owner
+decision establishes voice preservation, not a waiver of qualification
+criteria or permission to represent that guarantee as implemented.
+
+No change to existing voice configuration, runtime playback, acceptance
+thresholds, original PR or CI. No tests executed at this checkpoint.
+
+### Staging continuation — pre-dispatch authority and native grounding
+
+Keep the owner-approved native Gemini voice, tone, language and personality.
+No alternate renderer, new generation, paid call or change to playback
+configuration. The existing query instructions now explicitly distinguish
+per-target coverage from a scope match and explain aggregated prepared
+pages, incomplete required information and undecided details.
+
+Close the gap between tool preparation and actual tool-response dispatch:
+the observed connection's bounded receipt book now also owns one-shot
+admissions for exact call ID, tool, digest, original connection and current
+application authority. Personal registered results use their existing
+request-bound permit/facts-current validator (unprotected results retain
+the ordinary request contract). Project registered results use exact
+accepted request, original connection, existing owner-verification and
+archive grant/local revision. Recheck each admission's synchronous
+currentness after all async validations. The pinned native sender and
+controlled Live serialized sender check before sending, not only after
+audio begins. A missing, changed, stale or replayed admission fails closed
+rather than being assumed delivered. Data-free refusal packets may still
+travel without a private admission. Direct synthetic transports that do
+not register a context authority remain observation-only; they are not
+production delivery qualification. Content injection/preload has its
+previous separate receipt/currentness contract; do not infer that the tool
+admission registry covers every SDK content event. No new authority or
+store is introduced.
+
+The controlled text driver now freezes the actual per-call payload,
+revalidates protected query AND legacy target-resolution reads before
+dispatch and before accepting an answer, and retires read packets before
+resending a mutation result in its stateless model loop. Original tool
+results remain in the isolated acceptance evidence, not in subsequent
+model input. Keep the scripted fixture's existing expected forget outcome;
+the fixture checks the final mutation receipt before looking at the
+retired catalog. Added six regression cases: exact current, changed,
+stale, reconnected and replayed tool admissions; an admission invalidated
+while another is checked; retired pre-mutation reads. The current case
+also explicitly checks one-shot consumption. None of these tests have run.
+
+Readiness boundary: the integrated candidate requires exact-head offline
+formatter/lint, targeted regressions, full offline suite and independent
+review before PR update/full CI. Source inspection alone is not a pass.
+No executable checkout of the private Windows development environment
+is available through the GitHub source connector. Do not continue
+inventing new renderers or treating repeated CI pushes as development
+verification. S4 native semantic entailment before unrestricted audio
+remains an explicit provider limitation under the owner's voice decision;
+qualification must evaluate actual native outputs, not just receipts or
+prompts. The existing thresholds and held-out boundary are unchanged.
+No merge, deployment, migration, paid inference or acceptance execution.
+
+### Staging continuation — acceptance integration review
+
+Exact source review found that the FreeLaneDriverClient accepted the
+before_dispatch keyword as a routing ID and silently discarded it.
+The direct Free-lane wrapper now awaits this existing authority callback
+immediately before calling its underlying adapter, without routing or
+extra provider inference. The caller's earlier guard remains in place.
+
+D6-A2 and D28 required-question checks previously counted prepared notes
+as spoken questions. Require the exact canonical clarification receipt
+for these mandatory questions. A historical reply without instrumentation
+requires REVIEW; a prepared-only instrumented reply cannot PASS. A reply
+rejected by the existing memory-claim checker cannot create a clarification
+receipt. Retain the prepared-note count for the existing duplicate-note
+checks. Frozen cases, thresholds and speaker configuration are unchanged.
+Added five focused regression cases and strengthened the existing unasked
+alternatives regression. These are unexecuted source changes.
+
+Environment verification: the available execution container cannot resolve
+github.com and lacks the pinned Ruff executable; an exact-commit archive
+fetch was inaccessible as well. Source connector inspection is possible,
+but it does not supply an executable checkout or the Windows runtime.
+No claim of formatter/lint, integrated suite or acceptance execution.
+Do not trigger CI as a substitute for development preflight.
+
+### Staging continuation — executed local preflight (2026-12-07)
+
+Owner supplied the exact staging archive; its ZIP comment identifies
+02af2f7c7c1a74aed0ef224fb6838609deae3972. Extracted into an isolated Linux
+workspace, excluding held-out material. All 1204 Python files under src
+and tests compile with the available Python 3.13.5. The declared CI
+environment is Python 3.11; LiveKit, google-genai, number-parser, and Ruff
+0.16.5 are absent. Pip cannot obtain the required packages in this
+environment. The normal learning conftest cannot load; no dependency
+stubs or substitutes are introduced into repository code.
+
+Actual provider-independent admission regressions reproduced five
+failures before correction: consumed call re-admission, payload/identity/
+tool mutation during async validation, and duplicate refusal IDs. One
+existing negative case (appending an unadmitted selected result) passed.
+Retain bounded admitted/consumed IDs for a physical connection without
+eviction; deny new admissions at 1024 identities until connection
+replacement. Reject duplicate context IDs and recheck the complete
+ordered context envelope signature after all authority callbacks. This
+prevents a successful earlier check from admitting changed outbound
+content. No new provider, storage, authority, or voice configuration.
+
+Seven new tests in tests/test_context_wire_admission.py pass, including
+the identity bound/reconnect. Actual combined command:
+
+    python -m pytest --noconftest tests/learning/test_reply_settlement_identity.py tests/learning/test_learning_coordinator_contract.py tests/learning/test_context_projection.py tests/learning/test_context_response_claims.py tests/learning/test_context_query_contracts.py tests/test_context_wire_admission.py -q -o addopts='' -k 'not real_learning_waits and not explicit_request_before_first_transcript and not real_memory_tool_rejection and not ambiguous_normalized_label' --tb=short
+
+Result: 117 passed, 8 deselected (7 need the learning fixture; one
+requires number-parser). These are actual unit tests of the checked-out
+source, not native SDK/Windows/integrated qualification. The two tested
+Python blobs are f5ae8a1ea501f25f2f9aeb645979801b629cc823 and
+13629d961628a3188d521ec6eeac3cb48fe32879. Verify the Git tree contains
+these exact blobs before moving staging. No full CI, paid/live inference,
+deployment, migration, or held-out execution. Full pinned formatter/lint
+and integrated offline suite remain required. Do not declare S4/S6 or
+end-to-end development verification complete from the partial pass.
+
+
+### 2026-12-08 — local Windows qualification from staging `00f5017e`
+
+Owner authorized isolated continuation from `00f5017e3d93242d83ca9eceee23c4615f19b6c7`, offline failure consolidation and independent implementation review. Local branch `codex/memory-context-staging-00f5017e` retains that exact parent; no remote update or promotion is implied.
+
+Independent review found stale project tool admissions and a queued native project-content send without a pre-send authority check. The correction shares existing packet/snapshot currentness in `project_voice.py` and extends existing bounded wire admissions in `context_delivery.py`. Follow-up review and regressions preserve empty native generation triggers and reclaim queue capacity on reconnect while denying old events. Two stale integration fakes were completed without relaxing production guards or clock assertions. Nine baseline files received pinned Ruff formatting.
+
+Final Windows Python 3.11.9 offline result: **6,171 passed, 20 skipped, zero failures/errors**. Separate coordinator/native transport selection: **1,074 passed**; clock family: **29 passed** (counts overlap the full suite). Ruff 0.16.5 formatting and lint pass. Eleven new freshness regressions pass. Fresh independent review reports no remaining actionable findings. Four upstream Google Python-support FutureWarnings remain; no unawaited coroutine warning was reported.
+
+Exact changes, failed reproductions, non-qualifying runs, commands, tested-file manifest, independent review and remaining qualification gaps are recorded in [the local verification report](research/MEMORY_CONTEXT_LOCAL_VERIFICATION_2026-12-08.md). Twenty skips include eight real OPA policy tests without a provisioned binary and platform/symlink/interactive Hello exclusions. These are not waived requirements. Native send receipts still do not establish model use or pre-playout factual entailment. Provider-backed, physical voice, hosted CI, held-out and owner acceptance remain outstanding. Gemini voice/persona instructions and model/voice configuration ASTs are unchanged; no alternate renderer, additional model call, schema change or authority expansion. No push, CI invocation, merge, deployment, paid inference, live DB operation or Release 5/main modification.

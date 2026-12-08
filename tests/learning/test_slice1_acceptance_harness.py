@@ -587,6 +587,9 @@ class FakeDriver:
             needle, done, clarify = spec[1], spec[2], spec[3]
             if not results:
                 return {"personal_context_catalog": {}}
+            last = results[-1]
+            if last["tool"] == "forget_memory":
+                return {"answer": done}
             catalog = results[0]["result"]
             facets = catalog["facets"]
             owned = [i for i, f in enumerate(facets) if f.startswith("owned_item")]
@@ -594,9 +597,6 @@ class FakeDriver:
             order = [first] + [i for i in owned if i != first]
             order = [order[0], order[1], order[1], *order[2:]]
             order += [i for i in range(len(facets)) if i not in order]
-            last = results[-1]
-            if last["tool"] == "forget_memory":
-                return {"answer": done}
             for call in results:
                 if call["tool"] == "read_personal_context":
                     for fact in call["result"].get("facts") or ():
@@ -2762,6 +2762,9 @@ async def test_amendment_2_unasked_alternatives_cannot_be_confirmed(lab, monkeyp
     assert checks["destination options [Ladakh, winter Spiti], undecided"][
         "status"
     ] == (acceptance.FAIL)
+    assert checks["one question about the destination choices"]["status"] == (
+        acceptance.FAIL
+    )
     first_reply = next(
         e
         for e in log.read(log.events)
@@ -3229,3 +3232,76 @@ def test_consent_check_distinguishes_granted_refused_and_not_reached():
         acceptance.FAIL,
         acceptance.UNTESTED,
     ]
+
+
+def test_controlled_request_does_not_replay_pre_mutation_reads():
+    results = [
+        {
+            "tool": "personal_context_catalog",
+            "arguments": {},
+            "result": {"status": "available", "facets": ["fictional"]},
+        },
+        {
+            "tool": "read_personal_context",
+            "arguments": {"catalog_id": "old"},
+            "result": {"status": "selected", "facts": [{"text": "old fact"}]},
+        },
+        {
+            "tool": "forget_memory",
+            "arguments": {"predicate": "fictional"},
+            "result": {"ok": True, "say": "Forgotten."},
+        },
+    ]
+    payload = acceptance.TextDriver._request_results(results)
+    assert payload[0]["result"] == {"status": "retired_after_mutation"}
+    assert payload[1]["result"] == {"status": "retired_after_mutation"}
+    assert payload[1]["arguments"] == {}
+    assert payload[2] == results[2]
+    assert results[1]["result"]["facts"] == [{"text": "old fact"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_free_lane_driver_checks_authority_before_dispatch(allowed):
+    calls = []
+
+    class Inner:
+        async def parse_with_telemetry(self, **kwargs):
+            calls.append("provider")
+            return "ok"
+
+    async def guard():
+        calls.append("guard")
+        if not allowed:
+            raise PermissionError("fictional revoked request")
+
+    client = acceptance.FreeLaneDriverClient(Inner())
+    arguments = {
+        "system_prompt": "p",
+        "input_payload": {},
+        "response_model": dict,
+        "before_dispatch": guard,
+    }
+    if allowed:
+        assert await client.parse_with_telemetry(**arguments) == "ok"
+        assert calls == ["guard", "provider"]
+    else:
+        with pytest.raises(PermissionError):
+            await client.parse_with_telemetry(**arguments)
+        assert calls == ["guard"]
+
+
+@pytest.mark.parametrize(
+    ("receipts", "expected"),
+    [(None, acceptance.REVIEW), ([], acceptance.FAIL), (["q"], acceptance.PASS)],
+)
+def test_required_question_grade_distinguishes_note_from_receipt(receipts, expected):
+    notes = [{"question_id": "q"}]
+    learning = {"clarification_notes": notes}
+    if receipts is not None:
+        learning["clarification_receipts"] = receipts
+    context = SimpleNamespace(replies={"fictional": {"learning": learning}})
+    check = acceptance._required_question_check(
+        context, "fictional", "required question", True, notes
+    )
+    assert check["status"] == expected

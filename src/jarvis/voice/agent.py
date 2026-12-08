@@ -694,6 +694,14 @@ particular event occurred, give its canonical date and separately the owner's
 telling date, or say the latter is unknown. For an elapsed plan with unknown
 outcome, if mentioned, explicitly distinguish its planned date from whether it
 happened; do not imply completion by saying the event was in that month.
+Treat required_evidence as prepared coverage, not a claim that every requested
+fact was found. Check each target_outcomes entry independently: a matched target
+does not resolve another missing or ambiguous target, even in the same scope.
+Use all facts from prepared_pages, without asking for a page already included.
+If required evidence remains missing or omitted, give the supported part and
+say which required information could not be checked. Never turn an undecided
+slot or elapsed date into an actual choice or completed event. Keep the same
+natural conversational language; do not read internal keys or evidence IDs.
 Read each category's result separately. Use the matched categories even when
 another category has no match. A completed category's no_match means nothing
 saved in that category only. A lookup marked not_completed or not_checked means

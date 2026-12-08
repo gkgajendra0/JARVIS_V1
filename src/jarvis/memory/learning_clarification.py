@@ -591,6 +591,10 @@ class ClarificationBoard:
         return True
 
     def close(self, note) -> None:
+        # A delayed answer/closure for an older identity cannot close a
+        # replacement question about the same plan/detail.
+        if self._open.get(note.key) is not note:
+            return
         self._open.pop(note.key, None)
         self._asked.discard(note.key)
         self._delivered.pop(note.question_id, None)
@@ -685,12 +689,14 @@ class ClarificationBoard:
                     if note.kind == ALTERNATIVES
                     else note.owner_words
                 )
-                if anchors and all(_whole(question, word) for word in anchors):
-                    matches.append(note)
-                elif (
-                    note.kind == UNCLEAR
-                    and _whole(question, note.subject)
-                    and any(_whole(question, detail) for detail in note.details)
+                if (
+                    anchors
+                    and all(_whole(question, word) for word in anchors)
+                    or (
+                        note.kind == UNCLEAR
+                        and _whole(question, note.subject)
+                        and any(_whole(question, detail) for detail in note.details)
+                    )
                 ):
                     matches.append(note)
             if len(matches) > 1:

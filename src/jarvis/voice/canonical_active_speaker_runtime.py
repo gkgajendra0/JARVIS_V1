@@ -636,6 +636,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     speaker_evidence=owner_evidence,
                     request_binding=settlement,
                 )
+                personal.bind_voice_session(session)
                 self._personal_context = personal
                 if project_turns is not None:
                     # Replies built from released personal facts are not saved

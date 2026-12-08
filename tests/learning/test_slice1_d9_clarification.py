@@ -1272,3 +1272,15 @@ async def test_implicit_answer_requires_attributed_question_delivery(
     await lab.say(answer)
     assert await lab.plans() == before
     assert lab.runtime.clarifications.pending(note.session_id) == [note]
+
+
+def test_old_question_identity_cannot_close_a_replacement():
+    board = ClarificationBoard()
+    first = _note()
+    replacement = _note()
+    assert first.question_id != replacement.question_id
+    assert board.offer(first)
+    board.close(first)
+    assert board.offer(replacement)
+    board.close(first)
+    assert board.pending(first.session_id) == [replacement]
