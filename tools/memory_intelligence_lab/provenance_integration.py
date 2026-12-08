@@ -12,6 +12,8 @@ from context_query_helpers import context_session, seed_item
 from provenance_packet import representations
 from test_plan_attribute_retrieval import plan, slot
 
+from jarvis.conversation import ConversationRole, ConversationSession
+from jarvis.memory.lifecycle import MemoryLifecycleError, learning_quote_allowed
 from jarvis.memory.request_clock import RequestClock
 
 FIRST = datetime(2026, 11, 20, 12, tzinfo=UTC)
@@ -19,27 +21,36 @@ SECOND = datetime(2026, 11, 22, 12, tzinfo=UTC)
 QUERY = RequestClock(datetime(2026, 12, 8, 12, tzinfo=UTC))
 
 
-def fixture_source(learning, quote, when):
-    return replace(
-        learning.plan.mutations[0].source,
+def fixture_source(h, quote, when):
+    # Direct canonical fixture, not an automatic-learning admission test.
+    conversation = ConversationSession()
+    conversation.start()
+    turn = conversation.accept_turn(
+        ConversationRole.USER, quote or "Forget the fictional test record."
+    )
+    source = replace(
+        h.plan.mutations[0].source,
         source_id=str(uuid4()),
-        canonical_ref="fictional-provenance:" + uuid4().hex,
+        canonical_ref=f"conversation:{conversation.session_id}:turn:{turn.turn_id}",
         observed_at=when,
         created_at=when,
         evidence_text=quote,
         evidence_hash=None,
     )
+    if quote is not None:
+        assert learning_quote_allowed(source)
+    return source
 
 
-async def seed_named(learning, row, quote, when=FIRST):
+async def seed_named(h, row, quote, when=FIRST):
     draft = replace(
-        learning.plan.mutations[0].draft,
+        h.plan.mutations[0].draft,
         predicate=row.predicate + "_" + uuid4().hex,
         value=row.value,
         normalized_text=row.normalized_text,
     )
-    source = fixture_source(learning, quote, when)
-    saved = await learning.lifecycle.create(draft, source)
+    source = fixture_source(h, quote, when)
+    saved = await h.lifecycle.create(draft, source)
     return saved, draft
 
 
@@ -155,6 +166,7 @@ async def test_d13_elapsed_plan_preserves_unknown_outcome(learning):  # noqa: F8
     row = plan(
         "Pinecrest trip",
         "Pinecrest",
+        slots={"destination": slot("Pinecrest")},
         temporal={
             "expression": "September 5–6, 2026",
             "precision": "range",
@@ -210,10 +222,20 @@ async def test_ambiguous_and_superseded_plan_not_restored(learning):  # noqa: F8
         with pytest.raises(ValueError):
             representations(result)
     await seed_named(learning, plan("trip A"), "Spiti with Jimny.")
-    await seed_named(learning, plan("trip B"), "Another Spiti trip.")
+    await seed_named(learning, plan("trip B"), "Another Spiti trip with the Jimny.")
     async with context_session(learning, question) as (s, _, _):
         result = await s.query_for_question(requests)
         assert result["status"] == "clarification_required"
         assert not result.get("facts")
         with pytest.raises(ValueError):
             representations(result)
+
+@pytest.mark.asyncio
+async def test_invalid_quote_reference_still_refused(learning):  # noqa: F811
+    source = fixture_source(learning, "We will take the Jimny.", FIRST)
+    invalid = replace(source, canonical_ref="fictional-provenance:invalid")
+    assert not learning_quote_allowed(invalid)
+    with pytest.raises(MemoryLifecycleError, match="must not copy raw source"):
+        await learning.lifecycle.create(learning.plan.mutations[0].draft, invalid)
+    assert await learning.count("semantic_assertion") == 0
+    assert await learning.count("memory_source") == 0
