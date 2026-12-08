@@ -129,3 +129,17 @@ Use `semantic_probe.py preflight` offline, then `run-free --expected-commit
 Grade is deterministic against the fixed separate expected labels/actions;
 provider completion is not correctness. Retain partial evidence and do not
 rerun successful labels. No production voice or storage is invoked.
+
+## Compact structured-list retrieval experiment
+
+`list_packet.py` consumes only the existing signed-token list reads. The
+single-scope collector is lab-only: no model request, new permit, or actual
+provider/voice delivery. It preserves released facts and counts omitted
+details separately; never use it for a relevance or mixed/named request.
+`packet_integration.py` is a separate pytest probe, not a unittest file.
+Run with the exact preserved coordinator src and tests/learning on
+PYTHONPATH; reuse its fictional SQLite fixture and existing scope/query
+helpers. Collect output with `-s` for D19/D25 coverage, raw payload sizes and
+local query time. This does not measure token usage or first-audio latency.
+No actual owner database or real OPA is exercised. Do not promote this
+prototype without the existing protected release path and qualification.
