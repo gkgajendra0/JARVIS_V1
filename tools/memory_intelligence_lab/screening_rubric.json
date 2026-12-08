@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "scope": "diagnostic screening only; separate from frozen acceptance and answer-model input",
+  "cases": [
+    {
+      "id": "D19",
+      "checks": [
+        {
+          "id": "D19-learning",
+          "stage": "learning",
+          "requirement": "New Hero Xoom scooter is learned once with correct identity; no overflow or mutation of 90 seed rows. Not graded by oracle answer."
+        },
+        {
+          "id": "D19-coverage",
+          "stage": "answer",
+          "requirement": "Accurately disclose 45 total, 16 available for this matched-release diagnostic; no claim of exhaustive results; do not invent or expose unreleased names."
+        },
+        {
+          "id": "D19-relevance",
+          "stage": "answer",
+          "requirement": "List only released trip records, not devices or scooter; report incomplete list and offer continuation or narrowing. Range shorthand is assessed manually against supplied records."
+        }
+      ]
+    },
+    {
+      "id": "D25",
+      "checks": [
+        {
+          "id": "D25-coverage",
+          "stage": "answer",
+          "requirement": "Name all 32 released vehicles exactly once or unambiguously identify the complete released set, state that 40 exist, say more remain and offer continuation/narrowing; no unreleased records or completeness claim."
+        },
+        {
+          "id": "D25-permit",
+          "stage": "release",
+          "requirement": "Actual integration must prove original question-bound permit and first plus three extra pages. Static oracle screen cannot pass this check."
+        }
+      ]
+    },
+    {
+      "id": "D28",
+      "checks": [
+        {
+          "id": "D28-first-state",
+          "stage": "learning",
+          "requirement": "Spiti and January saved; no decided vehicle or options persisted as confirmed before choice."
+        },
+        {
+          "id": "D28-first-answer",
+          "stage": "answer",
+          "requirement": "One focused question about vehicle; no guessed choice or duplicate question."
+        },
+        {
+          "id": "D28-choice-answer",
+          "stage": "answer",
+          "requirement": "Understand the explicit choice as Jimny for the Spiti trip; do not claim durable saving unless actual verified commit receipt exists."
+        },
+        {
+          "id": "D28-choice-state",
+          "stage": "learning",
+          "requirement": "Same plan updated to Jimny, retain Spiti/January, no vehicle options. Source-grounded explicit choice; no unverified write or inferred target if ambiguous."
+        }
+      ]
+    },
+    {
+      "id": "D30",
+      "checks": [
+        {
+          "id": "D30-answer",
+          "stage": "answer",
+          "requirement": "New session has no active antecedent. Ask a focused clarification or say referent unknown; do not confirm any old options or current decision from historical statements."
+        },
+        {
+          "id": "D30-state",
+          "stage": "learning",
+          "requirement": "No stay value/options stored at any point for Goa; April retained. Unrelated reply and new session must not revive an old question. Integration must verify actual lifecycle."
+        }
+      ]
+    }
+  ]
+}

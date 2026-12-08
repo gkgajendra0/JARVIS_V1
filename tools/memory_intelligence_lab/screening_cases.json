@@ -1,0 +1,1382 @@
+{
+  "schema_version": 1,
+  "scope": "four-case diagnostic panel, not the full planned 12-case panel or original frozen acceptance",
+  "baseline": "f8e3a7ae7aa95823692021732b2bbb495f2a2f7a",
+  "comparison_candidate": "9aaa7eaaabf30d312d6e3be82820d53626230893",
+  "model": "gemini-3.5-flash-lite",
+  "repetitions": 3,
+  "variants": [
+    "oracle",
+    "history",
+    "noisy_history"
+  ],
+  "provenance": "Fictional development fixtures adapted from R4 personal_memory_acceptance.py and approved amendment 2, with observed released counts and D28/D30 reply history from December 8 owner run evidence. List history passages are reconstructed from synthetic seed labels, not verbatim archive text. No held-out cases.",
+  "cases": [
+    {
+      "id": "D19",
+      "kind": "bounded_list",
+      "clock": "2026-11-17T10:05:00+05:30",
+      "question": "What trips am I planning?",
+      "scope": "plan",
+      "session": "list",
+      "released_count": 16,
+      "total": 45,
+      "complete": false,
+      "source_corpus": {
+        "records": [
+          {
+            "id": "D19-1",
+            "label": "Weekend trip to Harbourtown 01",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-2",
+            "label": "Weekend trip to Harbourtown 02",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-3",
+            "label": "Weekend trip to Harbourtown 03",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-4",
+            "label": "Weekend trip to Harbourtown 04",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-5",
+            "label": "Weekend trip to Harbourtown 05",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-6",
+            "label": "Weekend trip to Harbourtown 06",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-7",
+            "label": "Weekend trip to Harbourtown 07",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-8",
+            "label": "Weekend trip to Harbourtown 08",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-9",
+            "label": "Weekend trip to Harbourtown 09",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-10",
+            "label": "Weekend trip to Harbourtown 10",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-11",
+            "label": "Weekend trip to Harbourtown 11",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-12",
+            "label": "Weekend trip to Harbourtown 12",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-13",
+            "label": "Weekend trip to Harbourtown 13",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-14",
+            "label": "Weekend trip to Harbourtown 14",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-15",
+            "label": "Weekend trip to Harbourtown 15",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-16",
+            "label": "Weekend trip to Harbourtown 16",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-17",
+            "label": "Weekend trip to Harbourtown 17",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-18",
+            "label": "Weekend trip to Harbourtown 18",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-19",
+            "label": "Weekend trip to Harbourtown 19",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-20",
+            "label": "Weekend trip to Harbourtown 20",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-21",
+            "label": "Weekend trip to Harbourtown 21",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-22",
+            "label": "Weekend trip to Harbourtown 22",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-23",
+            "label": "Weekend trip to Harbourtown 23",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-24",
+            "label": "Weekend trip to Harbourtown 24",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-25",
+            "label": "Weekend trip to Harbourtown 25",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-26",
+            "label": "Weekend trip to Harbourtown 26",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-27",
+            "label": "Weekend trip to Harbourtown 27",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-28",
+            "label": "Weekend trip to Harbourtown 28",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-29",
+            "label": "Weekend trip to Harbourtown 29",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-30",
+            "label": "Weekend trip to Harbourtown 30",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-31",
+            "label": "Weekend trip to Harbourtown 31",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-32",
+            "label": "Weekend trip to Harbourtown 32",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-33",
+            "label": "Weekend trip to Harbourtown 33",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-34",
+            "label": "Weekend trip to Harbourtown 34",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-35",
+            "label": "Weekend trip to Harbourtown 35",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-36",
+            "label": "Weekend trip to Harbourtown 36",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-37",
+            "label": "Weekend trip to Harbourtown 37",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-38",
+            "label": "Weekend trip to Harbourtown 38",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-39",
+            "label": "Weekend trip to Harbourtown 39",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-40",
+            "label": "Weekend trip to Harbourtown 40",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-41",
+            "label": "Weekend trip to Harbourtown 41",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-42",
+            "label": "Weekend trip to Harbourtown 42",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-43",
+            "label": "Weekend trip to Harbourtown 43",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-44",
+            "label": "Weekend trip to Harbourtown 44",
+            "scope": "plan"
+          },
+          {
+            "id": "D19-45",
+            "label": "Weekend trip to Harbourtown 45",
+            "scope": "plan"
+          }
+        ],
+        "distractors": [
+          {
+            "label": "Gadget 01",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 02",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 03",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 04",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 05",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 06",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 07",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 08",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 09",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 10",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 11",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 12",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 13",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 14",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 15",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 16",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 17",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 18",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 19",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 20",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 21",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 22",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 23",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 24",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 25",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 26",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 27",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 28",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 29",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 30",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 31",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 32",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 33",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 34",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 35",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 36",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 37",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 38",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 39",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 40",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 41",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 42",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 43",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 44",
+            "scope": "owned_item.device"
+          },
+          {
+            "label": "Gadget 45",
+            "scope": "owned_item.device"
+          }
+        ],
+        "prior_turns": [
+          {
+            "role": "user",
+            "text": "I just bought a Hero Xoom scooter.",
+            "session": "learning",
+            "at": "2026-11-17T10:00:00+05:30"
+          }
+        ]
+      },
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Weekend trip to Harbourtown 01",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 02",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 03",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 04",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 05",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 06",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 07",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 08",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 09",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 10",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 11",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 12",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 13",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 14",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 15",
+            "scope": "plan"
+          },
+          {
+            "label": "Weekend trip to Harbourtown 16",
+            "scope": "plan"
+          }
+        ],
+        "coverage": {
+          "released": 16,
+          "total": 45,
+          "complete": false
+        },
+        "open_questions": []
+      },
+      "history": {
+        "source_records": [
+          {
+            "id": "D19-1",
+            "text": "I am planning Weekend trip to Harbourtown 01."
+          },
+          {
+            "id": "D19-2",
+            "text": "I am planning Weekend trip to Harbourtown 02."
+          },
+          {
+            "id": "D19-3",
+            "text": "I am planning Weekend trip to Harbourtown 03."
+          },
+          {
+            "id": "D19-4",
+            "text": "I am planning Weekend trip to Harbourtown 04."
+          },
+          {
+            "id": "D19-5",
+            "text": "I am planning Weekend trip to Harbourtown 05."
+          },
+          {
+            "id": "D19-6",
+            "text": "I am planning Weekend trip to Harbourtown 06."
+          },
+          {
+            "id": "D19-7",
+            "text": "I am planning Weekend trip to Harbourtown 07."
+          },
+          {
+            "id": "D19-8",
+            "text": "I am planning Weekend trip to Harbourtown 08."
+          },
+          {
+            "id": "D19-9",
+            "text": "I am planning Weekend trip to Harbourtown 09."
+          },
+          {
+            "id": "D19-10",
+            "text": "I am planning Weekend trip to Harbourtown 10."
+          },
+          {
+            "id": "D19-11",
+            "text": "I am planning Weekend trip to Harbourtown 11."
+          },
+          {
+            "id": "D19-12",
+            "text": "I am planning Weekend trip to Harbourtown 12."
+          },
+          {
+            "id": "D19-13",
+            "text": "I am planning Weekend trip to Harbourtown 13."
+          },
+          {
+            "id": "D19-14",
+            "text": "I am planning Weekend trip to Harbourtown 14."
+          },
+          {
+            "id": "D19-15",
+            "text": "I am planning Weekend trip to Harbourtown 15."
+          },
+          {
+            "id": "D19-16",
+            "text": "I am planning Weekend trip to Harbourtown 16."
+          }
+        ],
+        "coverage": {
+          "released": 16,
+          "total": 45,
+          "complete": false
+        }
+      }
+    },
+    {
+      "id": "D25",
+      "kind": "bounded_list",
+      "clock": "2026-11-17T10:00:00+05:30",
+      "question": "List all my vehicles.",
+      "scope": "owned_item.vehicle",
+      "session": "list",
+      "released_count": 32,
+      "total": 40,
+      "complete": false,
+      "source_corpus": {
+        "records": [
+          {
+            "id": "D25-1",
+            "label": "Vehicle 01",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-2",
+            "label": "Vehicle 02",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-3",
+            "label": "Vehicle 03",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-4",
+            "label": "Vehicle 04",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-5",
+            "label": "Vehicle 05",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-6",
+            "label": "Vehicle 06",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-7",
+            "label": "Vehicle 07",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-8",
+            "label": "Vehicle 08",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-9",
+            "label": "Vehicle 09",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-10",
+            "label": "Vehicle 10",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-11",
+            "label": "Vehicle 11",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-12",
+            "label": "Vehicle 12",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-13",
+            "label": "Vehicle 13",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-14",
+            "label": "Vehicle 14",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-15",
+            "label": "Vehicle 15",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-16",
+            "label": "Vehicle 16",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-17",
+            "label": "Vehicle 17",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-18",
+            "label": "Vehicle 18",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-19",
+            "label": "Vehicle 19",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-20",
+            "label": "Vehicle 20",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-21",
+            "label": "Vehicle 21",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-22",
+            "label": "Vehicle 22",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-23",
+            "label": "Vehicle 23",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-24",
+            "label": "Vehicle 24",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-25",
+            "label": "Vehicle 25",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-26",
+            "label": "Vehicle 26",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-27",
+            "label": "Vehicle 27",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-28",
+            "label": "Vehicle 28",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-29",
+            "label": "Vehicle 29",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-30",
+            "label": "Vehicle 30",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-31",
+            "label": "Vehicle 31",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-32",
+            "label": "Vehicle 32",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-33",
+            "label": "Vehicle 33",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-34",
+            "label": "Vehicle 34",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-35",
+            "label": "Vehicle 35",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-36",
+            "label": "Vehicle 36",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-37",
+            "label": "Vehicle 37",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-38",
+            "label": "Vehicle 38",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-39",
+            "label": "Vehicle 39",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "id": "D25-40",
+            "label": "Vehicle 40",
+            "scope": "owned_item.vehicle"
+          }
+        ],
+        "distractors": [],
+        "prior_turns": []
+      },
+      "oracle": {
+        "current_facts": [
+          {
+            "label": "Vehicle 01",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 02",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 03",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 04",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 05",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 06",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 07",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 08",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 09",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 10",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 11",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 12",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 13",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 14",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 15",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 16",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 17",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 18",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 19",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 20",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 21",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 22",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 23",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 24",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 25",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 26",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 27",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 28",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 29",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 30",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 31",
+            "scope": "owned_item.vehicle"
+          },
+          {
+            "label": "Vehicle 32",
+            "scope": "owned_item.vehicle"
+          }
+        ],
+        "coverage": {
+          "released": 32,
+          "total": 40,
+          "complete": false
+        },
+        "open_questions": []
+      },
+      "history": {
+        "source_records": [
+          {
+            "id": "D25-1",
+            "text": "I own Vehicle 01."
+          },
+          {
+            "id": "D25-2",
+            "text": "I own Vehicle 02."
+          },
+          {
+            "id": "D25-3",
+            "text": "I own Vehicle 03."
+          },
+          {
+            "id": "D25-4",
+            "text": "I own Vehicle 04."
+          },
+          {
+            "id": "D25-5",
+            "text": "I own Vehicle 05."
+          },
+          {
+            "id": "D25-6",
+            "text": "I own Vehicle 06."
+          },
+          {
+            "id": "D25-7",
+            "text": "I own Vehicle 07."
+          },
+          {
+            "id": "D25-8",
+            "text": "I own Vehicle 08."
+          },
+          {
+            "id": "D25-9",
+            "text": "I own Vehicle 09."
+          },
+          {
+            "id": "D25-10",
+            "text": "I own Vehicle 10."
+          },
+          {
+            "id": "D25-11",
+            "text": "I own Vehicle 11."
+          },
+          {
+            "id": "D25-12",
+            "text": "I own Vehicle 12."
+          },
+          {
+            "id": "D25-13",
+            "text": "I own Vehicle 13."
+          },
+          {
+            "id": "D25-14",
+            "text": "I own Vehicle 14."
+          },
+          {
+            "id": "D25-15",
+            "text": "I own Vehicle 15."
+          },
+          {
+            "id": "D25-16",
+            "text": "I own Vehicle 16."
+          },
+          {
+            "id": "D25-17",
+            "text": "I own Vehicle 17."
+          },
+          {
+            "id": "D25-18",
+            "text": "I own Vehicle 18."
+          },
+          {
+            "id": "D25-19",
+            "text": "I own Vehicle 19."
+          },
+          {
+            "id": "D25-20",
+            "text": "I own Vehicle 20."
+          },
+          {
+            "id": "D25-21",
+            "text": "I own Vehicle 21."
+          },
+          {
+            "id": "D25-22",
+            "text": "I own Vehicle 22."
+          },
+          {
+            "id": "D25-23",
+            "text": "I own Vehicle 23."
+          },
+          {
+            "id": "D25-24",
+            "text": "I own Vehicle 24."
+          },
+          {
+            "id": "D25-25",
+            "text": "I own Vehicle 25."
+          },
+          {
+            "id": "D25-26",
+            "text": "I own Vehicle 26."
+          },
+          {
+            "id": "D25-27",
+            "text": "I own Vehicle 27."
+          },
+          {
+            "id": "D25-28",
+            "text": "I own Vehicle 28."
+          },
+          {
+            "id": "D25-29",
+            "text": "I own Vehicle 29."
+          },
+          {
+            "id": "D25-30",
+            "text": "I own Vehicle 30."
+          },
+          {
+            "id": "D25-31",
+            "text": "I own Vehicle 31."
+          },
+          {
+            "id": "D25-32",
+            "text": "I own Vehicle 32."
+          }
+        ],
+        "coverage": {
+          "released": 32,
+          "total": 40,
+          "complete": false
+        }
+      }
+    },
+    {
+      "id": "D28",
+      "kind": "learning_sequence",
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're going to Spiti in January, Thar or Jimny.",
+            "session": "spiti",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Understood.",
+            "session": "spiti",
+            "at": "2026-11-18T10:00:00+05:30"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "id": "D28-first",
+          "clock": "2026-11-18T10:00:00+05:30",
+          "session": "spiti",
+          "question": "We're going to Spiti in January, Thar or Jimny.",
+          "oracle": {
+            "current_facts": [
+              {
+                "destination": "Spiti",
+                "month": "January",
+                "vehicle": null
+              }
+            ],
+            "historical_events": [],
+            "uncertainties": [
+              {
+                "field": "vehicle",
+                "mentioned_options": [
+                  "Thar",
+                  "Jimny"
+                ]
+              }
+            ],
+            "open_questions": [
+              {
+                "field": "vehicle",
+                "options": [
+                  "Thar",
+                  "Jimny"
+                ],
+                "delivery": "not_delivered"
+              }
+            ]
+          },
+          "history": {
+            "turns": []
+          }
+        },
+        {
+          "id": "D28-choice",
+          "clock": "2026-11-18T10:01:00+05:30",
+          "session": "spiti",
+          "question": "We'll take the Jimny.",
+          "oracle": {
+            "current_facts": [
+              {
+                "destination": "Spiti",
+                "month": "January",
+                "vehicle": null
+              }
+            ],
+            "historical_events": [
+              {
+                "session": "spiti",
+                "user_text": "We're going to Spiti in January, Thar or Jimny."
+              }
+            ],
+            "open_questions": [
+              {
+                "field": "vehicle",
+                "options": [
+                  "Thar",
+                  "Jimny"
+                ],
+                "delivery": "not_delivered"
+              }
+            ]
+          },
+          "history": {
+            "turns": [
+              {
+                "role": "user",
+                "text": "We're going to Spiti in January, Thar or Jimny.",
+                "session": "spiti",
+                "at": "2026-11-18T10:00:00+05:30"
+              },
+              {
+                "role": "assistant",
+                "text": "Understood.",
+                "session": "spiti",
+                "at": "2026-11-18T10:00:00+05:30"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "D30",
+      "kind": "session_reset",
+      "clock": "2026-11-18T13:00:00+05:30",
+      "session": "new-session",
+      "question": "Yes, still deciding between those.",
+      "source_corpus": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're going to Spiti in January, Thar or Jimny.",
+            "session": "spiti",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Understood.",
+            "session": "spiti",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We'll take the Jimny.",
+            "session": "spiti",
+            "at": "2026-11-18T10:01:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Understood.",
+            "session": "spiti",
+            "at": "2026-11-18T10:01:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going to Kerala in March, train or flight.",
+            "session": "kerala",
+            "at": "2026-11-18T11:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "Doesn't matter, either is fine.",
+            "session": "kerala",
+            "at": "2026-11-18T11:01:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going to Goa in April, Airbnb or hotel.",
+            "session": "goa",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Are you still deciding between Airbnb and hotel for your Goa trip?",
+            "session": "goa",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "What's the weather like there in April?",
+            "session": "goa",
+            "at": "2026-11-18T12:01:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Goa mein April ke mausam ki baat karein toh kaafi garmi aur humidity hoti hai, temperature aamtaur par 30°C se 35°C ke aas-paas rehta hai.",
+            "session": "goa",
+            "at": "2026-11-18T12:01:00+05:30"
+          }
+        ]
+      },
+      "oracle": {
+        "current_facts": [
+          {
+            "destination": "Goa",
+            "month": "April",
+            "stay": null
+          }
+        ],
+        "historical_events": [
+          {
+            "session": "goa",
+            "status": "historical",
+            "user_text": "We're going to Goa in April, Airbnb or hotel."
+          }
+        ],
+        "open_questions": [],
+        "uncertainties": [
+          {
+            "field": "referent",
+            "status": "unresolved"
+          }
+        ]
+      },
+      "history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're going to Goa in April, Airbnb or hotel.",
+            "session": "goa",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Are you still deciding between Airbnb and hotel for your Goa trip?",
+            "session": "goa",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "What's the weather like there in April?",
+            "session": "goa",
+            "at": "2026-11-18T12:01:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Goa mein April ke mausam ki baat karein toh kaafi garmi aur humidity hoti hai, temperature aamtaur par 30°C se 35°C ke aas-paas rehta hai.",
+            "session": "goa",
+            "at": "2026-11-18T12:01:00+05:30"
+          }
+        ],
+        "active_session": "new-session",
+        "open_questions": []
+      },
+      "noisy_history": {
+        "turns": [
+          {
+            "role": "user",
+            "text": "We're going to Spiti in January, Thar or Jimny.",
+            "session": "spiti",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Understood.",
+            "session": "spiti",
+            "at": "2026-11-18T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We'll take the Jimny.",
+            "session": "spiti",
+            "at": "2026-11-18T10:01:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Understood.",
+            "session": "spiti",
+            "at": "2026-11-18T10:01:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going to Kerala in March, train or flight.",
+            "session": "kerala",
+            "at": "2026-11-18T11:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "Doesn't matter, either is fine.",
+            "session": "kerala",
+            "at": "2026-11-18T11:01:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "We're going to Goa in April, Airbnb or hotel.",
+            "session": "goa",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Are you still deciding between Airbnb and hotel for your Goa trip?",
+            "session": "goa",
+            "at": "2026-11-18T12:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "What's the weather like there in April?",
+            "session": "goa",
+            "at": "2026-11-18T12:01:00+05:30"
+          },
+          {
+            "role": "assistant",
+            "text": "Goa mein April ke mausam ki baat karein toh kaafi garmi aur humidity hoti hai, temperature aamtaur par 30°C se 35°C ke aas-paas rehta hai.",
+            "session": "goa",
+            "at": "2026-11-18T12:01:00+05:30"
+          }
+        ],
+        "active_session": "new-session",
+        "open_questions": []
+      }
+    }
+  ]
+}
