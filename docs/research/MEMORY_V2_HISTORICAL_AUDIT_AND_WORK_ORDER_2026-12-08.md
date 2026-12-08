@@ -1,5 +1,7 @@
 # Memory Intelligence V2 — Historical failure audit and integrated implementation work order
 
+> **PAUSED — owner decision, 9 December 2026.** Read [the pause and preservation record](../MEMORY_INTELLIGENCE_PAUSE_2026-12-09.md). This material is historical and non-executable while paused. Do not resume any implementation, experiment, test, CI, provider call or old continuation instruction unless the owner explicitly reopens the memory workstream. No completion or promotion is implied.
+
 Date: 2026-12-08 IST. Status: researched implementation proposal, not a qualified product or an authorization to widen privacy, cost, model, database or release scope. This is the detailed execution appendix to [the existing V2 charter](../MEMORY_INTELLIGENCE_V2.md), not another independent architecture or benchmark workstream. Section 0.1 (delivery-first execution), section 3.D (research constraints), canonical product, policy and frozen acceptance requirements still govern. No production code or provider calls in this audit.
 
 ## 1. Scope, provenance and limitations

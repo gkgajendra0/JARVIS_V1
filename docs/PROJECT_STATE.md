@@ -1,5 +1,7 @@
 # JARVIS V1 Project State
 
+**Owner priority update — 9 December 2026 (isolated V2 branch):** CAP-053 remains PARTIAL; memory-intelligence V2 implementation and qualification are PAUSED / DEFERRED. No integrated V2 candidate has passed. This pause does not modify accepted main/runtime status or invalidate bounded historical acceptance. [Pause record](MEMORY_INTELLIGENCE_PAUSE_2026-12-09.md) and [Current Plan](CURRENT_PLAN.md) override older next-task instructions; all earlier dated records below are retained as evidence. No new model calls, tests or promotion authorized.
+
 **Active branch implementation update — 31 October 2026:** controlled-text project
 conversation memory is implemented on draft PR #303; normal voice remains unchanged.
 Reviewed runtime `6fe868455478345c53c78692e50fabe596550497` passed Code Quality

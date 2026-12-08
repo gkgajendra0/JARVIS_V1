@@ -1,5 +1,7 @@
 # Memory Intelligence Lab
 
+> **PAUSED — owner decision, 9 December 2026.** Read [the pause and preservation record](../../docs/MEMORY_INTELLIGENCE_PAUSE_2026-12-09.md). This material is historical and non-executable while paused. Do not resume any implementation, experiment, test, CI, provider call or old continuation instruction unless the owner explicitly reopens the memory workstream. No completion or promotion is implied.
+
 M1 isolated development. See [the V2 charter](../../docs/MEMORY_INTELLIGENCE_V2.md). No production memory database, profile, voice runtime, paid routing or held-out cases are used.
 
 ## Inputs and protocol

@@ -1,19 +1,12 @@
 # JARVIS — Memory Intelligence V2
 
-**Status:** Active isolated V2 implementation charter, 8 December 2026 (IST). Direction agreed in conversation: stop patching the current coordinator, validate specialized memory responsibilities, preserve successful work, and document before changing the Git baseline. The detailed experimental design and gates below are engineering proposals, not measured results or production approval.
+**Status: PAUSED / DEFERRED BY OWNER — 9 December 2026 (IST).** CAP-053 remains PARTIAL. No integrated V2 candidate is qualified. The [pause and preservation record](MEMORY_INTELLIGENCE_PAUSE_2026-12-09.md) is authoritative for this workstream. All milestones and continuation entries below are retained historical records, not executable instructions.
 
-**Scope:** CAP-053, personal and project memory. This document owns the V2 workstream sequence and continuation record, subordinate to `PRODUCT.md`, `AUTONOMOUS_SELF_MANAGEMENT_MASTER_PLAN.md`, `QUALITY_GATES.md`, and canonical product/state/authority contracts. It supersedes the old coordinator charter *as an active development direction on the V2 branch only*. The previous charter, release branches and acceptance evidence remain historical records. No production rollback, merge, deployment, live database migration, paid inference, held-out access, expanded permission or new production feature enablement is authorized.
+## 0. Read first in every new chat or coding session
 
-## 0. Read this first in every new chat or coding session
+Stop memory-intelligence development, research and experiments. There is no active next task. Do not request owner test commands, invoke CI or providers, change local/remote runtime, merge, deploy, reset, clean or delete anything to implement this pause. Resume only on the owner's explicit new instruction. Preserve all existing authority, policies, evidence and acceptance gates. The [complete pre-pause charter](https://github.com/gkgajendra0/JARVIS_V1/blob/c41ebc91b5e60fd9a82ad8e5f6e347c6d385658e/docs/MEMORY_INTELLIGENCE_V2.md) retains the former section 0 and next-chat prompt unchanged in Git.
 
-1. Read this entire file, `docs/CURRENT_PLAN.md`, the product/authority contracts above and the latest continuation entry. The document's actual Git branch/head matters more than any stale hash in chat.
-2. Verify the current local branch, HEAD, worktree, staged/unstaged changes, and relevant remote refs. Do not assume GitHub contains local-only commits. Never reset or clean a user's checkout to make it match a plan.
-3. State the active milestone, its exact exit criteria, what has already passed, and what evidence is missing. Continue the first open task, not a new architecture discussion.
-4. Read the specific existing source and historical research linked below before implementing. Do not recreate working mechanisms, repeat completed vendor surveys, invent a new memory store, or tune to individual test sentences.
-5. Update the continuation record and supporting evidence in the same Git commit as each completed milestone. Record failures and reversals as well as successes. Keep one active direction; older plans are references, not competing task lists.
-6. Escalate genuine owner decisions, budget changes, authentication/physical input, and promotion gates. Otherwise continue isolated implementation/verification without unnecessary confirmation requests. Never claim work, tests, CI or deployment occurred unless observed.
-
-**Next-chat prompt:** `Read docs/MEMORY_INTELLIGENCE_V2.md from the feat/memory-intelligence-v2 branch of gkgajendra0/JARVIS_V1, read the latest continuation entry and verify the exact local/remote state. Continue the first incomplete milestone under its defined scope and evidence requirements. Do not start a new architecture or repeat completed research. Update this document with the actual results and next task.` If the branch is not yet pushed, use the owner's local document/export instead; a remote link does not establish access to a local checkout.
+**Next-chat instruction:** Read the pause record and confirm memory V2 is parked. Do not continue a historical milestone. Follow the owner's newly stated priority only.
 
 ### 0.1. Delivery-first execution rule (owner feedback, 8 December 2026)
 
@@ -457,3 +450,7 @@ Reviewed primary research and vendor benchmark methodology, Google Live billing/
 ### 2026-12-08 — Historical audit and integrated work order
 
 Reopened previous architectural decisions and implementation evidence, exact preserved runtime owners, six owner-supplied evidence ZIPs and primary memory research/provider documentation. Enumerated 368 remote refs, inspected relevant historical sources; not a complete all-commit or local filesystem audit. Exact ancestry confirms f85fdf88 includes both R4 and R5, so no broad R5 remerge/rollback. Reconfirmed D28 empty candidate despite chosen and D30 unsupported current alternatives despite correct no-write. Found existing 2,000-read ceiling in paging contract as additional explicit scaling constraint. Recorded 10 failure-specific solutions, baseline/implementation/integration sequence, scope/budget/voice trade-offs and original completion gates in linked work order. Current-policy default remains; no unapproved archive or model switch; do not add extra mandatory inference or silently retry semantic errors. No code, CI, provider calls, held-out access or production changes. Next: reconcile exact local correction lineage once, then coherent candidate development under section 0.2, not another lab or research cycle.
+
+### 2026-12-09 — Owner pauses the memory-intelligence workstream
+
+Owner requested parking the work because no convincing solution has been delivered despite repeated research and development. See the [pause record](MEMORY_INTELLIGENCE_PAUSE_2026-12-09.md). All earlier continuation instructions are superseded while paused. M0/M1 and historical component evidence are retained; M2/M3 incomplete; M4–M7 not qualified. No implementation, experiment or owner action is requested. No code, tests, inference, CI, promotion, deletion or local changes.
