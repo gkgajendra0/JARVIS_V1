@@ -58,7 +58,13 @@ def steps(case):
 
 def has_evaluation_key(value):
     if isinstance(value, dict):
-        forbidden = {"source_corpus", "rubric", "checks", "expected_answer", "requirement"}
+        forbidden = {
+            "source_corpus",
+            "rubric",
+            "checks",
+            "expected_answer",
+            "requirement",
+        }
         return bool(forbidden & value.keys()) or any(
             has_evaluation_key(item) for item in value.values()
         )
@@ -99,7 +105,7 @@ def validate(manifest, rubric):
                 raise ValueError("Empty paraphrase")
             for variant in VARIANTS:
                 if not isinstance(step[variant], dict):
-                    raise ValueError("Invalid context")
+                    raise TypeError("Invalid context")
                 # Setup records and grading instructions must never be projected.
                 if has_evaluation_key(step[variant]):
                     raise ValueError("Evaluation data inside answer context")
@@ -159,9 +165,7 @@ def load():
 def project(step, variant, language):
     if variant not in VARIANTS or language not in LANGUAGES:
         raise ValueError("Unknown experimental arm")
-    question = (
-        step["question"] if language == "en" else step["paraphrases"][language]
-    )
+    question = step["question"] if language == "en" else step["paraphrases"][language]
     return {
         "clock": step["clock"],
         "active_session": step["session"],
@@ -193,23 +197,23 @@ def schedule(manifest, selected, language, variants=VARIANTS):
             for variant in order:
                 for step in steps(case):
                     payload = project(step, variant, language)
-                    jobs.append({
-                        "id": f"{step['id']}:{variant}:{language}:{trial}",
-                        "case": case["id"],
-                        "step": step["id"],
-                        "variant": variant,
-                        "language": language,
-                        "trial": trial,
-                        "input_sha256": digest(payload),
-                        "payload": payload,
-                    })
+                    jobs.append(
+                        {
+                            "id": f"{step['id']}:{variant}:{language}:{trial}",
+                            "case": case["id"],
+                            "step": step["id"],
+                            "variant": variant,
+                            "language": language,
+                            "trial": trial,
+                            "input_sha256": digest(payload),
+                            "payload": payload,
+                        }
+                    )
     return jobs
 
 
 def git(*args):
-    return subprocess.check_output(
-        ["git", "-C", str(REPO), *args], text=True
-    ).strip()
+    return subprocess.check_output(["git", "-C", str(REPO), *args], text=True).strip()
 
 
 def exact_source(expected):
@@ -260,8 +264,8 @@ async def run_jobs(jobs, client, response_model, out, spacing=SPACING):
                 usage_observed=result.usage_observed,
                 provider_latency_ms=result.latency_ms,
             )
-        except Exception as exc:
-            # Do not log provider error strings that could contain credentials.
+        except Exception as exc:  # noqa: BLE001
+            # Boundary: record any failed call and stop, without leaking credentials.
             row.update(status="provider_or_output_error", error_type=type(exc).__name__)
         except BaseException as exc:
             row.update(status="interrupted", error_type=type(exc).__name__)
@@ -277,13 +281,9 @@ async def run_jobs(jobs, client, response_model, out, spacing=SPACING):
 
 def review_template(jobs, rubric, events=()):
     answers = {
-        row["id"]: row["answer_sha256"]
-        for row in events
-        if row["status"] == "answered"
+        row["id"]: row["answer_sha256"] for row in events if row["status"] == "answered"
     }
-    checks = {
-        c["id"]: c["checks"] for c in rubric["cases"]
-    }
+    checks = {c["id"]: c["checks"] for c in rubric["cases"]}
     return [
         {
             "id": job["id"],
@@ -318,7 +318,8 @@ def summarize(plan, events, reviews, rubric):
         elif (
             row["id"] not in started
             or row["id"] in final
-            or row["status"] not in {"answered", "provider_or_output_error", "interrupted"}
+            or row["status"]
+            not in {"answered", "provider_or_output_error", "interrupted"}
         ):
             raise ValueError("Invalid final event")
         else:
@@ -329,9 +330,7 @@ def summarize(plan, events, reviews, rubric):
             ):
                 raise ValueError("Missing or changed answer")
             final[row["id"]] = row
-    templates = {
-        row["id"]: row for row in review_template(jobs, rubric, events)
-    }
+    templates = {row["id"]: row for row in review_template(jobs, rubric, events)}
     reviewed = {}
     for row in reviews:
         key = row["id"]
@@ -353,7 +352,9 @@ def summarize(plan, events, reviews, rubric):
             if check["status"] != "review" and (
                 template["answer_sha256"] is None or not check["evidence"].strip()
             ):
-                raise ValueError("A verdict requires an actual answer and written evidence")
+                raise ValueError(
+                    "A verdict requires an actual answer and written evidence"
+                )
         reviewed[key] = row
     counts = {}
     detail = []
@@ -368,18 +369,22 @@ def summarize(plan, events, reviews, rubric):
             values = {
                 check["status"] for check in reviewed.get(key, templates[key])["checks"]
             }
-            status = "fail" if "fail" in values else (
-                "pass" if values == {"pass"} else "review"
+            status = (
+                "fail"
+                if "fail" in values
+                else ("pass" if values == {"pass"} else "review")
             )
         bucket = counts.setdefault(job["variant"], {})
         bucket[status] = bucket.get(status, 0) + 1
-        detail.append({
-            "id": key,
-            "status": status,
-            "usage": row.get("usage") if row else None,
-            "usage_observed": row.get("usage_observed", False) if row else False,
-            "elapsed_ms": row.get("elapsed_ms") if row else None,
-        })
+        detail.append(
+            {
+                "id": key,
+                "status": status,
+                "usage": row.get("usage") if row else None,
+                "usage_observed": row.get("usage_observed", False) if row else False,
+                "elapsed_ms": row.get("elapsed_ms") if row else None,
+            }
+        )
     return {
         "answer_only": True,
         "learning_and_release": "untested",
@@ -419,10 +424,7 @@ def read_events(out):
     path = out / "events.jsonl"
     if not path.exists():
         return []
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-    ]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 def verify_plan(plan, manifest, rubric):
@@ -432,7 +434,8 @@ def verify_plan(plan, manifest, rubric):
         or plan["rubric_sha256"] != digest(rubric)
         or plan["prompt_sha256"] != digest(PROMPT)
         or plan["system_prompt"] != PROMPT
-        or plan["jobs"] != schedule(
+        or plan["jobs"]
+        != schedule(
             manifest, tuple(plan["selected"]), plan["language"], tuple(plan["variants"])
         )
     ):
@@ -455,25 +458,28 @@ def main(argv=None):
         plan = read_json(args.out / "plan.json")
         verify_plan(plan, manifest, rubric)
         events = read_events(args.out)
-        result = summarize(
-            plan, events, read_json(args.out / "review.json"), rubric
-        )
+        result = summarize(plan, events, read_json(args.out / "review.json"), rubric)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     selected = tuple(args.case or SCREEN)
     variants = tuple(args.variant or VARIANTS)
     jobs = schedule(manifest, selected, args.language, variants)
     if args.mode == "preflight":
-        print(json.dumps({
-            "cases": len(manifest["cases"]),
-            "steps": sum(len(steps(case)) for case in manifest["cases"]),
-            "planned_calls": len(jobs),
-            "model": MODEL,
-            "manifest_sha256": digest(manifest),
-            "rubric_sha256": digest(rubric),
-            "prompt_sha256": digest(PROMPT),
-            "live_calls": 0,
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "cases": len(manifest["cases"]),
+                    "steps": sum(len(steps(case)) for case in manifest["cases"]),
+                    "planned_calls": len(jobs),
+                    "model": MODEL,
+                    "manifest_sha256": digest(manifest),
+                    "rubric_sha256": digest(rubric),
+                    "prompt_sha256": digest(PROMPT),
+                    "live_calls": 0,
+                },
+                indent=2,
+            )
+        )
         return 0
     if args.out is None or not args.expected_commit:
         parser.error("run-free requires --out and --expected-commit")
@@ -506,14 +512,12 @@ def main(argv=None):
     write_json(out / "review.json", review_template(jobs, rubric))
     try:
         complete = asyncio.run(run_free(jobs, out))
-    except Exception as exc:
-        # Preserve a setup/cleanup failure without exposing secrets in logs.
+    except Exception as exc:  # noqa: BLE001
+        # Boundary: preserve setup/cleanup failure without exposing secrets.
         write_json(out / "run-error.json", {"error_type": type(exc).__name__})
         complete = False
     finally:
-        write_json(
-            out / "review.json", review_template(jobs, rubric, read_events(out))
-        )
+        write_json(out / "review.json", review_template(jobs, rubric, read_events(out)))
     return 0 if complete else 1
 
 

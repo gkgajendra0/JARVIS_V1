@@ -31,7 +31,9 @@ class LabTests(unittest.TestCase):
         step = self.manifest["cases"][0]
         a = lab.project(step, "oracle", "en")
         b = lab.project(step, "oracle", "hi")
-        self.assertNotEqual(a.pop("latest_owner_utterance"), b.pop("latest_owner_utterance"))
+        self.assertNotEqual(
+            a.pop("latest_owner_utterance"), b.pop("latest_owner_utterance")
+        )
         self.assertEqual(a, b)
 
     def test_unreleased_record_refused(self):
@@ -131,18 +133,22 @@ class LabTests(unittest.TestCase):
         client = Client()
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
-            self.assertFalse(asyncio.run(lab.run_jobs(jobs, client, None, out, spacing=0)))
+            self.assertFalse(
+                asyncio.run(lab.run_jobs(jobs, client, None, out, spacing=0))
+            )
             raw = (out / "events.jsonl").read_text(encoding="utf-8")
             events = [json.loads(line) for line in raw.splitlines()]
             self.assertEqual(client.count, 2)
-            self.assertEqual([row["status"] for row in events], [
-                "started", "answered", "started", "provider_or_output_error"
-            ])
+            self.assertEqual(
+                [row["status"] for row in events],
+                ["started", "answered", "started", "provider_or_output_error"],
+            )
             self.assertNotIn("fake secret", raw)
             result = lab.summarize({"jobs": jobs}, events, [], self.rubric)
-            self.assertEqual(result["counts"]["oracle"], {
-                "review": 1, "provider_or_output_error": 1, "untested": 1
-            })
+            self.assertEqual(
+                result["counts"]["oracle"],
+                {"review": 1, "provider_or_output_error": 1, "untested": 1},
+            )
 
 
 if __name__ == "__main__":
