@@ -108,6 +108,126 @@ Use Gemini for language, reasoning, tone and natural delivery. Evaluate eliminat
 
 For mandatory questions, separate prepared from actually delivered; use existing question lifecycle and protected voice. Prototype bounded application-managed question scheduling/follow-up; verify delivery and exactly-once semantics, interruption, language and naturalness. Explicit grounded choice may be reconciled from eligible recent context even if delivery was missed, only under unique correct target/slot/revision and normal consent/policy. Ambiguous yes/no/dismissal still requires a delivered antecedent; don't revive stale or unrelated questions. No sentence-specific or fixture-specific production rules.
 
+### D. Research-backed implementation constraints (8 December 2026)
+
+This section narrows the existing architecture rather than opening a new research
+workstream. The retained source policy and existing authority contracts take
+precedence over broader aspirations in section A. No expanded retention, budget,
+model switch, or production approval is implied.
+
+**External evidence and limitations.**
+- LongMemEval (https://arxiv.org/abs/2410.10813) and LoCoMo
+  (https://aclanthology.org/2024.acl-long.747/) establish distinct recall,
+  cross-session, temporal, knowledge-update and abstention failures. Long
+  context alone is not a reliability solution.
+- Redis AI Research (June 2026,
+  https://redis.github.io/redis-ai-research-public/longmemeval-agent-memory/):
+  on 500 LongMemEval questions, their raw-excerpt plus extracted-memory system
+  reported 86.1% task-averaged accuracy against 71.2% for extraction alone.
+  gpt-4o answer/judge; vendor study, different data/model/permissions, not a
+  JARVIS target or proof of a raw archive's superiority in every task.
+- Mem0 (https://arxiv.org/abs/2504.19413), Zep
+  (https://arxiv.org/abs/2501.13956), and Hindsight
+  (https://arxiv.org/abs/2512.12818) support selective retrieval, temporal
+  currentness and source-linked consolidation as engineering patterns.
+  Reported vendor scores and costs are not directly comparable; do not
+  install a competing memory backend or add a graph database on this basis.
+- Letta sleep-time compute (https://www.letta.com/blog/sleep-time-compute/)
+  supports asynchronous processing and warns that frequency increases token
+  use; its reported compute gains on reasoning tasks do not establish
+  personal-memory capture accuracy or lower total JARVIS tokens.
+- Google Live API best practices
+  (https://ai.google.dev/gemini-api/docs/live-api/best-practices, pricing and
+  billing) documents per-turn reprocessing of the retained context, including
+  audio, and context-window compression. Budget actual native voice usage
+  separately from stateless TextDriver; do not assume cache savings or change
+  native audio behavior without evidence.
+
+**Critical constraint discovered by rereading the owner-approved policy.**
+`docs/policy/personal-memory-evidence-retention.md` permits only minimum
+supporting quotes for admitted standard-sensitivity personal facts, maximum
+500 characters per fact, no whole turns, rejected/unadmitted quotes, or old
+conversation backfill. The preserved coordinator's `AcceptedLearningSource`
+holds at most four recent owner turns, up to 8,000 UTF-8 bytes; learning
+inference timeout 25 seconds and processing budget 28 seconds within the
+existing 30-second source lease (`learning_limits.py`). The runtime separately
+extracts, resolves and waits for reply settlement before write. A generic
+long-running batch replay of personal conversations is therefore not permitted
+or supported. Do not read diagnostic logs as memory or introduce a shadow
+transcript store, embeddings of unretained text, or a delayed job that bypasses
+source expiry. Existing authorized project-source capture is a separate domain.
+
+Under the current policy, improve learning while the accepted source is still
+valid; consolidate already-admitted facts and permitted source excerpts after
+that only through existing authorized read/write paths. A fact that was never
+admitted and whose source has expired cannot reliably be recovered later.
+Preserve this limitation explicitly; no claim of lossless personal memory.
+Any future broader consented archive or change to lease/retention requires
+separate explicit owner approval and corresponding deletion/security contract,
+not implementation convenience.
+
+**Bounded candidate design and cost controls.**
+1. Keep one native conversational Gemini agent. Use its current working
+   conversation and existing protected retrieval interface; no serial semantic
+   classifier on every turn. Inject compact current records and relevant
+   already-authorized excerpts, label earlier versions as history, include
+   date precision, active question identity/eligibility and honest coverage.
+   Existing list limits remain. Do not repeatedly inject the same packet
+   without checking current session/request and revision; invalidate on
+   change/forget/revoke. Never mistake an unresolved read for absence.
+2. Keep the existing asynchronous learner, source admission, extractor,
+   policy, bounded catalog, resolver, reconciler, settlement and atomic
+   commit. Improve the existing proposal so a choice includes a grounded
+   value and its supporting current source, not an answer code alone.
+   Supply compact relevant admitted context when justified by the current
+   request. Use existing canonical identities/slot values and local matching
+   only where unambiguous and validated; ambiguous targets retain model
+   resolution or abstain. No unrestricted model-directed mutations.
+3. A specifically incomplete/contradictory proposal may get at most one
+   bounded targeted repair inference, only within existing source/currentness,
+   authorization, retry, processing and token budgets. No repeated calls to
+   make a wrong answer pass. If evidence or budget is insufficient, leave
+   undecided and preserve the actual outcome. Bare yes/dismissal requires
+   eligible completed active question; explicit choices still need unique
+   target and current owner evidence. Never silently relax receipt, source,
+   speaker, project or forget protections.
+4. Consolidation is incremental and optional, not another mandatory
+   inference pass: act on changed admitted records and their lawful
+   evidence only; deduplicate by source/target/revision and skip no-change
+   work. Keep any derived view rebuildable and invalidatable; use no new
+   persistence until existing authority and deletion coverage are proven.
+   Do not batch across expired source leases or let asynchronous processing
+   delay the primary response. If additional durable synthesis cannot be
+   authorized under the current contract, omit it rather than claim it works.
+5. Measure all model calls, input/output/cached and audio tokens where
+   reported, including extraction, resolution, repair, consolidation,
+   tool continuations and retries. Failed or missing usage is unknown, not
+   zero. Same transcript, model/lane, workload and permissions against the
+   existing baseline; separate cost per accepted turn and per correct
+   completed task. Initial engineering target is no increase in total
+   observed memory-path tokens for matched workloads unless an accuracy
+   improvement justifies an explicit owner-approved tradeoff. No arbitrary
+   claimed percentage saving. Enforce existing bounds, finite call/attempt
+   caps and configurable cumulative token/cost ceilings before admission;
+   disable optional work on exhausted budget, do not silently use paid
+   credentials. Native warm first-audio p95 target remains 3s; verify provider
+   context compression settings and actual token growth on the installed
+   supported model before changing them. A text completion is not a voice
+   latency measurement.
+
+**Delivery and failure handling.** Continue section 0.1: one coherent candidate,
+not more isolated vendor/semantic diagnostics. First integrate authorized
+compact retrieval and question lifecycle into the preserved reviewed runtime,
+then fix incomplete learning proposals and add only the bounded consolidation
+that the policy permits. Batch regressions for the actual historical D failures,
+multilingual natural dialogue, correction/retraction, stale evidence, budget
+exhaustion, provider failures, restart and forgetting. Preserve frozen D/H
+requirements and M7 gates. When a result fails, locate capture versus
+retrieval versus reasoning versus delivery versus commit from the same evidence,
+fix that component and run consolidated qualification, not a new architecture
+by default. All of these are implementation decisions/constraints, not measured
+production success. No new model calls or code qualification are claimed here.
+
 ## 4. Reuse / change map (inspection at `f85fdf88`; re-check against exact working baseline)
 
 | Source / owner | Action |
@@ -325,3 +445,7 @@ No unauthorized promotion, paid calls, or held-out access:
 ### 2026-12-08 — Owner rejects fragmented execution cadence
 
 Owner feedback: excessive back-and-forth without a working assistant. Added delivery-first execution rule in section 0.1. Preserve prior results and outstanding qualification requirements, but consolidate the remaining retrieval/learning/response-boundary implementation into one coherent candidate and batch owner-only verification. No new experiment or test command requested at this handoff. This commit changes process documentation only; no production improvement or additional validation is claimed.
+
+### 2026-12-08 — Final research constraints before integrated implementation
+
+Reviewed primary research and vendor benchmark methodology, Google Live billing/session guidance and the actual preserved learner source/limits, plus the owner-approved evidence-retention rule. Added section 3.D to make the retention conflict and total-token accounting explicit. Keep the existing policy; cannot recover discarded unadmitted sources after expiry, so target source-valid extraction/repair and consolidation of already-admitted evidence. Continue integrated development under section 0.1 rather than add a framework, agent or further exploratory loop. This commit is documentation only, no source code changes, no expanded retention, inference, CI or promotion. Remaining gaps are not declared solved.
