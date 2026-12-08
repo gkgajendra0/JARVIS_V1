@@ -66,3 +66,24 @@ unresolved alternatives serve as positive controls. Keep all original results.
 This is a single follow-up instruction experiment, not qualification or a
 production change. If the boundary still fails, stop prompt-only tuning and
 evaluate a bounded application-managed clarification path.
+
+## Application-managed response boundary (offline prototype)
+
+`response_boundary.py` separates semantic proposals from runtime-owned question
+eligibility. It is an isolated lab module, not a replacement board, memory writer
+or native voice implementation. `snapshot_from_board` targets the preserved
+coordinator's newer clarification receipts, not R4's dispatch-only board. Only
+the application may supply the binding, receipt snapshot and current offered
+notes. The caller must obtain live authority/currentness and actual dispatch/
+delivery state and prevent replay; this pure router does not establish them.
+The English rendering helper is only for lab checks. Ordinary and explicit
+requests delegate; the accuracy of that semantic routing is still unmeasured.
+
+Run all lab offline tests with the existing Python environment:
+
+```powershell
+& $python -m unittest discover -s tools/memory_intelligence_lab -p 'test_*.py' -v
+```
+
+No API call is needed to test this module. The interrupted session-boundary
+experiment is preserved; do not rerun the failed prompt arm.
