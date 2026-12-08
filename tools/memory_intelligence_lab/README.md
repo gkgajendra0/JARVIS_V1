@@ -143,3 +143,13 @@ helpers. Collect output with `-s` for D19/D25 coverage, raw payload sizes and
 local query time. This does not measure token usage or first-audio latency.
 No actual owner database or real OPA is exercised. Do not promote this
 prototype without the existing protected release path and qualification.
+
+## Named evidence representation probe
+
+`provenance_integration.py` uses the same preserved reference fixture and
+pytest invocation as packet_integration.py. It prints fictional matched
+structured, linked-source and combined packets for named D13/D15/D16-style
+questions. It also verifies stale/forgotten/ambiguous reads cannot produce
+new packets. Direct canonical seeds isolate retrieval from learning. This
+only compares already authorized minimal excerpts, not full archive
+search. Save the console results for independent assessment. No inference.
