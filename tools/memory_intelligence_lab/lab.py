@@ -543,9 +543,7 @@ async def run_free(jobs, out):
         max_output_tokens=MAX_OUTPUT_TOKENS,
     )
     try:
-        return await run_jobs(
-            jobs, client, LabAnswer, out, retry_decider=retry_details
-        )
+        return await run_jobs(jobs, client, LabAnswer, out, retry_decider=retry_details)
     finally:
         await client.aclose()
 

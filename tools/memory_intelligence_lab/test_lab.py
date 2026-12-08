@@ -323,12 +323,8 @@ class LabTests(unittest.TestCase):
         self.assertFalse(
             lab.retry_details(SyntheticError(500, False), 1, 90)["retry_allowed"]
         )
-        self.assertFalse(
-            lab.retry_details(SyntheticError(500), 3, 90)["retry_allowed"]
-        )
-        self.assertFalse(
-            lab.retry_details(SyntheticError(500), 1, 5)["retry_allowed"]
-        )
+        self.assertFalse(lab.retry_details(SyntheticError(500), 3, 90)["retry_allowed"])
+        self.assertFalse(lab.retry_details(SyntheticError(500), 1, 5)["retry_allowed"])
         self.assertFalse(
             lab.retry_details(RuntimeError("unknown"), 1, 90)["retry_allowed"]
         )
