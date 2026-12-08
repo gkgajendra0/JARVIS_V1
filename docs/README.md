@@ -1,5 +1,10 @@
 # JARVIS Documentation — Start Here
 
+**Active memory development direction — 8 December 2026:**
+
+Read [Memory Intelligence V2](MEMORY_INTELLIGENCE_V2.md) first. It owns the current CAP-053 isolated memory workstream, implementation milestones and continuation sequence. Older scoped plans below are retained as historical evidence, not competing active instructions. Preserve the product, security and frozen acceptance contracts. No production promotion is authorized.
+
+
 **Read first for the active memory workstream — 31 October 2026:** [Project conversations and personal memory](PROJECT_CONVERSATION_MEMORY.md) is the current scoped contract; its [build plan](superpowers/plans/2026-10-31-project-conversation-memory.md) owns tasks. Gemini plus existing local encrypted memory is selected. Earlier hosted/local-model/vendor alternatives are research, not competing build directions. The controlled text candidate is implemented; [acceptance and evidence](project-memory-acceptance.md) records the remaining actual-model/Windows/native gates.
 
 **Gemini Free/Paid candidate (23 October 2026):** existing routers and one

@@ -1,5 +1,10 @@
 # JARVIS — Current Execution Plan
 
+**Active memory development direction — 8 December 2026:**
+
+Read [Memory Intelligence V2](MEMORY_INTELLIGENCE_V2.md) first. It owns the current CAP-053 isolated memory workstream, implementation milestones and continuation sequence. Older scoped plans below are retained as historical evidence, not competing active instructions. Preserve the product, security and frozen acceptance contracts. No production promotion is authorized.
+
+
 Updated 31 October 2026 (Asia/Kolkata). This file owns the next task; accepted runtime evidence remains in [Project State](PROJECT_STATE.md).
 
 ## Active owner decision: project conversations with Gemini and local memory
