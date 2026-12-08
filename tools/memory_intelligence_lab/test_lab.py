@@ -329,6 +329,50 @@ class LabTests(unittest.TestCase):
             lab.retry_details(RuntimeError("unknown"), 1, 90)["retry_allowed"]
         )
 
+    def test_coverage_probe_matches_original_inputs(self):
+        selected, variants, prompt, jobs, cap = lab.experiment_spec(
+            self.manifest, "coverage-v2"
+        )
+        original = lab.schedule(self.manifest, selected, "en", variants)
+        self.assertEqual(jobs, [job for job in original if job["trial"] == 1])
+        self.assertEqual(len(jobs), 6)
+        self.assertEqual(cap, 9)
+        self.assertNotEqual(prompt, lab.PROMPT)
+        self.assertIn("state the released count and known total explicitly", prompt)
+
+    def test_decision_probe_keeps_original_prompt(self):
+        selected, variants, prompt, jobs, cap = lab.experiment_spec(
+            self.manifest, "decision-oracle"
+        )
+        self.assertEqual(selected, ("D28", "D30"))
+        self.assertEqual(variants, ("oracle",))
+        self.assertEqual(prompt, lab.PROMPT)
+        self.assertEqual(len(jobs), 9)
+        self.assertEqual(cap, 12)
+
+    def test_experiment_plan_refuses_prompt_substitution(self):
+        selected, variants, prompt, jobs, cap = lab.experiment_spec(
+            self.manifest, "coverage-v2"
+        )
+        plan = {
+            "experiment": "coverage-v2",
+            "model": lab.MODEL,
+            "selected": selected,
+            "variants": variants,
+            "language": "en",
+            "max_new_calls": cap,
+            "manifest_sha256": lab.digest(self.manifest),
+            "rubric_sha256": lab.digest(self.rubric),
+            "prompt_sha256": lab.digest(prompt),
+            "system_prompt": prompt,
+            "jobs": jobs,
+        }
+        lab.verify_plan(plan, self.manifest, self.rubric)
+        plan["system_prompt"] = lab.PROMPT
+        plan["prompt_sha256"] = lab.digest(lab.PROMPT)
+        with self.assertRaises(ValueError):
+            lab.verify_plan(plan, self.manifest, self.rubric)
+
 
 if __name__ == "__main__":
     unittest.main()

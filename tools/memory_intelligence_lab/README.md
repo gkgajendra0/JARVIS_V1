@@ -43,3 +43,13 @@ A single approved legacy checkpoint can be continued with `--resume-from $priorR
 ## Completion boundary
 
 M1 passed exact Windows offline verification at 5e2bc97f. M2 returned one answer and encountered intermittent provider errors; this continuation repair needs its own offline verification before live calls. No inference or production integration performed.
+
+## Focused M2 diagnostics after the first six responses
+
+The original screen remains frozen and incomplete. Do not repeat its six answered jobs.
+Two separately named diagnostics are available through `--experiment`:
+
+- `coverage-v2`: six matched D19/D25 trial-1 inputs, all three variants, one revised general coverage instruction only, at most nine API attempts. Compare against the original six responses; do not replace their grades. A single paired draw is screening, not qualification.
+- `decision-oracle`: original prompt, D28-first/D28-choice/D30 oracle packets, three independent trials per step (nine jobs, at most twelve attempts). The previous timeout is retained separately. This diagnoses model interpretation only, not delivery, learning or lifecycle.
+
+Preflight and run-free accept the same fixed experiment name. No custom case/variant/language or resume is allowed with these experiments. Each has a separate output directory, actual prompt hash, original rubric and fixed attempt budget; grade verifies the named experiment. Complete and review the first diagnostic before interpreting results. No inference without owner approval.
