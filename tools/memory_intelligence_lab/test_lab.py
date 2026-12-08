@@ -150,6 +150,189 @@ class LabTests(unittest.TestCase):
                 {"review": 1, "provider_or_output_error": 1, "untested": 1},
             )
 
+    def test_transient_retry_preserves_attempts_and_answer(self):
+        class Client:
+            count = 0
+
+            async def parse_with_telemetry(self, **kwargs):
+                self.count += 1
+                if self.count == 1:
+                    raise RuntimeError("temporary fake error")
+                return SimpleNamespace(
+                    parsed=SimpleNamespace(answer="fictional answer"),
+                    usage={},
+                    usage_observed=False,
+                    latency_ms=1,
+                )
+
+        def retry(exc, attempt, remaining):
+            return {"retry_allowed": True, "retry_delay": 0}
+
+        jobs = lab.schedule(self.manifest, ("D25",), "en", ("oracle",))
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            client = Client()
+            self.assertTrue(
+                asyncio.run(
+                    lab.run_jobs(
+                        jobs, client, None, out, spacing=0, retry_decider=retry
+                    )
+                )
+            )
+            events = lab.read_events(out)
+            self.assertEqual(client.count, 4)
+            self.assertEqual([e["attempt"] for e in events[:4]], [1, 1, 2, 2])
+            result = lab.summarize({"jobs": jobs}, events, [], self.rubric)
+            self.assertEqual(result["attempt_count"], 4)
+            self.assertEqual(result["failed_attempt_count"], 1)
+            self.assertEqual(result["counts"]["oracle"], {"review": 3})
+
+    def test_resume_does_not_repeat_answer_and_caps_new_calls(self):
+        class Client:
+            count = 0
+
+            async def parse_with_telemetry(self, **kwargs):
+                self.count += 1
+                return SimpleNamespace(
+                    parsed=SimpleNamespace(answer="new answer"),
+                    usage={},
+                    usage_observed=False,
+                    latency_ms=1,
+                )
+
+        jobs = lab.schedule(self.manifest, ("D25",), "en", ("oracle",))
+        first = {
+            "id": jobs[0]["id"],
+            "input_sha256": jobs[0]["input_sha256"],
+            "attempt": 1,
+        }
+        second = {
+            "id": jobs[1]["id"],
+            "input_sha256": jobs[1]["input_sha256"],
+            "attempt": 1,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            log = out / "events.jsonl"
+            for row in (
+                {**first, "status": "started"},
+                {
+                    **first,
+                    "status": "answered",
+                    "answer": "old answer",
+                    "answer_sha256": lab.digest("old answer"),
+                },
+                {**second, "status": "started"},
+                {
+                    **second,
+                    "status": "provider_or_output_error",
+                    "error_type": "InternalServerError",
+                },
+            ):
+                lab.append_event(log, row)
+            client = Client()
+            self.assertFalse(
+                asyncio.run(
+                    lab.run_jobs(jobs, client, None, out, spacing=0, max_calls=1)
+                )
+            )
+            events = lab.read_events(out)
+            self.assertEqual(client.count, 1)
+            self.assertEqual(events[1]["answer"], "old answer")
+            self.assertEqual(events[-1]["attempt"], 2)
+            result = lab.summarize({"jobs": jobs}, events, [], self.rubric)
+            self.assertEqual(result["counts"]["oracle"], {"review": 2, "untested": 1})
+
+    def test_retry_stops_at_attempt_limit(self):
+        class Client:
+            count = 0
+
+            async def parse_with_telemetry(self, **kwargs):
+                self.count += 1
+                raise RuntimeError("temporary fake error")
+
+        def retry(exc, attempt, remaining):
+            return {"retry_allowed": True, "retry_delay": 0}
+
+        jobs = lab.schedule(self.manifest, ("D25",), "en", ("oracle",))
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            client = Client()
+            self.assertFalse(
+                asyncio.run(
+                    lab.run_jobs(
+                        jobs, client, None, out, spacing=0, retry_decider=retry
+                    )
+                )
+            )
+            self.assertEqual(client.count, 3)
+            result = lab.summarize(
+                {"jobs": jobs}, lab.read_events(out), [], self.rubric
+            )
+            self.assertEqual(result["attempt_count"], 3)
+            self.assertEqual(result["failed_attempt_count"], 3)
+            self.assertEqual(
+                result["counts"]["oracle"],
+                {"provider_or_output_error": 1, "untested": 2},
+            )
+
+    def test_attempt_after_answer_rejected(self):
+        jobs = lab.schedule(self.manifest, ("D25",), "en", ("oracle",))
+        row = {"id": jobs[0]["id"], "input_sha256": jobs[0]["input_sha256"]}
+        with self.assertRaises(ValueError):
+            lab.attempt_events(
+                jobs,
+                [
+                    {**row, "status": "started", "attempt": 1},
+                    {
+                        **row,
+                        "status": "answered",
+                        "attempt": 1,
+                        "answer": "first",
+                        "answer_sha256": lab.digest("first"),
+                    },
+                    {**row, "status": "started", "attempt": 2},
+                ],
+            )
+
+    def test_resume_refuses_changed_prior_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in lab.LEGACY_RUN:
+                (root / name).write_text("changed", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lab.admit_resume(root, self.manifest, self.rubric)
+
+    def test_existing_provider_retry_policy(self):
+        class SyntheticError(Exception):
+            def __init__(self, code, retryable=None):
+                super().__init__("synthetic failure")
+                self.status_code = code
+                self.retryable = retryable
+
+        for code in (500, 502, 503):
+            with self.subTest(code=code):
+                result = lab.retry_details(SyntheticError(code), 1, 90)
+                self.assertTrue(result["retry_allowed"])
+                self.assertEqual(result["http_status"], code)
+                self.assertGreaterEqual(result["retry_delay"], lab.SPACING)
+        for code in (400, 401, 403, 429, 504):
+            with self.subTest(code=code):
+                result = lab.retry_details(SyntheticError(code), 1, 90)
+                self.assertFalse(result["retry_allowed"])
+        self.assertFalse(
+            lab.retry_details(SyntheticError(500, False), 1, 90)["retry_allowed"]
+        )
+        self.assertFalse(
+            lab.retry_details(SyntheticError(500), 3, 90)["retry_allowed"]
+        )
+        self.assertFalse(
+            lab.retry_details(SyntheticError(500), 1, 5)["retry_allowed"]
+        )
+        self.assertFalse(
+            lab.retry_details(RuntimeError("unknown"), 1, 90)["retry_allowed"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

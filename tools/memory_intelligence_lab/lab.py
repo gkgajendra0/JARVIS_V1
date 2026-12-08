@@ -38,6 +38,12 @@ MAX_OUTPUT_TOKENS = 2048
 TIMEOUT = 90
 MAX_CALLS = 45
 SPACING = 6.0
+MAX_ATTEMPTS = 3
+LEGACY_RUN = {
+    "plan.json": "7ec96a2059a426476156d3de35a23fbf535144b8bc9df9d749ac6a4cde835cb5",
+    "events.jsonl": "cb450110c4feaa469cf15f71869e2ff503c0157fd5af157053a7ef10736dc54b",
+    "review.json": "2d06edebe4e6b54f60f5e4810e755e62c125279cbc8ffdd4a3876cd88c646cb0",
+}
 
 
 def encoded(value):
@@ -238,43 +244,158 @@ def write_json(path, value):
     )
 
 
-async def run_jobs(jobs, client, response_model, out, spacing=SPACING):
-    """Fail on first failed call; no automatic retries, resume, or fallback."""
+def attempt_events(jobs, events):
+    """Validate every attempt, then select the last pair per logical job."""
+    expected = {job["id"]: job for job in jobs}
+    pairs = {}
+    for row in events:
+        key = row["id"]
+        job = expected.get(key)
+        if job is None or row["input_sha256"] != job["input_sha256"]:
+            raise ValueError("Event does not match plan")
+        attempt = row.get("attempt", 1)
+        if type(attempt) is not int or not 1 <= attempt <= MAX_ATTEMPTS:
+            raise ValueError("Invalid attempt number")
+        previous = pairs.setdefault(key, [])
+        if row["status"] == "started":
+            if attempt != len(previous) + 1:
+                raise ValueError("Duplicate or nonsequential attempt")
+            if previous and (
+                len(previous[-1]) != 2
+                or previous[-1][1]["status"] != "provider_or_output_error"
+            ):
+                raise ValueError("Cannot repeat answered or interrupted job")
+            previous.append([row])
+        elif (
+            not previous
+            or len(previous[-1]) != 1
+            or attempt != len(previous)
+            or row["status"]
+            not in {"answered", "provider_or_output_error", "interrupted"}
+        ):
+            raise ValueError("Invalid final event")
+        else:
+            if row["status"] == "answered" and (
+                not isinstance(row.get("answer"), str)
+                or not row["answer"].strip()
+                or row.get("answer_sha256") != digest(row["answer"])
+            ):
+                raise ValueError("Missing or changed answer")
+            previous[-1].append(row)
+    return pairs
+
+
+def retry_details(exc, attempt, remaining):
+    from jarvis.provider_resilience import classify_provider_failure
+    from jarvis.provider_retry import decide_retry
+
+    failure = classify_provider_failure(exc, provider="gemini")
+    decision = decide_retry(failure, attempt=attempt, remaining=remaining)
+    # Pacing remains at least six seconds, even during retry backoff.
+    delay = max(SPACING, decision.delay)
+    allowed = (
+        decision.retry and failure.retryable is not False and remaining - delay >= 6
+    )
+    return {
+        "failure_kind": failure.kind.value,
+        "http_status": failure.status_code,
+        "retryable": failure.retryable,
+        "retry_after": failure.retry_after_seconds,
+        "retry_reason": decision.reason,
+        "retry_allowed": allowed,
+        "retry_delay": delay if allowed else None,
+    }
+
+
+async def run_jobs(
+    jobs,
+    client,
+    response_model,
+    out,
+    spacing=SPACING,
+    *,
+    retry_decider=None,
+    max_calls=MAX_CALLS,
+):
+    """Retain all attempts, resume only missing jobs; never repeat an answer."""
     log = out / "events.jsonl"
-    for index, job in enumerate(jobs):
-        if index:
-            await asyncio.sleep(spacing)
-        row = {k: v for k, v in job.items() if k != "payload"}
-        started = time.perf_counter()
-        append_event(log, {**row, "status": "started", "attempt": 1})
-        try:
-            result = await asyncio.wait_for(
-                client.parse_with_telemetry(
-                    system_prompt=PROMPT,
-                    input_payload=job["payload"],
-                    response_model=response_model,
-                ),
-                timeout=TIMEOUT,
-            )
-            row.update(
-                status="answered",
-                answer=result.parsed.answer,
-                answer_sha256=digest(result.parsed.answer),
-                usage=dict(result.usage),
-                usage_observed=result.usage_observed,
-                provider_latency_ms=result.latency_ms,
-            )
-        except Exception as exc:  # noqa: BLE001
-            # Boundary: record any failed call and stop, without leaking credentials.
-            row.update(status="provider_or_output_error", error_type=type(exc).__name__)
-        except BaseException as exc:
-            row.update(status="interrupted", error_type=type(exc).__name__)
-            raise
-        finally:
-            row["attempt"] = 1
-            row["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
-            append_event(log, row)
-        if row["status"] != "answered":
+    prior = read_events(out)
+    states = attempt_events(jobs, prior)
+    calls = 0
+    for job in jobs:
+        previous = states.get(job["id"], [])
+        if previous:
+            if len(previous[-1]) != 2:
+                return False
+            last = previous[-1][1]
+            if last["status"] == "answered":
+                continue
+            if last["status"] != "provider_or_output_error":
+                return False
+            # Prior evidence admission is enforced before live execution.
+            if not last.get("retry_allowed") and (
+                last.get("error_type") != "InternalServerError"
+                or "failure_kind" in last
+            ):
+                return False
+        attempt = len(previous)
+        deadline = None
+        while attempt < MAX_ATTEMPTS:
+            if calls >= max_calls:
+                return False
+            if calls:
+                await asyncio.sleep(spacing)
+            if deadline is None:
+                deadline = time.monotonic() + TIMEOUT
+            remaining = deadline - time.monotonic()
+            if remaining < 6:
+                return False
+            attempt += 1
+            calls += 1
+            row = {k: v for k, v in job.items() if k != "payload"}
+            row["attempt"] = attempt
+            started = time.perf_counter()
+            append_event(log, {**row, "status": "started"})
+            try:
+                result = await asyncio.wait_for(
+                    client.parse_with_telemetry(
+                        system_prompt=PROMPT,
+                        input_payload=job["payload"],
+                        response_model=response_model,
+                    ),
+                    timeout=remaining,
+                )
+                row.update(
+                    status="answered",
+                    answer=result.parsed.answer,
+                    answer_sha256=digest(result.parsed.answer),
+                    usage=dict(result.usage),
+                    usage_observed=result.usage_observed,
+                    provider_latency_ms=result.latency_ms,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # Fail closed; retain sanitized evidence, never raw exceptions.
+                row.update(
+                    status="provider_or_output_error",
+                    error_type=type(exc).__name__,
+                )
+                if retry_decider is not None:
+                    row.update(retry_decider(exc, attempt, deadline - time.monotonic()))
+            except BaseException as exc:
+                row.update(status="interrupted", error_type=type(exc).__name__)
+                raise
+            finally:
+                row["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
+                append_event(log, row)
+            if row["status"] == "answered":
+                break
+            if not row.get("retry_allowed") or attempt >= MAX_ATTEMPTS:
+                return False
+            # The next loop already sleeps spacing; add only excess backoff.
+            extra = max(0, row["retry_delay"] - spacing)
+            if extra:
+                await asyncio.sleep(extra)
+        else:
             return False
     return True
 
@@ -302,6 +423,9 @@ def review_template(jobs, rubric, events=()):
 def summarize(plan, events, reviews, rubric):
     """Manual semantic grades only; missing responses/checks never pass."""
     jobs = plan["jobs"]
+    all_events = events
+    attempts = attempt_events(jobs, all_events)
+    events = [row for pairs in attempts.values() for row in pairs[-1]]
     expected = {job["id"]: job for job in jobs}
     if len(expected) != len(jobs):
         raise ValueError("Duplicate planned job")
@@ -388,6 +512,10 @@ def summarize(plan, events, reviews, rubric):
     return {
         "answer_only": True,
         "learning_and_release": "untested",
+        "attempt_count": sum(row["status"] == "started" for row in all_events),
+        "failed_attempt_count": sum(
+            row["status"] == "provider_or_output_error" for row in all_events
+        ),
         "counts": counts,
         "jobs": detail,
     }
@@ -415,7 +543,9 @@ async def run_free(jobs, out):
         max_output_tokens=MAX_OUTPUT_TOKENS,
     )
     try:
-        return await run_jobs(jobs, client, LabAnswer, out)
+        return await run_jobs(
+            jobs, client, LabAnswer, out, retry_decider=retry_details
+        )
     finally:
         await client.aclose()
 
@@ -442,6 +572,22 @@ def verify_plan(plan, manifest, rubric):
         raise ValueError("Run plan or fixture changed")
 
 
+def admit_resume(path, manifest, rubric):
+    """Accept only the exact inspected legacy checkpoint, not arbitrary history."""
+    blobs = {name: (path / name).read_bytes() for name in LEGACY_RUN}
+    if any(
+        hashlib.sha256(blobs[name]).hexdigest() != expected
+        for name, expected in LEGACY_RUN.items()
+    ):
+        raise ValueError("Prior evidence differs from inspected checkpoint")
+    plan = json.loads(blobs["plan.json"])
+    verify_plan(plan, manifest, rubric)
+    events = [json.loads(line) for line in blobs["events.jsonl"].splitlines()]
+    reviews = json.loads(blobs["review.json"])
+    summarize(plan, events, reviews, rubric)
+    return plan, blobs
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("preflight", "run-free", "grade"))
@@ -450,6 +596,7 @@ def main(argv=None):
     parser.add_argument("--variant", action="append", choices=VARIANTS)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--expected-commit")
+    parser.add_argument("--resume-from", type=Path)
     args = parser.parse_args(argv)
     manifest, rubric = load()
     if args.mode == "grade":
@@ -461,16 +608,38 @@ def main(argv=None):
         result = summarize(plan, events, read_json(args.out / "review.json"), rubric)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.resume_from is not None and (
+        args.mode not in {"run-free", "preflight"}
+        or args.case
+        or args.variant
+        or args.language != "en"
+    ):
+        parser.error("Resume uses the exact inspected prior plan")
     selected = tuple(args.case or SCREEN)
     variants = tuple(args.variant or VARIANTS)
     jobs = schedule(manifest, selected, args.language, variants)
+    prior_plan, prior_blobs = (
+        admit_resume(args.resume_from, manifest, rubric)
+        if args.resume_from is not None
+        else (None, {})
+    )
+    if prior_plan is not None and prior_plan["jobs"] != jobs:
+        raise ValueError("Resume selection does not match prior run")
     if args.mode == "preflight":
+        prior_events = [
+            json.loads(line)
+            for line in prior_blobs.get("events.jsonl", b"").splitlines()
+        ]
+        answered = sum(row["status"] == "answered" for row in prior_events)
         print(
             json.dumps(
                 {
                     "cases": len(manifest["cases"]),
                     "steps": sum(len(steps(case)) for case in manifest["cases"]),
                     "planned_calls": len(jobs),
+                    "preserved_answers": answered,
+                    "remaining_jobs": len(jobs) - answered,
+                    "max_new_calls": MAX_CALLS,
                     "model": MODEL,
                     "manifest_sha256": digest(manifest),
                     "rubric_sha256": digest(rubric),
@@ -500,7 +669,10 @@ def main(argv=None):
         "output_tokens_limit": MAX_OUTPUT_TOKENS,
         "spacing_seconds": SPACING,
         "timeout_seconds": TIMEOUT,
-        "retries": 0,
+        "retries": MAX_ATTEMPTS - 1,
+        "max_new_calls": MAX_CALLS,
+        "prior_evidence_sha256": LEGACY_RUN if prior_plan is not None else None,
+        "prior_source_commit": prior_plan["commit"] if prior_plan is not None else None,
         "sampling": "provider defaults, unchanged across variants",
         "manifest_sha256": digest(manifest),
         "rubric_sha256": digest(rubric),
@@ -509,7 +681,11 @@ def main(argv=None):
         "jobs": jobs,
     }
     write_json(out / "plan.json", plan)
-    write_json(out / "review.json", review_template(jobs, rubric))
+    for name, blob in prior_blobs.items():
+        (out / f"prior-{name}").write_bytes(blob)
+    if prior_blobs:
+        (out / "events.jsonl").write_bytes(prior_blobs["events.jsonl"])
+    write_json(out / "review.json", review_template(jobs, rubric, read_events(out)))
     try:
         complete = asyncio.run(run_free(jobs, out))
     except Exception as exc:  # noqa: BLE001
