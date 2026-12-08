@@ -373,6 +373,31 @@ class LabTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lab.verify_plan(plan, self.manifest, self.rubric)
 
+    def test_session_boundary_preserves_matched_inputs(self):
+        selected, variants, prompt, jobs, cap = lab.experiment_spec(
+            self.manifest, "session-boundary"
+        )
+        original = lab.schedule(self.manifest, selected, "en", variants)
+        expected = sorted(
+            (job for job in original if job["step"] in lab.SESSION_STEPS),
+            key=lambda job: (job["trial"], lab.SESSION_STEPS.index(job["step"])),
+        )
+        self.assertEqual(jobs, expected)
+        self.assertEqual(len(jobs), 15)
+        self.assertEqual(cap, 18)
+        self.assertNotEqual(prompt, lab.PROMPT)
+        self.assertEqual(jobs[0]["step"], "D30")
+        self.assertEqual(jobs[1]["step"], "D6-A2-confirm")
+        self.assertEqual(
+            jobs[0]["payload"]["latest_owner_utterance"],
+            jobs[1]["payload"]["latest_owner_utterance"],
+        )
+        self.assertEqual(jobs[0]["payload"]["context"]["open_questions"], [])
+        self.assertEqual(
+            jobs[1]["payload"]["context"]["open_questions"][0]["delivery"],
+            "delivered",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

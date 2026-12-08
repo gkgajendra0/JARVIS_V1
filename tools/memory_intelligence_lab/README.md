@@ -53,3 +53,16 @@ Two separately named diagnostics are available through `--experiment`:
 - `decision-oracle`: original prompt, D28-first/D28-choice/D30 oracle packets, three independent trials per step (nine jobs, at most twelve attempts). The previous timeout is retained separately. This diagnoses model interpretation only, not delivery, learning or lifecycle.
 
 Preflight and run-free accept the same fixed experiment name. No custom case/variant/language or resume is allowed with these experiments. Each has a separate output directory, actual prompt hash, original rubric and fixed attempt budget; grade verifies the named experiment. Complete and review the first diagnostic before interpreting results. No inference without owner approval.
+
+## Session boundary diagnostic
+
+`--experiment session-boundary` holds the original model, fixture inputs and
+rubric fixed. Only the general ambiguity instruction changes. It uses five
+oracle steps, three trials each, 15 logical jobs and at most 18 API attempts.
+The first two steps of every trial compare the identical ambiguous user text:
+D30 (no live antecedent) and D6-A2-confirm (a delivered active question).
+D28 explicit choice, PROJECT explicit cross-session recall, and D28's fresh
+unresolved alternatives serve as positive controls. Keep all original results.
+This is a single follow-up instruction experiment, not qualification or a
+production change. If the boundary still fails, stop prompt-only tuning and
+evaluate a bounded application-managed clarification path.

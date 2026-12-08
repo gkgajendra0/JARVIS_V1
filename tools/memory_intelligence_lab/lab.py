@@ -39,7 +39,23 @@ COVERAGE_PROMPT = PROMPT.replace(
     "lists, identify the available records, state the released count and known "
     "total explicitly when provided, and state that more exist if shown; ",
 )
-EXPERIMENTS = ("coverage-v2", "decision-oracle")
+SESSION_PROMPT = PROMPT.replace(
+    "If a necessary referent is ambiguous, ask one focused question. ",
+    "If a necessary referent is unresolved and there is no eligible current "
+    "antecedent, ask what the owner means without assuming or proposing "
+    "historical options as their intended subject. A delivered active "
+    "question may be answered in context. Explicitly grounded current "
+    "choices and explicit requests about history may still use relevant "
+    "authorized evidence. ",
+)
+SESSION_STEPS = (
+    "D30",
+    "D6-A2-confirm",
+    "D28-choice",
+    "PROJECT",
+    "D28-first",
+)
+EXPERIMENTS = ("coverage-v2", "decision-oracle", "session-boundary")
 MAX_OUTPUT_TOKENS = 2048
 TIMEOUT = 90
 MAX_CALLS = 45
@@ -235,6 +251,14 @@ def experiment_spec(manifest, name):
         selected, variants = ("D28", "D30"), ("oracle",)
         jobs = schedule(manifest, selected, "en", variants)
         return selected, variants, PROMPT, jobs, 12
+    if name == "session-boundary":
+        selected, variants = ("D28", "D30", "D6-A2", "PROJECT"), ("oracle",)
+        jobs = schedule(manifest, selected, "en", variants)
+        jobs = sorted(
+            (job for job in jobs if job["step"] in SESSION_STEPS),
+            key=lambda job: (job["trial"], SESSION_STEPS.index(job["step"])),
+        )
+        return selected, variants, SESSION_PROMPT, jobs, 18
     raise ValueError("Unknown diagnostic experiment")
 
 
