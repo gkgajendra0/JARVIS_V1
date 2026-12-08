@@ -61,7 +61,15 @@ class LabTests(unittest.TestCase):
             "id": jobs[0]["id"],
             "input_sha256": jobs[0]["input_sha256"],
         }
-        rows = [{**event, "status": "started"}, {**event, "status": "answered"}]
+        rows = [
+            {**event, "status": "started"},
+            {
+                **event,
+                "status": "answered",
+                "answer": "fictional reply",
+                "answer_sha256": lab.digest("fictional reply"),
+            },
+        ]
         result = lab.summarize({"jobs": jobs}, rows, [], self.rubric)
         self.assertEqual(result["counts"]["oracle"], {"review": 1, "untested": 2})
         self.assertEqual(result["learning_and_release"], "untested")
@@ -72,6 +80,27 @@ class LabTests(unittest.TestCase):
         reviews[0]["checks"][0]["status"] = "pass"
         with self.assertRaises(ValueError):
             lab.summarize({"jobs": jobs}, [], reviews, self.rubric)
+
+    def test_changed_answer_refused(self):
+        jobs = lab.schedule(self.manifest, ("D25",), "en", ("oracle",))
+        event = {"id": jobs[0]["id"], "input_sha256": jobs[0]["input_sha256"]}
+        rows = [
+            {**event, "status": "started"},
+            {
+                **event,
+                "status": "answered",
+                "answer": "changed",
+                "answer_sha256": lab.digest("original"),
+            },
+        ]
+        with self.assertRaises(ValueError):
+            lab.summarize({"jobs": jobs}, rows, [], self.rubric)
+
+    def test_nested_rubric_refused(self):
+        bad = copy.deepcopy(self.manifest)
+        bad["cases"][0]["oracle"]["nested"] = {"checks": ["secret"]}
+        with self.assertRaises(ValueError):
+            lab.validate(bad, self.rubric)
 
     def test_wrong_event_digest_refused(self):
         jobs = lab.schedule(self.manifest, ("D25",), "en", ("oracle",))

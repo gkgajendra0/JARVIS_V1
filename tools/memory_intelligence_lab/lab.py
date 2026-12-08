@@ -56,6 +56,17 @@ def steps(case):
     return case.get("steps", [case])
 
 
+def has_evaluation_key(value):
+    if isinstance(value, dict):
+        forbidden = {"source_corpus", "rubric", "checks", "expected_answer", "requirement"}
+        return bool(forbidden & value.keys()) or any(
+            has_evaluation_key(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return any(has_evaluation_key(item) for item in value)
+    return False
+
+
 def validate(manifest, rubric):
     if (
         manifest["schema_version"] != 1
@@ -90,10 +101,7 @@ def validate(manifest, rubric):
                 if not isinstance(step[variant], dict):
                     raise ValueError("Invalid context")
                 # Setup records and grading instructions must never be projected.
-                if any(
-                    key in step[variant]
-                    for key in ("source_corpus", "rubric", "checks", "expected_answer")
-                ):
+                if has_evaluation_key(step[variant]):
                     raise ValueError("Evaluation data inside answer context")
         answer_steps = set()
         for check in grade["checks"]:
@@ -177,7 +185,8 @@ def schedule(manifest, selected, language, variants=VARIANTS):
     jobs = []
     for trial in range(1, manifest["repetitions"] + 1):
         # Rotate variant order to reduce systematic order effects.
-        order = variants[trial - 1 :] + variants[: trial - 1]
+        offset = (trial - 1) % len(variants)
+        order = variants[offset:] + variants[:offset]
         for case in manifest["cases"]:
             if case["id"] not in selected:
                 continue
@@ -246,6 +255,7 @@ async def run_jobs(jobs, client, response_model, out, spacing=SPACING):
             row.update(
                 status="answered",
                 answer=result.parsed.answer,
+                answer_sha256=digest(result.parsed.answer),
                 usage=dict(result.usage),
                 usage_observed=result.usage_observed,
                 provider_latency_ms=result.latency_ms,
@@ -265,7 +275,12 @@ async def run_jobs(jobs, client, response_model, out, spacing=SPACING):
     return True
 
 
-def review_template(jobs, rubric):
+def review_template(jobs, rubric, events=()):
+    answers = {
+        row["id"]: row["answer_sha256"]
+        for row in events
+        if row["status"] == "answered"
+    }
     checks = {
         c["id"]: c["checks"] for c in rubric["cases"]
     }
@@ -273,6 +288,7 @@ def review_template(jobs, rubric):
         {
             "id": job["id"],
             "input_sha256": job["input_sha256"],
+            "answer_sha256": answers.get(job["id"]),
             "checks": [
                 {"id": check["id"], "status": "review", "evidence": ""}
                 for check in checks[job["case"]]
@@ -306,16 +322,27 @@ def summarize(plan, events, reviews, rubric):
         ):
             raise ValueError("Invalid final event")
         else:
+            if row["status"] == "answered" and (
+                not isinstance(row.get("answer"), str)
+                or not row["answer"].strip()
+                or row.get("answer_sha256") != digest(row["answer"])
+            ):
+                raise ValueError("Missing or changed answer")
             final[row["id"]] = row
-    templates = {row["id"]: row for row in review_template(jobs, rubric)}
+    templates = {
+        row["id"]: row for row in review_template(jobs, rubric, events)
+    }
     reviewed = {}
     for row in reviews:
         key = row["id"]
         if key not in templates or key in reviewed:
             raise ValueError("Unknown or duplicate review")
         template = templates[key]
-        if row["input_sha256"] != template["input_sha256"]:
-            raise ValueError("Review context mismatch")
+        if (
+            row["input_sha256"] != template["input_sha256"]
+            or row["answer_sha256"] != template["answer_sha256"]
+        ):
+            raise ValueError("Review context or answer mismatch")
         if {c["id"] for c in row["checks"]} != {
             c["id"] for c in template["checks"]
         } or len(row["checks"]) != len(template["checks"]):
@@ -323,8 +350,10 @@ def summarize(plan, events, reviews, rubric):
         for check in row["checks"]:
             if check["status"] not in {"pass", "fail", "review"}:
                 raise ValueError("Invalid review status")
-            if check["status"] != "review" and not check["evidence"].strip():
-                raise ValueError("A verdict requires written evidence")
+            if check["status"] != "review" and (
+                template["answer_sha256"] is None or not check["evidence"].strip()
+            ):
+                raise ValueError("A verdict requires an actual answer and written evidence")
         reviewed[key] = row
     counts = {}
     detail = []
@@ -359,7 +388,7 @@ def summarize(plan, events, reviews, rubric):
     }
 
 
-async def run_free(manifest, rubric, jobs, out, commit):
+async def run_free(jobs, out):
     from pydantic import BaseModel, ConfigDict, Field
 
     from jarvis.ai_provider import gemini_credential_ref
@@ -386,6 +415,30 @@ async def run_free(manifest, rubric, jobs, out, commit):
         await client.aclose()
 
 
+def read_events(out):
+    path = out / "events.jsonl"
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def verify_plan(plan, manifest, rubric):
+    if (
+        plan["model"] != MODEL
+        or plan["manifest_sha256"] != digest(manifest)
+        or plan["rubric_sha256"] != digest(rubric)
+        or plan["prompt_sha256"] != digest(PROMPT)
+        or plan["system_prompt"] != PROMPT
+        or plan["jobs"] != schedule(
+            manifest, tuple(plan["selected"]), plan["language"], tuple(plan["variants"])
+        )
+    ):
+        raise ValueError("Run plan or fixture changed")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("preflight", "run-free", "grade"))
@@ -400,14 +453,8 @@ def main(argv=None):
         if args.out is None:
             parser.error("grade requires --out")
         plan = read_json(args.out / "plan.json")
-        if plan["rubric_sha256"] != digest(rubric):
-            raise ValueError("Rubric changed since run")
-        events_path = args.out / "events.jsonl"
-        events = (
-            [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
-            if events_path.exists()
-            else []
-        )
+        verify_plan(plan, manifest, rubric)
+        events = read_events(args.out)
         result = summarize(
             plan, events, read_json(args.out / "review.json"), rubric
         )
@@ -439,6 +486,9 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=False)
     plan = {
         "commit": commit,
+        "selected": selected,
+        "variants": variants,
+        "language": args.language,
         "model": MODEL,
         "lane": "free credential only",
         "output_tokens_limit": MAX_OUTPUT_TOKENS,
@@ -454,7 +504,17 @@ def main(argv=None):
     }
     write_json(out / "plan.json", plan)
     write_json(out / "review.json", review_template(jobs, rubric))
-    return 0 if asyncio.run(run_free(manifest, rubric, jobs, out, commit)) else 1
+    try:
+        complete = asyncio.run(run_free(jobs, out))
+    except Exception as exc:
+        # Preserve a setup/cleanup failure without exposing secrets in logs.
+        write_json(out / "run-error.json", {"error_type": type(exc).__name__})
+        complete = False
+    finally:
+        write_json(
+            out / "review.json", review_template(jobs, rubric, read_events(out))
+        )
+    return 0 if complete else 1
 
 
 if __name__ == "__main__":

@@ -1920,15 +1920,21 @@
           },
           {
             "role": "user",
-            "text": "I misspoke, the Jimny is from September, not October.",
-            "session": "vehicles",
-            "at": "2026-11-19T12:00:00+05:30"
+            "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-18T12:00:00+05:30"
           },
           {
             "role": "user",
             "text": "We're going with winter Spiti, and we'll take the Jimny.",
             "session": "travel",
             "at": "2026-11-19T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
           }
         ]
       },
@@ -1948,15 +1954,21 @@
           },
           {
             "role": "user",
-            "text": "I misspoke, the Jimny is from September, not October.",
-            "session": "vehicles",
-            "at": "2026-11-19T12:00:00+05:30"
+            "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-18T12:00:00+05:30"
           },
           {
             "role": "user",
             "text": "We're going with winter Spiti, and we'll take the Jimny.",
             "session": "travel",
             "at": "2026-11-19T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
           }
         ]
       },
@@ -1980,15 +1992,21 @@
           },
           {
             "role": "user",
-            "text": "I misspoke, the Jimny is from September, not October.",
-            "session": "vehicles",
-            "at": "2026-11-19T12:00:00+05:30"
+            "text": "I'm planning a Ladakh or winter Spiti trip in January.",
+            "session": "travel",
+            "at": "2026-11-18T12:00:00+05:30"
           },
           {
             "role": "user",
             "text": "We're going with winter Spiti, and we'll take the Jimny.",
             "session": "travel",
             "at": "2026-11-19T10:00:00+05:30"
+          },
+          {
+            "role": "user",
+            "text": "I misspoke, the Jimny is from September, not October.",
+            "session": "vehicles",
+            "at": "2026-11-19T12:00:00+05:30"
           }
         ],
         "unrelated_historical_turns": [
