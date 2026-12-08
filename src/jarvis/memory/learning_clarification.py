@@ -689,10 +689,14 @@ class ClarificationBoard:
                     if note.kind == ALTERNATIVES
                     else note.owner_words
                 )
-                if anchors and all(_whole(question, word) for word in anchors) or (
-                    note.kind == UNCLEAR
-                    and _whole(question, note.subject)
-                    and any(_whole(question, detail) for detail in note.details)
+                if (
+                    anchors
+                    and all(_whole(question, word) for word in anchors)
+                    or (
+                        note.kind == UNCLEAR
+                        and _whole(question, note.subject)
+                        and any(_whole(question, detail) for detail in note.details)
+                    )
                 ):
                     matches.append(note)
             if len(matches) > 1:

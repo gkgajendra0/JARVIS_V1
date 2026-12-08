@@ -1206,21 +1206,28 @@ class TextDriver:
                 await self.pacer.wait()
 
             protected_read = personal.protected and any(
-                entry.get("tool") in {
+                entry.get("tool")
+                in {
                     "read_personal_context_for_question",
                     "personal_context_catalog",
                     "read_personal_context",
                 }
-                and entry.get("result", {}).get("status") not in {
-                    "retired_after_mutation", "denied", "unavailable",
-                    "invalid_selection", "invalid_page_token",
+                and entry.get("result", {}).get("status")
+                not in {
+                    "retired_after_mutation",
+                    "denied",
+                    "unavailable",
+                    "invalid_selection",
+                    "invalid_page_token",
                 }
                 for entry in payload["tool_results"]
             )
 
             async def guard(protected_read=protected_read):
                 if protected_read and not await personal.validate_transport_restore():
-                    raise PermissionError("Prepared personal evidence is no longer current")
+                    raise PermissionError(
+                        "Prepared personal evidence is no longer current"
+                    )
 
             async def request(payload=payload, names=names, index=index, guard=guard):
                 # Recheck before model invocation and inside its actual dispatch.

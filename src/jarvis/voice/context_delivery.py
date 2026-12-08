@@ -35,7 +35,11 @@ CONTEXT_TOOLS = frozenset(
 
 def _encoded(value):
     return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
 
 
@@ -123,6 +127,9 @@ class ContextWireReceipts:
         self._admissions = {}
         self._admission_ids = set()
         self._admission_required = False
+        self._content_admissions = {}
+        self._content_admission_ids = set()
+        self._content_admission_required = False
 
     def _notify(self):
         self._changed.set()
@@ -134,6 +141,8 @@ class ContextWireReceipts:
         self._content.clear()
         self._admissions.clear()
         self._admission_ids.clear()
+        self._content_admissions.clear()
+        self._content_admission_ids.clear()
         self.content_supported = False
         self._notify()
         return self._connection
@@ -145,6 +154,8 @@ class ContextWireReceipts:
             self._content.clear()
             self._admissions.clear()
             self._admission_ids.clear()
+            self._content_admissions.clear()
+            self._content_admission_ids.clear()
             self.content_supported = False
             self._notify()
 
@@ -222,16 +233,16 @@ class ContextWireReceipts:
                     return False
                 if (
                     not isinstance(payload, dict)
-                    or payload.get("status") not in {
+                    or payload.get("status")
+                    not in {
                         "denied",
                         "unavailable",
                         "invalid_selection",
                         "invalid_page_token",
                         "no_match",
                     }
-                    or set(payload) - {
-                        "status", "reason", "facts", "history", "message", "guidance"
-                    }
+                    or set(payload)
+                    - {"status", "reason", "facts", "history", "message", "guidance"}
                     or payload.get("facts")
                     or payload.get("history")
                 ):
@@ -271,6 +282,49 @@ class ContextWireReceipts:
         self._admission_ids.update(refusals)
         for call_id in checked:
             self._admissions.pop(call_id)
+        return True
+
+    def admit_content(self, receipt, current, *, still_current):
+        """Bind one exact application message group before SDK enqueue."""
+        self._content_admission_required = True
+        ids = tuple(sorted(receipt.ids))
+        if (
+            receipt.book is not self
+            or receipt.connection is None
+            or receipt.connection is not self._connection
+            or not ids
+            or len(set(ids)) != len(ids)
+            or set(ids) & self._content_admission_ids
+            or len(self._content_admission_ids) + len(ids) > MAX_ADMISSION_IDS
+            or len(self._content_admissions) >= MAX_RECEIPTS
+            or not still_current()
+        ):
+            return False
+        self._content_admission_ids.update(ids)
+        self._content_admissions[ids] = (current, still_current)
+        return True
+
+    async def authorize_content(self, connection, ids):
+        if not self._content_admission_required:
+            return True
+        if connection is None or connection is not self._connection:
+            return False
+        if not ids:
+            return True  # ordinary non-project native content
+        key = tuple(sorted(ids))
+        admission = self._content_admissions.get(key)
+        if admission is None:
+            return False
+        current, still_current = admission
+        if (
+            not still_current()
+            or not await current()
+            or not still_current()
+            or connection is not self._connection
+            or self._content_admissions.get(key) is not admission
+        ):
+            return False
+        del self._content_admissions[key]
         return True
 
     def record_content(self, connection, ids, digest):
@@ -487,13 +541,25 @@ def enable_native_context_receipts(model):
             def observe_queue(event):
                 ids = _project_item_ids(event)
                 turns = getattr(event, "turns", None)
-                if ids and turns and book.content_supported:
+                if turns is not None and book.content_supported:
                     try:
-                        queued[id(turns)] = (ref(event), book.connection, ids)
-                        while len(queued) > MAX_RECEIPTS:
-                            queued.popitem(last=False)
-                    except TypeError:
-                        pass  # unsupported event identity: no receipt
+                        if len(queued) >= MAX_RECEIPTS:
+                            raise PermissionError(
+                                "Native content queue observation full"
+                            )
+                        queued[id(turns)] = (
+                            ref(event),
+                            book.connection,
+                            ids,
+                            _content_digest(
+                                turns, getattr(event, "turn_complete", True)
+                            ),
+                        )
+                    except (TypeError, ValueError, AttributeError):
+                        if ids and book._content_admission_required:
+                            raise PermissionError(
+                                "Native project content cannot be bound"
+                            ) from None
                 return queue(event)
 
             native._send_client_event = observe_queue
@@ -532,6 +598,7 @@ def enable_native_context_receipts(model):
                 turns = kwargs.get("turns")
                 candidate = queued.pop(id(turns), None)
                 digest = None
+                valid = False
                 if candidate is not None:
                     event = candidate[0]()
                     if (
@@ -543,11 +610,21 @@ def enable_native_context_receipts(model):
                             digest = _content_digest(
                                 turns, kwargs.get("turn_complete", True)
                             )
+                            valid = digest == candidate[3]
                         except (AttributeError, TypeError, ValueError):
                             pass
+                if book._content_admission_required and (
+                    not valid
+                    or not await book.authorize_content(connection, candidate[2])
+                    or _content_digest(turns, kwargs.get("turn_complete", True))
+                    != digest
+                    or getattr(native, "_active_session", None) is not wire
+                    or native._session_should_close.is_set()
+                ):
+                    raise PermissionError("Project content no longer authorized")
                 result = await send_content(*args, **kwargs)
                 if (
-                    digest is not None
+                    valid
                     and getattr(native, "_active_session", None) is wire
                     and not native._session_should_close.is_set()
                 ):
@@ -563,9 +640,7 @@ def enable_native_context_receipts(model):
             # Non-mutable Gemini variants and the controlled adapter cannot
             # certify chat-context injection through this native sender.
             mutable = getattr(
-                getattr(
-                    getattr(native, "_realtime_model", None), "capabilities", None
-                ),
+                getattr(getattr(native, "_realtime_model", None), "capabilities", None),
                 "mutable_chat_context",
                 False,
             )

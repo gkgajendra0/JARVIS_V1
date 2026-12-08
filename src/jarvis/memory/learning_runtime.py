@@ -806,7 +806,8 @@ class PersonalLearningRuntime:
             note = by_id.pop(answer.question_id, None)
             if (
                 note is None
-                or self.clarifications.by_id(note.session_id, note.question_id) is not note
+                or self.clarifications.by_id(note.session_id, note.question_id)
+                is not note
             ):
                 continue
             log_learning(

@@ -538,6 +538,9 @@ async def test_b3_canonical_runtime_wires_both_features_into_one_wake(monkeypatc
         def __init__(self, **kwargs):
             pass
 
+        def bind_voice_session(self, session):
+            calls.append("bind_voice_session")
+
         def add_release_observer(self, observer):
             releases.append(observer)
 
@@ -564,3 +567,4 @@ async def test_b3_canonical_runtime_wires_both_features_into_one_wake(monkeypatc
     assert handoff.configurers == [memory.configure_realtime_model]
     assert handoff.providers and handoff.providers[0][0] is not None
     assert len(releases) == 1  # personal releases reach project memory
+    assert "bind_voice_session" in calls  # native delivery receipts share the wake

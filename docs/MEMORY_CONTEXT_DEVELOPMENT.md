@@ -974,3 +974,14 @@ these exact blobs before moving staging. No full CI, paid/live inference,
 deployment, migration, or held-out execution. Full pinned formatter/lint
 and integrated offline suite remain required. Do not declare S4/S6 or
 end-to-end development verification complete from the partial pass.
+
+
+### 2026-12-08 — local Windows qualification from staging `00f5017e`
+
+Owner authorized isolated continuation from `00f5017e3d93242d83ca9eceee23c4615f19b6c7`, offline failure consolidation and independent implementation review. Local branch `codex/memory-context-staging-00f5017e` retains that exact parent; no remote update or promotion is implied.
+
+Independent review found stale project tool admissions and a queued native project-content send without a pre-send authority check. The correction shares existing packet/snapshot currentness in `project_voice.py` and extends existing bounded wire admissions in `context_delivery.py`. Follow-up review and regressions preserve empty native generation triggers and reclaim queue capacity on reconnect while denying old events. Two stale integration fakes were completed without relaxing production guards or clock assertions. Nine baseline files received pinned Ruff formatting.
+
+Final Windows Python 3.11.9 offline result: **6,171 passed, 20 skipped, zero failures/errors**. Separate coordinator/native transport selection: **1,074 passed**; clock family: **29 passed** (counts overlap the full suite). Ruff 0.16.5 formatting and lint pass. Eleven new freshness regressions pass. Fresh independent review reports no remaining actionable findings. Four upstream Google Python-support FutureWarnings remain; no unawaited coroutine warning was reported.
+
+Exact changes, failed reproductions, non-qualifying runs, commands, tested-file manifest, independent review and remaining qualification gaps are recorded in [the local verification report](research/MEMORY_CONTEXT_LOCAL_VERIFICATION_2026-12-08.md). Twenty skips include eight real OPA policy tests without a provisioned binary and platform/symlink/interactive Hello exclusions. These are not waived requirements. Native send receipts still do not establish model use or pre-playout factual entailment. Provider-backed, physical voice, hosted CI, held-out and owner acceptance remain outstanding. Gemini voice/persona instructions and model/voice configuration ASTs are unchanged; no alternate renderer, additional model call, schema change or authority expansion. No push, CI invocation, merge, deployment, paid inference, live DB operation or Release 5/main modification.

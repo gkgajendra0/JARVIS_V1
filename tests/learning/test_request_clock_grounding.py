@@ -85,7 +85,7 @@ async def test_text_driver_sends_simulated_clock_in_system_and_payload():
 
     log = SimpleNamespace(event=lambda row: None)
     driver = TextDriver(Client(), log, model="fake")
-    personal = SimpleNamespace(clock_context=clock_at())
+    personal = SimpleNamespace(clock_context=clock_at(), protected=False)
     step = SimpleNamespace(id="arbitrary", text="मेरी योजना", told_at=clock_at().at)
     await driver.reply(
         group="fictional",

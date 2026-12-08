@@ -269,7 +269,9 @@ async def test_pre_send_authorization_is_exact_and_consumed_once(outcome):
     elif outcome == "reconnect":
         connection = book.begin()
     elif outcome == "changed":
-        response = _response(packet={"status": "selected", "facts": [{"text": "other"}]})
+        response = _response(
+            packet={"status": "selected", "facts": [{"text": "other"}]}
+        )
     assert await book.authorize_send(connection, [response]) is (outcome == "current")
     if outcome == "current":
         assert not await book.authorize_send(connection, [response])

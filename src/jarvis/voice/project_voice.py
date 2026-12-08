@@ -1581,9 +1581,79 @@ class VoiceProjectTurns:
         self._wire_transport = observed
         return observed
 
-    def _wire_result(self, tool, payload, transport, *, source, epoch):
-        if self._sync_wire_transport() != transport:
-            raise PermissionError("Project context transport changed")
+    def _dispatch_authority(
+        self,
+        source,
+        epoch,
+        transport,
+        *,
+        outcome=None,
+        store_revision=None,
+        allow_empty_source=False,
+    ):
+        access = self._owner.access
+        revision = access.local_revision
+        store_revision = (
+            access.store.change_revision if store_revision is None else store_revision
+        )
+        packet = (
+            outcome.packet
+            if outcome is not None and outcome.status == "ready"
+            else None
+        )
+
+        def still_current():
+            return (
+                (
+                    self._read_current(source, epoch)
+                    or (
+                        allow_empty_source
+                        and source is None
+                        and self._active()
+                        and self._latest_user() is None
+                        and self._conversation.user_activity_epoch == epoch
+                        and not (
+                            self._speaker_evidence is not None
+                            and self._speaker_evidence.enforcing
+                        )
+                    )
+                )
+                and self._owner.access is access
+                and access.local_revision == revision
+                and access.store.change_revision == store_revision
+                and self._sync_wire_transport() == transport
+                and (packet is None or self._owner.coordinator.validate_current(packet))
+            )
+
+        async def current():
+            try:
+                return (
+                    still_current()
+                    and (source is None or await self._owner_verified(source))
+                    and await asyncio.to_thread(access.current)
+                    and still_current()
+                )
+            except PermissionError:
+                return False
+
+        return current, still_current
+
+    def _wire_result(
+        self,
+        tool,
+        payload,
+        transport,
+        *,
+        source,
+        epoch,
+        outcome=None,
+        store_revision=None,
+    ):
+        current, still_current = self._dispatch_authority(
+            source, epoch, transport, outcome=outcome, store_revision=store_revision
+        )
+        if not still_current():
+            raise PermissionError("Project context no longer current")
         receipt = bind_prepared_context(self._session, tool, payload)
         if transport is not None and (
             receipt is None
@@ -1592,33 +1662,14 @@ class VoiceProjectTurns:
             or receipt.connection is not transport[1]
         ):
             raise PermissionError("Project context transport changed or unbound")
-        if receipt is not None and transport is not None:
-            access = self._owner.access
-            revision = access.local_revision
-
-            def still_current():
-                return (
-                    self._read_current(source, epoch)
-                    and self._owner.access is access
-                    and access.local_revision == revision
-                    and self._sync_wire_transport() == transport
-                )
-
-            async def current():
-                try:
-                    return (
-                        still_current()
-                        and await self._owner_verified(source)
-                        and await asyncio.to_thread(access.current)
-                        and still_current()
-                    )
-                except PermissionError:
-                    return False
-
-            if not receipt.book.admit_prepared(
+        if (
+            receipt is not None
+            and transport is not None
+            and not receipt.book.admit_prepared(
                 receipt, current, still_current=still_current
-            ):
-                raise PermissionError("Project context admission unavailable")
+            )
+        ):
+            raise PermissionError("Project context admission unavailable")
         return receipt
 
     async def prepare(self) -> dict:
@@ -1655,6 +1706,7 @@ class VoiceProjectTurns:
                     transport,
                     source=source,
                     epoch=activity,
+                    outcome=pending.prepared.outcome,
                 )
             except PermissionError:
                 return {"status": "denied", "reason": "context_transport_changed"}
@@ -1671,6 +1723,7 @@ class VoiceProjectTurns:
                     transport,
                     source=source,
                     epoch=activity,
+                    outcome=delivered.outcome,
                 )
             except PermissionError:
                 return {"status": "denied", "reason": "context_transport_changed"}
@@ -1684,7 +1737,12 @@ class VoiceProjectTurns:
         self.metrics.tool_path_turns += 1
         try:
             receipt = self._wire_result(
-                "prepare_project_turn", result, transport, source=source, epoch=activity
+                "prepare_project_turn",
+                result,
+                transport,
+                source=source,
+                epoch=activity,
+                outcome=outcome,
             )
         except PermissionError:
             return {"status": "denied", "reason": "context_transport_changed"}
@@ -2017,6 +2075,11 @@ class VoiceProjectTurns:
             return False
         if not self._read_current(source, epoch):
             return False
+        current, still_current = self._dispatch_authority(
+            source, epoch, transport, outcome=outcome
+        )
+        if not still_current():
+            return False
         result, new_ids = model_view(outcome, self._delivered_ids)
         try:
             stage = await self._inject_closed_context(
@@ -2024,6 +2087,7 @@ class VoiceProjectTurns:
                 "[Project memory from Jarvis for the owner's last request, not "
                 "speech from the owner.] " + json.dumps(result, ensure_ascii=False),
                 request=request(source, result) if request is not None else None,
+                authority=(current, still_current),
             )
         except Exception as exc:  # noqa: BLE001 - fall back to the tool request
             LOGGER.warning(
@@ -2421,6 +2485,9 @@ class VoiceProjectTurns:
             # One extra row tells whether older history exists.
             # Read further back than the recent rows so earlier owner
             # decisions can be kept when newer turns have pushed them out.
+            current, still_current = self._dispatch_authority(
+                source, source_epoch, transport, allow_empty_source=True
+            )
             catalog, entry, sources = await self._owner.coordinator.session_context(
                 limit=DECISION_SCAN_ROWS
             )
@@ -2438,11 +2505,13 @@ class VoiceProjectTurns:
         text = _preload_message(
             entry.title if entry else None, rows, sources, decisions
         )
-        if enforce and not self._read_current(source, source_epoch):
+        if not still_current():
             return
         private_text = bool(text)
         text = "Application clock_context: " + json.dumps(clock.as_dict()) + "\n" + text
-        stage = await self._inject_closed_context(agent, text, private=private_text)
+        stage = await self._inject_closed_context(
+            agent, text, private=private_text, authority=(current, still_current)
+        )
         if (
             not self._still(source_epoch)
             or self._latest_user() is not source
@@ -2486,7 +2555,7 @@ class VoiceProjectTurns:
     _register_injected = None
 
     async def _inject_closed_context(
-        self, agent, text, *, request=None, private=True
+        self, agent, text, *, request=None, private=True, authority=None
     ) -> str:
         """Add context as a COMPLETED exchange: the labelled memory message and
         a short Jarvis acknowledgement.
@@ -2502,9 +2571,7 @@ class VoiceProjectTurns:
         """
         book = context_wire_book(self._session)
         connection = book.connection if book is not None else None
-        if book is not None and (
-            connection is None or not book.content_supported
-        ):
+        if book is not None and (connection is None or not book.content_supported):
             # Local projection updates on a known non-mutable transport do
             # not deliver context. Keep the existing blocking tool path.
             raise RuntimeError("Project context content transport unsupported")
@@ -2537,6 +2604,16 @@ class VoiceProjectTurns:
             note_generation_instructions(request)
         if self._register_injected is not None:
             self._register_injected(ChatContext(items=list(items)))
+        receipt = (
+            PreparedContextMessages(book, connection, tuple(item.id for item in items))
+            if book is not None
+            else None
+        )
+        if book is not None and (
+            authority is None
+            or not book.admit_content(receipt, authority[0], still_current=authority[1])
+        ):
+            raise PermissionError("Project content admission unavailable")
         context = agent.chat_ctx.copy()
         context.items.extend(items)
         await agent.update_chat_ctx(context)
@@ -3168,7 +3245,12 @@ class VoiceProjectTurns:
             }
         try:
             receipt = self._wire_result(
-                "search_project_history", payload, transport, source=turn, epoch=epoch
+                "search_project_history",
+                payload,
+                transport,
+                source=turn,
+                epoch=epoch,
+                store_revision=result.store_revision,
             )
         except PermissionError:
             return {"status": "denied", "reason": "context_transport_changed"}

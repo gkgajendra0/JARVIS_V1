@@ -481,9 +481,7 @@ async def test_preload_requires_receipt_on_observed_transport(lab, outcome):
     book = ContextWireReceipts()
     connection = book.begin()
     book.content_supported = outcome != "unsupported"
-    wake.agent.realtime_llm_session = SimpleNamespace(
-        _jarvis_context_receipts=book
-    )
+    wake.agent.realtime_llm_session = SimpleNamespace(_jarvis_context_receipts=book)
     original = wake.agent.update_chat_ctx
 
     async def update(context):

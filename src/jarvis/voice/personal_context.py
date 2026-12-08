@@ -297,9 +297,7 @@ class PersonalContextSession:
                     not protected or await self.validate_transport_restore()
                 )
 
-            if not book.admit_prepared(
-                receipt, current, still_current=still_current
-            ):
+            if not book.admit_prepared(receipt, current, still_current=still_current):
                 self.close(reason="context_wire_unconfirmed")
                 return {"status": "denied", "reason": "context_wire_unconfirmed"}
             if protected:
@@ -1663,8 +1661,13 @@ class PersonalContextSession:
             return False
         # The authority checks yielded; a reconnect or new tool could have
         # changed the receipt set while the permit was being validated.
-        if self._closed or self._wire_pending or any(
-            not receipt.confirmed(self._agent_session) for receipt in self._wire_receipts
+        if (
+            self._closed
+            or self._wire_pending
+            or any(
+                not receipt.confirmed(self._agent_session)
+                for receipt in self._wire_receipts
+            )
         ):
             self.close(reason="context_wire_unconfirmed")
             return False
