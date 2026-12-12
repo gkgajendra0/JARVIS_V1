@@ -251,7 +251,18 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_sum_squares += sum_squares
             self._current_energy_samples += sample_count
 
-            await source.capture_frame(canonical)
+            try:
+                await source.capture_frame(canonical)
+            except (Exception, asyncio.CancelledError):
+                # Native submission may have partially queued PCM. Settle the SDK
+                # segment once and invalidate its tail, unless interruption already
+                # settled this generation. Preserve the original failure.
+                if generation == self._generation:
+                    try:
+                        self.clear_buffer()
+                    except Exception:
+                        LOGGER.exception("Failed to clear audio after capture failure")
+                raise
             if generation != self._generation:
                 # New captures cannot enter while this submission owns the lock.
                 # Clear the stale source tail without clearing newer audio.
@@ -395,9 +406,6 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             player_active,
             player_stopped,
         )
-        if source is not None:
-            source.clear_queue()
-
         # A first source submission can be in flight with zero accepted samples.
         had_current = self._current_segment_sequence != 0
         current_sequence = self._current_segment_sequence
@@ -423,26 +431,6 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._current_segment_sequence = 0
         self._reset_current_diagnostics()
 
-        if had_current:
-            super().flush()
-            self._last_completed_quality = PlaybackQualitySnapshot(
-                sequence=current_sequence,
-                duration_seconds=current_position,
-                peak_abs=current_peak_abs,
-                rms_dbfs=current_rms_dbfs,
-                interrupted=True,
-            )
-            LOGGER.info(
-                "Playback diagnostic | segment=%s event=finished position=%.3fs "
-                "interrupted=True reason=clear_buffer queued_after=%.3fs",
-                current_sequence,
-                current_position,
-                self._source_queued_duration(source),
-            )
-            self.on_playback_finished(
-                playback_position=current_position,
-                interrupted=True,
-            )
         for segment in pending:
             segment.completed = True
             duration = segment.samples / DEVICE_SAMPLE_RATE
@@ -466,6 +454,28 @@ class MediaDevicesAudioOutput(io.AudioOutput):
                 playback_position=playback_position,
                 interrupted=True,
             )
+        if had_current:
+            super().flush()
+            self._last_completed_quality = PlaybackQualitySnapshot(
+                sequence=current_sequence,
+                duration_seconds=current_position,
+                peak_abs=current_peak_abs,
+                rms_dbfs=current_rms_dbfs,
+                interrupted=True,
+            )
+            LOGGER.info(
+                "Playback diagnostic | segment=%s event=finished position=%.3fs "
+                "interrupted=True reason=clear_buffer queued_after=%.3fs",
+                current_sequence,
+                current_position,
+                self._source_queued_duration(source),
+            )
+            self.on_playback_finished(
+                playback_position=current_position,
+                interrupted=True,
+            )
+        if source is not None:
+            source.clear_queue()
 
     async def aclose(self) -> None:
         if self._closed:

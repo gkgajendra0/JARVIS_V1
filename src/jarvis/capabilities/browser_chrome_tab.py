@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import platform
 import re
 import time
 from dataclasses import dataclass
@@ -161,7 +160,10 @@ class ChromeTabExecutor:
     operations = ("open_chrome_tab",)
 
     def __init__(self, backend=None) -> None:
-        self._backend = backend or ChromeTabBackend()
+        # Injected backends support isolated tests only. The native implementation
+        # is not qualified until blocking COM work has an enforceable deadline.
+        self._execution_enabled = backend is not None
+        self._backend = backend if backend is not None else ChromeTabBackend()
         self.descriptor = CapabilityDescriptor.create(
             capability_id="chrome_tab",
             source_id="browser",
@@ -170,10 +172,12 @@ class ChromeTabExecutor:
             description="Open one blank tab in a verified foreground Chrome window.",
             operations=self.operations,
             metadata={"native_uia_only": True, "global_keyboard": False},
-            execution_enabled=platform.system() == "Windows" or backend is not None,
+            execution_enabled=self._execution_enabled,
         )
 
     def prepare(self, request: CapabilityRequest) -> PreparedCapability:
+        if not self._execution_enabled:
+            raise ValueError("Native Chrome tab execution is not qualified")
         if request.operation != "open_chrome_tab" or request.parameters:
             raise ValueError("Chrome tab accepts no external parameters")
         try:
@@ -199,6 +203,8 @@ class ChromeTabExecutor:
         data = {}
         reason = None
         try:
+            if not self._execution_enabled:
+                raise ChromeTabError("Native Chrome tab execution is not qualified")
             target = ChromeWindow(**prepared.execution_payload)
             if self._backend.foreground() != target:
                 raise ChromeTabError("Chrome window changed after authorization")

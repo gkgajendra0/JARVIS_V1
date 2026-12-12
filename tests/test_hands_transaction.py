@@ -222,3 +222,21 @@ async def test_slow_planner_is_cancelled_on_deadline_or_new_activity(
     with pytest.raises(error):
         await asyncio.wait_for(task, timeout=1)
     await asyncio.wait_for(cancelled.wait(), timeout=1)
+
+@pytest.mark.asyncio
+async def test_completed_plan_observed_after_deadline_is_rejected(monkeypatch) -> None:
+    original_wait = asyncio.wait
+
+    async def delayed_wait(*args, **kwargs):
+        result = await original_wait(*args, **kwargs)
+        await asyncio.sleep(0.03)
+        return result
+
+    monkeypatch.setattr(asyncio, "wait", delayed_wait)
+    wrapped = LeaseAwareHandsPlanner(
+        RecordingPlanner(), lambda: True, call_timeout_seconds=0.01
+    )
+    with pytest.raises(HandsPlanningError, match="timed out"):
+        await wrapped.route(
+            goal="Open an app", recent_user_turns=(), route_groups=_route_groups()
+        )

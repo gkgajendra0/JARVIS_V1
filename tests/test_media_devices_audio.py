@@ -111,3 +111,63 @@ async def test_interruption_during_first_capture_discards_old_generation() -> No
     assert output._current_samples == 480
     assert output._current_segment_sequence == 2
     output.clear_buffer()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [RuntimeError("native failure"), asyncio.CancelledError()]
+)
+async def test_failed_first_submission_settles_once(error) -> None:
+    class Source:
+        queued_duration = 0.0
+
+        async def capture_frame(self, frame):
+            raise error
+
+        def clear_queue(self):
+            pass
+
+    output = MediaDevicesAudioOutput(None, output_device=None)
+    output._source = Source()
+    frame = rtc.AudioFrame(
+        data=bytes(960), sample_rate=48_000, num_channels=1, samples_per_channel=480
+    )
+    with pytest.raises(type(error)):
+        await output.capture_frame(frame)
+    quality = output.last_completed_quality
+    assert quality is not None
+    assert quality.sequence == 1
+    assert quality.interrupted
+    assert output._current_segment_sequence == 0
+    output.flush()
+    output.clear_buffer()
+    assert output.last_completed_quality is quality
+    await asyncio.wait_for(output.wait_for_playout(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_clear_settles_pending_before_current_segment() -> None:
+    class Source:
+        queued_duration = 0.0
+
+        async def capture_frame(self, frame):
+            pass
+
+        def clear_queue(self):
+            pass
+
+    output = MediaDevicesAudioOutput(None, output_device=None)
+    output._source = Source()
+    output._loop = asyncio.get_running_loop()
+    frame = rtc.AudioFrame(
+        data=bytes(960), sample_rate=48_000, num_channels=1, samples_per_channel=480
+    )
+    await output.capture_frame(frame)
+    output.flush()
+    await output.capture_frame(frame)
+    output.clear_buffer()
+    quality = output.last_completed_quality
+    assert quality is not None
+    assert quality.sequence == 2
+    assert quality.interrupted
+    assert not output._segments
+    await asyncio.wait_for(output.wait_for_playout(), timeout=1)

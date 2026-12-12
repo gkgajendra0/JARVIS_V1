@@ -155,6 +155,10 @@ class LeaseAwareHandsPlanner:
                 )
                 if task in done:
                     _require_current(self._is_current, stage=accepting)
+                    if loop.time() >= deadline:
+                        raise HandsPlanningError(
+                            "Hands planning timed out; no further action was started"
+                        )
                     try:
                         return task.result()
                     except (HandsGoalSuperseded, HandsPlanningError):
