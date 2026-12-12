@@ -319,3 +319,45 @@ async def test_research_waits_for_current_activity_not_old_research_request() ->
     assert payload["status"] == "research_not_warranted"
     assert payload["canonical_user_turn_id"] == latest.turn_id
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,query,interrupted,intervening,expected",
+    [
+        ("Snowflake dbt Python", "overseas jobs Snowflake dbt Python", False, False, True),
+        ("Snowflake dbt", "overseas jobs Snowflake dbt", True, False, False),
+        ("Snowflake dbt", "overseas jobs Snowflake dbt", False, True, False),
+        ("Snowflake dbt", "overseas jobs Snowflake Java", False, False, False),
+        ("Snowflake dbt", "unrelated query Snowflake dbt", False, False, False),
+        ("Stop search", "overseas jobs stop search", False, False, False),
+    ],
+)
+async def test_research_clarification_is_one_turn_and_grounded(
+    reply, query, interrupted, intervening, expected
+) -> None:
+    provider = _FakeProvider(
+        ProviderResearchEvidence(sources=(_source("example.com"),))
+    )
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Research overseas jobs")
+    tools = ResearchAgentTools(CurrentResearchService(provider), conversation)
+    question = "What technologies do you use?"
+    pending = await tools.research(
+        "overseas jobs", clarification_question=question
+    )
+    assert pending["status"] == "clarification_required"
+    assert provider.calls == []
+    conversation.accept_turn(
+        ConversationRole.ASSISTANT, question, interrupted=interrupted
+    )
+    if intervening:
+        conversation.accept_turn(ConversationRole.USER, "Other subject")
+    conversation.accept_turn(ConversationRole.USER, reply)
+    payload = await tools.research(query, continue_clarification=True)
+    assert payload["ok"] is expected
+    assert len(provider.calls) == int(expected)
+    duplicate = await tools.research(query, continue_clarification=True)
+    assert duplicate["ok"] is False
+    assert len(provider.calls) == int(expected)
