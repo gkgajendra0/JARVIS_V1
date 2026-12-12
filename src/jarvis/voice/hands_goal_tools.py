@@ -169,9 +169,8 @@ class HandsGoalAgentTools:
         )
 
         while True:
-            if (
-                self._conversation.user_activity_epoch != activity_epoch
-                or (invocation is not None and not invocation.is_current())
+            if self._conversation.user_activity_epoch != activity_epoch or (
+                invocation is not None and not invocation.is_current()
             ):
                 raise HandsGoalSuperseded(
                     "Hands tool call was superseded before its canonical transcript arrived"

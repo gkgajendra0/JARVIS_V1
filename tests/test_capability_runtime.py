@@ -399,7 +399,9 @@ def test_system_status_executes_through_generic_runtime() -> None:
     assert authority.events[:2] == ["authorize:system_status", "consume"]
 
 
-def test_supersession_during_authorization_denies_before_executor(tmp_path: Path) -> None:
+def test_supersession_during_authorization_denies_before_executor(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "note.txt"
     path.write_text("test", encoding="utf-8")
     executor = LocalProjectReadExecutor(ApprovedRootPolicy(project_root=tmp_path))
@@ -422,3 +424,26 @@ def test_supersession_during_authorization_denies_before_executor(tmp_path: Path
     assert result.status is CapabilityStatus.DENIED
     assert result.data == {}
     assert authority.events == ["authorize:read_file", "consume", "audit:denied"]
+
+
+def test_executor_failure_after_authorization_is_audited_not_escaped(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "note.txt"
+    path.write_text("test", encoding="utf-8")
+    executor = LocalProjectReadExecutor(ApprovedRootPolicy(project_root=tmp_path))
+    runtime, authority = build_runtime(executor)
+
+    def broken(prepared):
+        raise OSError("native call failed after the permit was consumed")
+
+    executor.execute = broken
+    with pytest.raises(OSError, match="native call failed"):
+        runtime.execute_operation(
+            session_id="session-1",
+            operation="read_file",
+            parameters={"root": "project", "path": "note.txt"},
+        )
+    # The exception still stops the goal (no retry of an unknown side effect),
+    # but the consumed permit's outcome is audited.
+    assert authority.events == ["authorize:read_file", "consume", "audit:failed"]

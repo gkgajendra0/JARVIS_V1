@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
 import uuid
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -94,6 +97,35 @@ class ResponseRequest:
     activity_epoch: int
     baseline_generation: int
     accepted_generation: int | None
+    # The response whose tool results this provider continuation answers. A
+    # continuation inherits that response's request, never the latest activity.
+    parent_speech_id: str | None = None
+    # Identity could not be established (unmapped tool chain, or a generation
+    # that is indistinguishable from a reply to newer activity). Never current.
+    ambiguous: bool = False
+
+
+# A provider continuation normally follows its dispatched tool results within
+# seconds. An outstanding continuation, or an unresolved ambiguity, expires this
+# long after dispatch so one the provider never sends cannot deny authority
+# indefinitely. Results wait to be dispatched while other speech plays out; that
+# wait is bounded separately.
+RESPONSE_CONTINUATION_TTL_SECONDS = 15.0
+RESPONSE_CONTINUATION_DISPATCH_LIMIT_SECONDS = 120.0
+
+
+@dataclass(slots=True)
+class _PendingContinuation:
+    origin: ResponseRequest | None
+    registered_at: float
+    expires_at: float | None = None
+
+    def expired(self, now: float) -> bool:
+        if self.expires_at is None:
+            return (
+                now >= self.registered_at + RESPONSE_CONTINUATION_DISPATCH_LIMIT_SECONDS
+            )
+        return now >= self.expires_at
 
 
 class ConversationSession:
@@ -112,6 +144,11 @@ class ConversationSession:
         self._user_utterance_generation = 0
         self._response_requests: dict[str, ResponseRequest] = {}
         self._response_requests_enabled = True
+        self._continuations: deque[_PendingContinuation] = deque()
+        self._ambiguous_generations = 0
+        self._ambiguous_until = 0.0
+        self._replied_epoch = 0
+        self._clock: Callable[[], float] = time.monotonic
 
     @property
     def session_id(self) -> str:
@@ -137,8 +174,17 @@ class ConversationSession:
 
         return self._user_utterance_generation
 
-    def bind_response_request(self, speech_id: str) -> None:
-        """Bind once, before dispatch; never infer identity in a tool handler."""
+    def bind_response_request(
+        self, speech_id: str, *, provider_initiated: bool = False
+    ) -> None:
+        """Bind once, before dispatch; never infer identity in a tool handler.
+
+        A provider-initiated generation that follows dispatched tool results is
+        that response chain's continuation: it inherits the originating request
+        (stale if newer activity exists), never the latest activity. When the
+        continuation cannot be told apart from a reply to newer, still
+        unanswered activity, both candidates are bound without authority.
+        """
         if (
             self._status is not ConversationStatus.ACTIVE
             or not self._response_requests_enabled
@@ -146,6 +192,18 @@ class ConversationSession:
             or speech_id in self._response_requests
         ):
             return
+        if provider_initiated:
+            request = self._bind_provider_generation(speech_id)
+            if request is not None:
+                self._store_response_request(request)
+                return
+        request = self._latest_request(speech_id)
+        if request is None:
+            return
+        self._replied_epoch = self._user_activity_epoch
+        self._store_response_request(request)
+
+    def _latest_request(self, speech_id: str) -> ResponseRequest | None:
         latest = next(
             (
                 turn
@@ -161,22 +219,105 @@ class ConversationSession:
             else None
         )
         if accepted is None and self._user_activity_epoch == 0:
-            return
-        self._response_requests[speech_id] = ResponseRequest(
+            return None
+        return ResponseRequest(
             speech_id,
             self._user_activity_epoch,
             self._user_utterance_generation,
             accepted,
         )
+
+    def _ambiguous_request(self, speech_id: str) -> ResponseRequest:
+        return ResponseRequest(
+            speech_id,
+            self._user_activity_epoch,
+            self._user_utterance_generation,
+            None,
+            ambiguous=True,
+        )
+
+    def _bind_provider_generation(self, speech_id: str) -> ResponseRequest | None:
+        now = self._clock()
+        self._continuations = deque(
+            pending for pending in self._continuations if not pending.expired(now)
+        )
+        if self._ambiguous_generations and now >= self._ambiguous_until:
+            self._ambiguous_generations = 0
+        epoch = self._user_activity_epoch
+        if self._continuations:
+            pending = self._continuations.popleft()
+            origin = pending.origin
+            newer_unanswered = self._replied_epoch < epoch and (
+                origin is None or epoch > origin.activity_epoch
+            )
+            if newer_unanswered:
+                # Either this generation or the next one is the continuation;
+                # the other answers the newer activity. Order is not observable.
+                self._ambiguous_generations = 1
+                self._ambiguous_until = now + RESPONSE_CONTINUATION_TTL_SECONDS
+                return self._ambiguous_request(speech_id)
+            if origin is None or origin.ambiguous:
+                return self._ambiguous_request(speech_id)
+            return ResponseRequest(
+                speech_id,
+                origin.activity_epoch,
+                origin.baseline_generation,
+                origin.accepted_generation,
+                parent_speech_id=origin.speech_id,
+            )
+        if self._ambiguous_generations:
+            self._ambiguous_generations -= 1
+            # The pair is resolved: one of the two answered the newer activity.
+            self._replied_epoch = epoch
+            return self._ambiguous_request(speech_id)
+        return None
+
+    def _store_response_request(self, request: ResponseRequest) -> None:
+        self._response_requests[request.speech_id] = request
         if len(self._response_requests) > 256:
             self._response_requests.pop(next(iter(self._response_requests)))
+
+    def note_tool_results(
+        self, origin_speech_ids: tuple[str | None, ...]
+    ) -> Callable[[], None]:
+        """Record tool results whose provider continuation will follow.
+
+        ``origin_speech_ids`` names the response that issued each call (None
+        when the call cannot be mapped). Mixed or unmapped origins make the
+        continuation ambiguous. Call the returned function once the results
+        have been dispatched to the provider; the expiry bound starts then.
+        """
+        if (
+            self._status is not ConversationStatus.ACTIVE
+            or not self._response_requests_enabled
+            or not origin_speech_ids
+        ):
+            return lambda: None
+        origins = {
+            self._response_requests.get(speech_id) if speech_id else None
+            for speech_id in origin_speech_ids
+        }
+        pending = _PendingContinuation(
+            origin=next(iter(origins)) if len(origins) == 1 else None,
+            registered_at=self._clock(),
+        )
+        self._continuations.append(pending)
+        while len(self._continuations) > 16:
+            self._continuations.popleft()
+
+        def dispatched() -> None:
+            if pending.expires_at is None:
+                pending.expires_at = self._clock() + RESPONSE_CONTINUATION_TTL_SECONDS
+
+        return dispatched
 
     def response_request(self, speech_id: str) -> ResponseRequest | None:
         return self._response_requests.get(speech_id)
 
     def response_request_current(self, request: ResponseRequest) -> bool:
         if (
-            self._status is not ConversationStatus.ACTIVE
+            request.ambiguous
+            or self._status is not ConversationStatus.ACTIVE
             or not self._response_requests_enabled
             or self._response_requests.get(request.speech_id) is not request
             or self._user_activity_epoch != request.activity_epoch
@@ -193,6 +334,8 @@ class ConversationSession:
 
     def invalidate_response_requests(self, *, suspend: bool = False) -> None:
         self._response_requests.clear()
+        self._continuations.clear()
+        self._ambiguous_generations = 0
         if suspend:
             self._response_requests_enabled = False
 

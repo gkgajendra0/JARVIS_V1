@@ -23,6 +23,7 @@ from jarvis.knowledge.research import (
     MAX_SEARCH_QUERY_CHARS,
     CurrentResearchService,
     ResearchMode,
+    ResearchSuperseded,
 )
 from jarvis.voice.request_binding import VoiceInvocation, bind_invocation
 
@@ -271,9 +272,7 @@ class ResearchAgentTools:
                 turn = self._latest_user_turn()
             except ResearchToolGroundingError:
                 turn = None
-            if turn is not None and (
-                epoch == 0 or turn.user_activity_epoch == epoch
-            ):
+            if turn is not None and (epoch == 0 or turn.user_activity_epoch == epoch):
                 return turn
             if loop.time() >= deadline:
                 raise ResearchToolGroundingError(
@@ -374,7 +373,9 @@ class ResearchAgentTools:
                 or len(question) > _MAX_CLARIFICATION_QUESTION_CHARS
                 or not question.endswith("?")
             ):
-                raise ResearchToolGroundingError("research clarification is not eligible")
+                raise ResearchToolGroundingError(
+                    "research clarification is not eligible"
+                )
             self._last_clarification_origin = turn.turn_id
             self._pending = _PendingResearch(
                 origin_turn_id=turn.turn_id,
@@ -440,7 +441,16 @@ class ResearchAgentTools:
         async def dispatch():
             if not is_current():
                 raise ResearchToolGroundingError("web research request superseded")
-            return await self._service.research(query, mode=resolved_mode)
+            try:
+                # Currentness is re-checked inside the provider worker, at the
+                # last point before the external request is sent.
+                return await self._service.research(
+                    query, mode=resolved_mode, admission=is_current
+                )
+            except ResearchSuperseded as exc:
+                raise ResearchToolGroundingError(
+                    "web research request superseded"
+                ) from exc
 
         if not is_current():
             raise ResearchToolGroundingError("web research request superseded")

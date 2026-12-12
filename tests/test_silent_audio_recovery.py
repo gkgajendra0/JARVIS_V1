@@ -109,7 +109,9 @@ def setup_recovery(speech):
     return conversation, output, recovery, handle
 
 
-def accept_reply(conversation, output, recovery, handle, evidence, *, interrupted=False):
+def accept_reply(
+    conversation, output, recovery, handle, evidence, *, interrupted=False
+):
     output.started_segment_sequence = evidence.sequence
     output.last_completed_quality = evidence
     handle.chat_items.append(SimpleNamespace(id="assistant-message", role="assistant"))

@@ -52,6 +52,9 @@ class _LeasedOutput:
         self.output = output
         self.current = current
         self.submitted = False
+        # Renderer generation the replay's PCM entered. A clear since then has
+        # already settled it; a later generation may hold newer audio.
+        self.generation: int | None = None
 
     def __getattr__(self, name):
         return getattr(self.output, name)
@@ -59,6 +62,8 @@ class _LeasedOutput:
     async def capture_frame(self, frame) -> None:
         if not self.current():
             raise asyncio.CancelledError
+        if not self.submitted:
+            self.generation = self.output.playback_generation
         self.submitted = True
         # The renderer repeats this check after its capture lock / backpressure
         # wait, before each native submission. A wrapper-only check is not enough.
@@ -81,7 +86,9 @@ class SilentRealtimeAudioRecovery:
         *,
         conversation: ConversationSession,
         output_getter: Callable[[], Any],
-        speech_factory: Callable[[JarvisConfig], ScriptedSpeech] = build_scripted_speech,
+        speech_factory: Callable[
+            [JarvisConfig], ScriptedSpeech
+        ] = build_scripted_speech,
     ) -> None:
         self._config = config
         self._conversation = conversation
@@ -99,20 +106,28 @@ class SilentRealtimeAudioRecovery:
         self._allow_unplayed = allow
         self._replayed = replayed
 
+    @staticmethod
+    def _settle_replay(lease: _RecoveryLease, proxy: _LeasedOutput) -> None:
+        """Settle replay PCM exactly once, never audio from a later generation.
+
+        The renderer's clear settles its open and pending segments as
+        interrupted and advances its generation, so a second call is a no-op.
+        """
+        if not proxy.submitted or proxy.generation is None:
+            return
+        try:
+            if lease.output.playback_generation != proxy.generation:
+                return
+            lease.output.clear_buffer()
+        except Exception:
+            # Never replace the replay's original failure with a cleanup error.
+            LOGGER.exception("Could not settle scripted recovery audio")
+
     def invalidate(self) -> None:
         self._lease = None
         active, self._active_replay = self._active_replay, None
         if active is not None:
-            lease, proxy = active
-            if (
-                proxy.submitted
-                and self._output_getter() is lease.output
-                and lease.output.playback_generation == lease.renderer_generation
-            ):
-                try:
-                    lease.output.clear_buffer()
-                except Exception:
-                    LOGGER.exception("Could not clear invalidated scripted recovery audio")
+            self._settle_replay(*active)
         for task in tuple(self._tasks):
             task.cancel()
 
@@ -128,7 +143,7 @@ class SilentRealtimeAudioRecovery:
         # A new response or system speech invalidates old recovery even when
         # there was no new owner utterance. Bind before any PCM is rendered.
         self.invalidate()
-        if self._closed or event.source != "generate_reply":
+        if self._closed or getattr(event, "source", None) != "generate_reply":
             return
         handle = event.speech_handle
         request = self._conversation.response_request(handle.id)
@@ -151,6 +166,16 @@ class SilentRealtimeAudioRecovery:
             # boundary. Do not attribute its eventual quality to this response.
             return
         self._lease = _RecoveryLease(invocation, output, generation, started)
+
+    def _release_replay(
+        self, lease: _RecoveryLease, proxy: _LeasedOutput, *, settle: bool
+    ) -> None:
+        if self._active_replay is None or self._active_replay[1] is not proxy:
+            # Invalidation already took ownership and settled it.
+            return
+        self._active_replay = None
+        if settle:
+            self._settle_replay(lease, proxy)
 
     def _current(self, lease: _RecoveryLease) -> bool:
         return (
@@ -248,8 +273,11 @@ class SilentRealtimeAudioRecovery:
             return
 
         proxy = _LeasedOutput(lease.output, lambda: self._current(lease))
+        # Ownership is held until the replay's PCM has played out or has been
+        # settled; invalidation in between settles it through this record.
         self._active_replay = (lease, proxy)
         speech = None
+        played = False
         spoken = False
         try:
             speech = self._speech_factory(self._config)
@@ -258,21 +286,27 @@ class SilentRealtimeAudioRecovery:
             LOGGER.warning(
                 "Recovering silent assistant turn | turn_id=%s", turn.turn_id
             )
+            # speak() returns only after the renderer reported the segment's
+            # playback finished (bounded by its playback timeout).
             await speech.speak(proxy, text)
+            played = True
             spoken = self._current(lease)
         except asyncio.CancelledError:
+            self._release_replay(lease, proxy, settle=True)
             raise
         except Exception:
             # A new realtime generation would have no lease from this response.
             # Never retry through that older unguarded fallback.
             LOGGER.exception("Scripted TTS recovery failed | turn_id=%s", turn.turn_id)
+            self._release_replay(lease, proxy, settle=True)
         finally:
             try:
                 if speech is not None:
                     await speech.aclose()
+            except Exception:
+                LOGGER.exception("Scripted TTS close failed | turn_id=%s", turn.turn_id)
             finally:
-                if self._active_replay is not None and self._active_replay[0] is lease:
-                    self._active_replay = None
+                self._release_replay(lease, proxy, settle=not played)
 
         if unplayed and spoken and self._current(lease) and self._replayed is not None:
             recovered = lease.output.last_completed_quality

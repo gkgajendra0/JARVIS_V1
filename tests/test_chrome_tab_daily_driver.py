@@ -83,3 +83,63 @@ def test_native_executor_is_disabled_until_qualified():
         executor.prepare(request())
     prepared = ChromeTabExecutor(Backend()).prepare(request())
     assert not executor.execute(prepared).ok
+
+
+class _NoAuthority:
+    def authorize(self, prepared):
+        raise AssertionError("a disabled capability must not reach Authority")
+
+    def consume(self, authorized):
+        raise AssertionError("a disabled capability must not consume a permit")
+
+    def audit_result(self, **kwargs):
+        raise AssertionError("nothing executed")
+
+    def close(self):
+        pass
+
+
+def _default_chrome_runtime():
+    from jarvis.capabilities.discovery import CapabilityResolver
+    from jarvis.capabilities.runtime import CapabilityRuntime
+
+    executor = ChromeTabExecutor()
+    return CapabilityRuntime(
+        executors=(executor,),
+        resolver=CapabilityResolver((), builtins=(executor.descriptor,)),
+        authority=_NoAuthority(),
+    )
+
+
+def test_default_registration_rejects_execution_before_authority():
+    runtime = _default_chrome_runtime()
+    descriptor = runtime.catalog.by_key("browser:chrome_tab")
+    assert descriptor is not None and not descriptor.execution_enabled
+    result = runtime.execute(request())
+    assert not result.ok
+    assert result.reason == "capability executor is unavailable on this machine"
+
+
+@pytest.mark.asyncio
+async def test_voice_chrome_goal_reports_unavailable_without_any_other_route():
+    from jarvis.conversation import ConversationRole, ConversationSession
+    from jarvis.voice.hands_goal_tools import HandsGoalAgentTools
+
+    class Orchestrator:
+        def __init__(self):
+            self.calls = []
+
+        async def execute_goal(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"ok": True}
+
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Open a new tab in Chrome")
+    orchestrator = Orchestrator()
+    tools = HandsGoalAgentTools(
+        _default_chrome_runtime(), conversation, orchestrator=orchestrator
+    )
+    result = await tools.execute_goal(operation_hint="open_chrome_tab")
+    assert result["status"] == "unavailable"
+    assert orchestrator.calls == []  # no planner, Playwright or shortcut fallback

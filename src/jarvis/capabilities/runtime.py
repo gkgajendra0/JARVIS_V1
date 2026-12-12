@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -59,6 +60,9 @@ from jarvis.hands.registry import HandsCapabilityRegistry
 from jarvis.machine_config import configured_text, load_machine_settings
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class AuthorityBroker(Protocol):
@@ -484,7 +488,34 @@ class CapabilityRuntime:
                 elapsed_ms=(time.monotonic() - started) * 1000.0,
             )
         else:
-            result = executor.execute(prepared)
+            try:
+                result = executor.execute(prepared)
+            except Exception as exc:
+                # The permit is consumed and the action's outcome is unknown.
+                # Audit the failure, then keep the caller's fail-stop behaviour:
+                # the exception still ends the goal, so nothing plans a retry
+                # of a possibly completed side effect.
+                failure = CapabilityResult(
+                    status=CapabilityStatus.FAILED,
+                    capability_key=request.capability_key,
+                    operation=request.operation,
+                    data={},
+                    reason=(
+                        f"capability executor raised {type(exc).__name__}; "
+                        "the action outcome is unknown"
+                    ),
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                )
+                try:
+                    self._authority.audit_result(
+                        session_id=request.session_id,
+                        authorized=authorized,
+                        result=failure,
+                    )
+                except AuditError:
+                    LOGGER.exception("Could not audit a failed capability execution")
+                self._record_result(failure)
+                raise
         try:
             self._authority.audit_result(
                 session_id=request.session_id,

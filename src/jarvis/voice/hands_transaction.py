@@ -163,7 +163,7 @@ class LeaseAwareHandsPlanner:
                         return task.result()
                     except (HandsGoalSuperseded, HandsPlanningError):
                         raise
-                    except Exception as exc:  # noqa: BLE001 - inference boundary
+                    except Exception as exc:
                         LOGGER.warning(
                             "Hands inference failed | error_type=%s",
                             type(exc).__name__,

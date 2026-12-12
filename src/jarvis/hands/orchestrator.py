@@ -725,7 +725,9 @@ class HandsOrchestrator:
             return self._normalize_document_action(action, context)
         if action.operation == "open_chrome_tab":
             if action.parameters or not is_chrome_tab_goal(context.latest_user_text):
-                raise HandsOrchestrationError("Chrome tab requires an exact one-tab goal")
+                raise HandsOrchestrationError(
+                    "Chrome tab requires an exact one-tab goal"
+                )
             return NormalizedAction(action.operation, {})
         if action.operation == "execute_browser_plan":
             return self._normalize_browser_action(action, context)

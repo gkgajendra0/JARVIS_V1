@@ -390,9 +390,7 @@ async def test_research_clarification_is_one_turn_and_grounded(
     conversation.accept_turn(ConversationRole.USER, "Research overseas jobs")
     tools = ResearchAgentTools(CurrentResearchService(provider), conversation)
     question = "What technologies do you use?"
-    pending = await tools.research(
-        "overseas jobs", clarification_question=question
-    )
+    pending = await tools.research("overseas jobs", clarification_question=question)
     assert pending["status"] == "clarification_required"
     assert provider.calls == []
     conversation.accept_turn(
@@ -476,7 +474,9 @@ async def test_expired_clarification_cannot_authorize_search():
     await tools.research("overseas jobs", clarification_question=question)
     tools._pending = replace(tools._pending, expires_at=0.0)
     conversation.accept_turn(ConversationRole.ASSISTANT, question)
-    conversation.accept_turn(ConversationRole.USER, "Search for overseas jobs Snowflake")
+    conversation.accept_turn(
+        ConversationRole.USER, "Search for overseas jobs Snowflake"
+    )
     result = await tools.research(
         "overseas jobs Snowflake", continue_clarification=True
     )

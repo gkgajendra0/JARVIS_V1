@@ -71,3 +71,34 @@ Owner requested all implementation work to be batched, followed by independent C
 Pinned Ruff and complete offline tests; real OPA CI exact head; Windows install isolated from E:\Jarvis\App and live DB, no merge; same audio hardware and Free-only Gemini; 9 original functional tests plus all 6 Hands tests, new tab, repeated app opening, direct and planner volume, simulated 503 with cancellation and fresh next request, research after clarification and cancellation, long English/Hinglish responses with no unsolicited restart, real audible stop measured from deliberate recognition (target <=500 ms), separate standby completion, no false noise interruption, no stale/private leakage. Compare default versus explicit direct comparison using same workload. Cold/warm timing decomposition (transcript/normalization/authority/executor/feedback), warm supported simple Hands target <=2 s internal processing excluding human approval; report misses and provider availability, not just passes. Seven-day normal use remains later acceptance. No automatic promotion.
 
 Remaining limitations at handoff: real physical silence/first audio, language behavior, native UIA support/deadline, cold application latency, and complete research semantics remain unproved. No guarantee of full solution until independent review and qualification. Advanced memory V2 remains paused; Oracle migration separate.
+
+
+## Consolidated investigation batch (on candidate 5c52f541)
+
+Isolated development branch; not installed, not merged, not physically qualified.
+
+### Response-chain identity
+
+LiveKit 1.8.3 creates a fresh speech handle for every provider-initiated generation, including Gemini's automatic reply to tool results (`auto_tool_reply_generation=True`; `_on_generation_created` emits `speech_created` with `user_initiated=False`). The candidate bound every such handle to the newest USER activity, so a continuation of an older tool result could act for a newer request (claim its Hands turn, run a stale model-authored research query under the newer turn's warrant).
+
+`ConversationSession` now keeps a bounded causal ledger. The bridge observes `function_tools_executed`, maps each call to the handle that issued it through the handle's own recorded `FunctionCall`, and registers one pending continuation. The next provider-initiated generation inherits the originating request (`parent_speech_id`), which is simply stale when newer activity exists. When a newer activity is still unanswered, the continuation and the reply to that activity cannot be told apart (order is provider-determined), so both are bound without authority (`ambiguous`), resolving after two generations or 15 s after the results were dispatched. Unmapped or mixed origins are ambiguous. No continuation is expected when LiveKit reuses the handle (no automatic reply generation) or when Gemini NON_BLOCKING results asked for no reply (sent SILENT); BLOCKING results are always answered. `say` and anything created during a transport handoff never bind; Jarvis's own `generate_reply` requests act for the latest accepted request. Handoff and standby discard pending continuations. Cost: when the owner speaks while a tool result is outstanding and the provider has not yet answered, one reply may be denied tool authority; the owner repeats the request. Learning settlement (`memory/reply_settlement.py`) keeps its own chain tracker; it is not merged with this authority ledger.
+
+### Research dispatch boundary
+
+`CurrentResearchService.research(..., admission=...)` evaluates currentness inside the provider worker thread, under a single-shot gate, immediately before the external request. A request queued behind a busy executor, or superseded between the loop's last poll and worker entry, is never sent. After dispatch the request cannot be retracted: the result is discarded and the log records `external_request_sent=True`; the provider may still bill.
+
+### Audio settlement
+
+- Scripted recovery keeps replay ownership until its PCM has played out or been settled. Failure or cancellation after PCM submission settles the renderer segment exactly once (renderer clear, generation-fenced so later audio is never cleared); a cleanup error is logged without replacing the original error. Previously a mid-synthesis failure left the segment open and the next native response inherited it.
+- MediaDevices output settles an open segment when resampling fails mid-response.
+- `LocalAudioOutput` resamples before the SDK counts a segment, so a resampler error cannot leave a counted segment that never finishes.
+- The direct comparison renderer records quality evidence only for a segment that actually started, settles its open segment on lease loss, cancellation during backpressure or capture error, and ignores evidence for completions the SDK itself ignores.
+
+### Other
+
+- `run_atomic_worker` waits with `asyncio.wait`, so repeated cancellation still holds the caller until native work settles without a blind exception handler.
+- Pre-existing quality-gate failures on the candidate were corrected: 5 Ruff lint errors (including an undefined name in a test) and 12 unformatted files. Retained recovery tests were ported to real conversation/request/speech leases; the removed realtime fallback is asserted absent.
+
+### Not verified here
+
+Physical audible stop, native SDK/device behaviour under the new settlement paths, Gemini's actual ordering of continuations versus replies, real provider billing after discard, and native Chrome remain for controlled qualification. Native Chrome execution stays disabled by default.

@@ -54,6 +54,4 @@ def test_observed_volume_hint_normalizes_without_planner() -> None:
 
 def test_volume_alias_does_not_override_conflicting_percent() -> None:
     with pytest.raises(ValueError, match="conflicting fast-path parameters"):
-        canonicalize_fast_parameters(
-            "set_master_volume", {"volume": 50, "percent": 30}
-        )
+        canonicalize_fast_parameters("set_master_volume", {"volume": 50, "percent": 30})

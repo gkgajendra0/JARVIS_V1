@@ -248,7 +248,18 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         source = self._source
         if source is None:
             raise RuntimeError("MediaDevices audio output is not started")
-        for canonical in self._frames_at_canonical_rate(frame):
+        try:
+            canonical_frames = self._frames_at_canonical_rate(frame)
+        except Exception:
+            # A segment already open in this generation would otherwise never
+            # settle, leaving the SDK waiting for its playout indefinitely.
+            if self._current_segment_sequence != 0 and generation == self._generation:
+                try:
+                    self.clear_buffer()
+                except Exception:
+                    LOGGER.exception("Failed to clear audio after resampling failure")
+            raise
+        for canonical in canonical_frames:
             if lease_current is not None and not lease_current():
                 raise asyncio.CancelledError
             if self._closed or generation != self._generation:
@@ -598,7 +609,9 @@ class MediaDevicesConversationRuntime(LocalAudioRuntime):
             apm = getattr(self._media_devices, "_apm", None)
             delay = getattr(self._media_devices, "_delay_estimator", None)
             if apm is None or delay is None:
-                raise RuntimeError("Direct audio comparison requires shared AEC and delay state")
+                raise RuntimeError(
+                    "Direct audio comparison requires shared AEC and delay state"
+                )
             direct = DailyDriverDirectOutput(
                 output_device=output_device, apm=apm, delay_estimator=delay
             )

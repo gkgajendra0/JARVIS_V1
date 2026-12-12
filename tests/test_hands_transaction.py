@@ -263,7 +263,9 @@ async def test_cancellation_resistant_planner_result_is_discarded():
         ResistantPlanner(), lambda: True, call_timeout_seconds=0.02
     )
     task = asyncio.create_task(
-        wrapped.route(goal="Open app", recent_user_turns=(), route_groups=_route_groups())
+        wrapped.route(
+            goal="Open app", recent_user_turns=(), route_groups=_route_groups()
+        )
     )
     await asyncio.wait_for(started.wait(), timeout=1)
     with pytest.raises(HandsPlanningError, match="timed out"):

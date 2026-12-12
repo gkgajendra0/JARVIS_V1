@@ -61,7 +61,9 @@ class ChromeTabBackend:
             or win32gui.IsIconic(hwnd)
             or win32gui.GetClassName(hwnd) != "Chrome_WidgetWin_1"
         ):
-            raise ChromeTabError("foreground window is not an interactive Chrome window")
+            raise ChromeTabError(
+                "foreground window is not an interactive Chrome window"
+            )
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
         process = psutil.Process(pid)
         if process.name().casefold() != "chrome.exe":
@@ -113,7 +115,9 @@ class ChromeTabBackend:
                 stack.append((child, inside_strip, inside_region))
                 child = walker.GetNextSiblingElement(child)
         if len(strips) != 1 or count < 1 or len(buttons) != 1:
-            raise ChromeTabError("one native Chrome tab strip and new-tab button not verified")
+            raise ChromeTabError(
+                "one native Chrome tab strip and new-tab button not verified"
+            )
         return count, buttons[0]
 
     def open_tab(self, target: ChromeWindow) -> dict:
@@ -141,7 +145,9 @@ class ChromeTabBackend:
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if self.foreground() != target:
-                    raise ChromeTabError("Chrome foreground identity changed after invoke")
+                    raise ChromeTabError(
+                        "Chrome foreground identity changed after invoke"
+                    )
                 after, _ = self._native_controls(
                     automation, automation.ElementFromHandle(target.hwnd), target.pid
                 )
@@ -182,7 +188,7 @@ class ChromeTabExecutor:
             raise ValueError("Chrome tab accepts no external parameters")
         try:
             target = self._backend.foreground()
-        except Exception as exc:  # noqa: BLE001 - native API fails closed
+        except Exception as exc:
             raise ValueError("foreground Chrome window unavailable") from exc
         identity = {
             "hwnd": target.hwnd,
@@ -220,9 +226,7 @@ class ChromeTabExecutor:
             status = CapabilityStatus.SUCCEEDED
         except Exception as exc:  # noqa: BLE001 - native boundary fails closed
             status = CapabilityStatus.FAILED
-            reason = (
-                "Chrome tab action was not verified; do not retry automatically"
-            )
+            reason = "Chrome tab action was not verified; do not retry automatically"
             if isinstance(exc, ChromeTabError):
                 reason = str(exc)
         return CapabilityResult(

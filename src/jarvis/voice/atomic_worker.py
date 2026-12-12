@@ -21,11 +21,10 @@ async def run_atomic_worker(
         # cancellation must not release that lock while native work is in flight.
         while not worker.done():
             try:
-                await asyncio.shield(worker)
+                # wait() never raises the worker's own failure; it is observed below.
+                await asyncio.wait({worker})
             except asyncio.CancelledError:
                 continue
-            except Exception:
-                break
         if not worker.cancelled():
             worker.exception()
         raise

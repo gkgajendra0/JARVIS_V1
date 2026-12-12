@@ -29,6 +29,8 @@ from test_project_voice_unvoiced_reply import (
     assistant,
     finish,
     recovery,
+    request,
+    respond,
 )
 
 import jarvis.voice.agent  # registers Jarvis's prompt text
@@ -129,7 +131,8 @@ async def test_recovery_never_speaks_internal_text_even_if_the_gate_allows(text)
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: True, replayed=pytest.fail)
-    r.observe_turn(assistant(text))
+    handle = request(r)
+    r.observe_turn(assistant(r, handle, text))
     await finish(r)
     assert speech.spoken == []
 
@@ -140,12 +143,14 @@ async def test_near_silent_recovery_never_speaks_internal_text():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech)
+    handle = request(r)
     output.play(rms=-70.0, peak=21)  # the live segment: pcm_peak=21
-    r.observe_turn(assistant(LIVE_TRACE))
+    r.observe_turn(assistant(r, handle, LIVE_TRACE))
     await finish(r)
     assert speech.spoken == []
+    handle = respond(r)
     output.play(rms=-70.0, peak=21)
-    r.observe_turn(assistant("Yes?"))  # a genuine reply is still recovered
+    r.observe_turn(assistant(r, handle, "Yes?"))  # a genuine reply is still recovered
     await finish(r)
     assert speech.spoken == ["Yes?"]
 

@@ -16,7 +16,11 @@ from livekit.agents import (
 from livekit.agents.llm import ChatMessage
 
 from jarvis.config import JarvisConfig
-from jarvis.conversation import ConversationSession, ConversationStatus
+from jarvis.conversation import (
+    ConversationRole,
+    ConversationSession,
+    ConversationStatus,
+)
 from jarvis.logging_config import configure_logging
 from jarvis.memory.live_context import LiveContext
 from jarvis.voice.agent import INSTRUCTIONS

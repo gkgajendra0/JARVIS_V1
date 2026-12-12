@@ -194,7 +194,9 @@ def build_production_voice_runtime(
         or config.personal_context_mode != "off"
         or config.personal_learning_mode != "off"
     ):
-        raise ValueError("Direct audio comparison requires project and personal modes off")
+        raise ValueError(
+            "Direct audio comparison requires project and personal modes off"
+        )
     if project_memory_factory is not None and not config.memory_enabled:
         raise ValueError("project voice memory requires canonical memory")
     if config.wake_model_path is None:
@@ -942,7 +944,11 @@ async def _run_from_configuration(
                         if gemini_live_diagnostic_plan is not None
                         else {}
                     ),
-                    **({"direct_audio_comparison": True} if direct_audio_comparison else {}),
+                    **(
+                        {"direct_audio_comparison": True}
+                        if direct_audio_comparison
+                        else {}
+                    ),
                     provider_lifecycle_trigger=lifecycle_trigger,
                     provider_migration_rollback_trigger=rollback_trigger,
                 )
@@ -957,7 +963,11 @@ async def _run_from_configuration(
                         else {}
                     ),
                     self_awareness=self_awareness,
-                    **({"direct_audio_comparison": True} if direct_audio_comparison else {}),
+                    **(
+                        {"direct_audio_comparison": True}
+                        if direct_audio_comparison
+                        else {}
+                    ),
                     provider_lifecycle_trigger=lifecycle_trigger,
                     provider_migration_rollback_trigger=rollback_trigger,
                 )
@@ -1068,7 +1078,9 @@ def main(argv: list[str] | None = None) -> int:
         or args.gemini_live_diagnostic_plan is not None
         or args.reenable_learning_category
     ):
-        parser.error("direct audio comparison requires both personal modes off and no other diagnostic")
+        parser.error(
+            "direct audio comparison requires both personal modes off and no other diagnostic"
+        )
     if args.gemini_live_diagnostic_plan is not None:
         from jarvis.voice.gemini_live_diagnostics import load_live_diagnostic_plan
 

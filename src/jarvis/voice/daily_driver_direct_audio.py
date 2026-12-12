@@ -7,6 +7,7 @@ use. This is a local renderer comparison, not a new speech model or default.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from dataclasses import dataclass
 
@@ -17,6 +18,8 @@ from jarvis.voice.media_devices_audio import (
     MediaDevicesAudioOutput,
     PlaybackQualitySnapshot,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -56,6 +59,22 @@ class DailyDriverDirectOutput(LocalAudioOutput):
             await self._capture_current(frame, generation, lease_current)
 
     async def _capture_current(self, frame, generation, lease_current=None):
+        try:
+            await self._capture_chunks(frame, generation, lease_current)
+        except (Exception, asyncio.CancelledError):
+            # Lease loss, cancellation during backpressure or a resampler error
+            # must not leave this generation's open segment unsettled. A clear
+            # since then already settled it; never touch a later generation.
+            if generation == self._generation and self._current_start is not None:
+                try:
+                    self.clear_buffer()
+                except Exception:
+                    LOGGER.exception(
+                        "Failed to clear direct audio after capture failure"
+                    )
+            raise
+
+    async def _capture_chunks(self, frame, generation, lease_current=None):
         # Based on the Release 5 LabVoiceOutput bounded writer. Native model
         # audio is chunked to 10 ms before the existing forward resampler.
         size = max(1, round(frame.sample_rate * 0.01))
@@ -76,23 +95,30 @@ class DailyDriverDirectOutput(LocalAudioOutput):
                 if room:
                     break
                 await self._drained.wait()
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
+            if self._closed or generation != self._generation:
+                return
             chunk = rtc.AudioFrame(
                 payload[start * 2 : (start + count) * 2],
                 frame.sample_rate,
                 1,
                 count,
             )
-            if self._current_start is None:
+            starting = self._current_start is None
+            await super().capture_frame(chunk)
+            if starting and self._current_start is not None:
+                # Quality evidence exists only for a segment that actually
+                # started, so completion order and evidence stay aligned.
                 self.started_segment_sequence += 1
                 self._quality.append(_Quality(self.started_segment_sequence))
+            if not self._quality:
+                continue
             quality = self._quality[-1]
             peak, squares, samples = MediaDevicesAudioOutput._frame_energy(chunk)
             quality.peak = max(quality.peak, peak)
             quality.squares += squares
             quality.samples += samples
-            if lease_current is not None and not lease_current():
-                raise asyncio.CancelledError
-            await super().capture_frame(chunk)
 
     def _playback_callback(self, outdata, frame_count, time_info, status):
         super()._playback_callback(outdata, frame_count, time_info, status)
@@ -105,7 +131,9 @@ class DailyDriverDirectOutput(LocalAudioOutput):
     def on_playback_finished(
         self, *, playback_position, interrupted, synchronized_transcript=None
     ):
-        if self._quality:
+        # The SDK ignores a completion with no captured segment outstanding;
+        # consuming evidence for it would shift every later attribution.
+        if self._quality and self._pending_playback_count > 0:
             quality = self._quality.popleft()
             self.last_completed_quality = PlaybackQualitySnapshot(
                 sequence=quality.sequence,
