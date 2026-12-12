@@ -171,6 +171,10 @@ class CapabilityAuthorityBroker:
                 permits=PermitRegistry(),
             )
 
+    def prewarm(self) -> None:
+        """Initialize infrastructure only; no session trust, approval or permit."""
+        self._ensure_started()
+
     def _trusted_session_available(self, session_id: str) -> bool:
         with self._lock:
             expires_at = self._trusted_sessions.get(session_id)
