@@ -29,7 +29,11 @@ from jarvis.conversation import (
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
 from jarvis.performance import stages as perf_timing
-from jarvis.voice.execution_context import ExecutedAction, ExecutionContext
+from jarvis.voice.execution_context import (
+    ExecutedAction,
+    ExecutionContext,
+    is_pronoun,
+)
 from jarvis.voice.generic_grounded_hands import GenericGroundedVoiceHandsOrchestrator
 from jarvis.voice.hands_canonical_commands import (
     CanonicalCommand,
@@ -43,7 +47,12 @@ from jarvis.voice.hands_fast_path import (
     normalize_fast_action,
 )
 from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
-from jarvis.voice.hands_proposals import admit, parse_proposals
+from jarvis.voice.hands_proposals import (
+    admit,
+    corroborate,
+    parse_proposals,
+    target_text_for,
+)
 from jarvis.voice.hands_scheduler import PlanStep, is_read_only, run_plan
 from jarvis.voice.hands_transaction import (
     HandsGoalSuperseded,
@@ -624,8 +633,22 @@ class HandsGoalAgentTools:
                 "Hands live proposal not admitted | reason=%s", admission.reason
             )
             return None
+        if len(admission.admitted) > 1 and any(
+            proposal.reference != "none"
+            or any(is_pronoun(value) for value in proposal.parameters.values())
+            for proposal in admission.admitted
+        ):
+            # "Open Calculator and close it": the reference points at an EARLIER
+            # STEP of the same request, which the execution context cannot know
+            # before it runs. Planned, never resolved from older history.
+            LOGGER.info(
+                "Hands live proposal not used | reason=reference inside a "
+                "multi-action request"
+            )
+            return None
         resolved = []
-        for proposal in admission.admitted:
+        for index, proposal in enumerate(admission.admitted):
+            clause = admission.clauses[index]
             resolution = self._context.resolve(
                 generation=generation,
                 operation=proposal.operation,
@@ -645,21 +668,40 @@ class HandsGoalAgentTools:
                     resolution.reason,
                 )
                 return None
-            resolved.append((proposal, resolution))
-        contextual = any(item.kind == "resolved" for _, item in resolved)
+            parameters = (
+                resolution.parameters
+                if resolution.kind == "resolved"
+                else dict(proposal.parameters)
+            )
+            target_text = target_text_for(
+                proposal.operation, parameters, proposal.reference
+            )
+            if not corroborate(
+                proposal.operation, parameters, clause, target_text=target_text
+            ):
+                LOGGER.info(
+                    "Hands live proposal not corroborated; planner decides | "
+                    "operation=%s | step=%s",
+                    proposal.operation,
+                    index,
+                )
+                return None
+            resolved.append((proposal, resolution, clause))
+        contextual = any(item.kind == "resolved" for _, item, _ in resolved)
         mode = "live_proposal_context" if contextual else "live_proposal"
         LOGGER.info(
             "Hands live proposal admitted | actions=%s | contextual=%s",
-            ",".join(proposal.operation for proposal, _ in resolved),
+            ",".join(proposal.operation for proposal, _, _ in resolved),
             contextual,
         )
         if len(resolved) == 1:
-            proposal, resolution = resolved[0]
+            proposal, resolution, clause = resolved[0]
             try:
                 result = await execute_fast_hint(
                     orchestrator,
                     session_id=self._conversation.session_id,
-                    goal=turn.text,
+                    # Values are grounded in the bound clause only.
+                    goal=clause,
                     recent_user_turns=recent_user_turns,
                     operation_hint=proposal.operation,
                     parameters=_decode_fast_parameters(
@@ -676,6 +718,8 @@ class HandsGoalAgentTools:
                 return self._outcome_unknown_result(exc)
             if result is not None and not is_current():
                 result = _superseded_execution(result, governed_ledger)
+            if result is not None:
+                result["goal"] = turn.text
             return result
         return await self._execute_live_plan(
             orchestrator=orchestrator,
@@ -699,10 +743,11 @@ class HandsGoalAgentTools:
         # Ground and normalise EVERY step before the first one runs.
         steps: list[PlanStep] = []
         normalized_actions = []
-        for index, (proposal, resolution) in enumerate(resolved):
+        for index, (proposal, resolution, clause) in enumerate(resolved):
             normalized = await normalize_fast_action(
                 orchestrator,
-                goal=turn.text,
+                # Values are grounded in the action's own clause only.
+                goal=clause,
                 recent_user_turns=recent_user_turns,
                 operation=proposal.operation,
                 parameters=_decode_fast_parameters(json.dumps(resolution.parameters)),
@@ -749,15 +794,30 @@ class HandsGoalAgentTools:
         failed = next(
             (step for step in outcome.steps if step.status != "succeeded"), None
         )
+        if outcome.superseded:
+            status = "superseded"
+            LOGGER.info(
+                "Hands live plan superseded | completed=%s | total=%s",
+                sum(step.status == "succeeded" for step in outcome.steps),
+                len(outcome.steps),
+            )
+        else:
+            status = "succeeded" if outcome.ok else "failed"
         return {
             "ok": outcome.ok,
-            "status": "succeeded" if outcome.ok else "failed",
+            "status": status,
             "goal": turn.text,
             "completed_steps": sum(
                 step.status == "succeeded" for step in outcome.steps
             ),
             "failed_operation": None if failed is None else failed.operation,
-            "reason": None if failed is None else (failed.reason or failed.status),
+            "reason": (
+                "A newer request replaced this one; report only the completed steps."
+                if outcome.superseded
+                else None
+                if failed is None
+                else (failed.reason or failed.status)
+            ),
             "results": results,
             "step_outcomes": [
                 {"operation": step.operation, "status": step.status}

@@ -3,41 +3,39 @@
 Gemini Live already understands the utterance (and the conversation) before it
 calls ``use_computer``. Asking a second model to route and plan the same single
 action costs two more cloud calls, and on the free tier those calls were the
-only failures in the 12 Dec acceptance run (7x HTTP 429, 2x client timeout) while
-every locally admitted action succeeded.
+only failures in the 12 Dec acceptance run (7x HTTP 429, 2x client timeout).
 
-A proposal is UNTRUSTED. It is admitted only through the same independent checks
-the cloud planner's output already goes through, plus evidence checks the
-planner's output never had:
+A proposal is UNTRUSTED. Since the 13 Dec stability release it is admitted only
+when it is INDEPENDENTLY CORROBORATED; a model's choice of operation is never
+accepted on its own (an evidence quote such as "Mute" is equally consistent with
+``unmute_master_volume``):
 
-1. The operation is a registered single-action capability with a typed contract.
-2. The proposal quotes ``evidence``: the user's own words for the action. The
-   quote must occur in the accepted canonical USER transcript (script- and
-   punctuation-insensitive) and must contain at least one word that is not just
-   a parameter value, a filler or the assistant's name - it has to point at the
-   requested action, not only at a target.
-3. The request has one clause per proposed action: a single-clause utterance admits
-   exactly one action; a multi-clause utterance must have every clause covered by
-   some action's evidence (otherwise part of the request would silently be
-   dropped) and at most four actions.
-4. Parameters are typed, then grounded by the existing normaliser (numbers,
-   materials, app entity resolution) against the transcript, or - for
-   ``previous_target``/``previous_action`` references - against the verified
-   execution context, whose values are grounded in the utterance that produced
-   them.
-5. Authority, a fresh single-use permit, executor re-resolution and verified
+1. Transcript level: no negation, no condition ("if", "agar", "jab", ...), no
+   question. Those requests go to the planner (or a clarification).
+2. Clause binding: the utterance is split into request clauses; there must be
+   exactly one proposal per clause, IN THE SPOKEN ORDER, and proposal ``i``'s
+   evidence must quote clause ``i`` only. One action can never cover two clauses
+   and actions cannot be reordered.
+3. Corroboration (:func:`corroborate`): the deterministic canonical command
+   grammar (``hands_canonical_commands``) must derive the SAME operation and the
+   SAME parameter values from that clause alone - after substituting the verified
+   context target for a reference word ("close it", "बंद कर दो", "usko 40%").
+   Values therefore come from the user's current words for that clause; an older
+   value from the execution context or from another clause cannot satisfy it.
+4. Parameters are then typed and grounded again by the existing normaliser
+   against the bound clause (plus only the verified target identity), and
+   Authority, a fresh single-use permit, executor re-resolution and verified
    postconditions apply unchanged at execution.
 
-Wrong-operation risk is the same class as the cloud planner choosing a wrong
-operation (both are model choices); the evidence and clause checks reduce it, the
-Authority/permit/postcondition layer bounds it, and anything inadmissible falls
-back to the planner (or a clarification) before any execution.
+Anything that cannot be corroborated is not executed from the proposal: the
+request falls back to the existing planner path (generic AI planning) before any
+side effect. The fast path is therefore restricted to clauses the deterministic
+grammar can verify; that restriction is deliberate (13 Dec brief, finding A).
 """
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,13 +44,48 @@ from jarvis.voice.hands_canonical_commands import (
     _CONJUNCTIONS,
     _LEADING_FILLERS,
     _NEGATIONS,
+    _REFERENCE_TARGETS,
     _TRAILING_PARTICLES,
     WAKE_VOCATIVES,
     _clauses,
     _normalise,
+    command_agrees,
+    parse_canonical_command,
 )
 
 MAX_ACTIONS = 4
+# A condition makes the action depend on state the proposal does not check.
+_CONDITIONS = frozenset(
+    {
+        "if",
+        "unless",
+        "when",
+        "whenever",
+        "until",
+        "agar",
+        "agr",
+        "jab",
+        "jabki",
+        "अगर",
+        "जब",
+        "यदि",
+        "yadi",
+    }
+)
+# "phir se" / "फिर से" means "again", not the conjunction "then".
+_AGAIN_PAIRS = frozenset({("phir", "se"), ("fir", "se"), ("फिर", "से")})
+# Aspect words that do not change WHICH action is meant ("now", "again", "also").
+_ASPECT_LEADING = frozenset(
+    {"ab", "abhi", "अब", "अभी", "now", "dobara", "दोबारा", "wapas", "वापस", "again"}
+)
+_ASPECT_TRAILING = frozenset(
+    {"again", "dobara", "दोबारा", "wapas", "वापस", "bhi", "भी", "abhi", "अभी", "too"}
+)
+# The noun the canonical grammar uses for a level operation's implicit target.
+_LEVEL_TARGET = {
+    "set_master_volume": "volume",
+    "set_display_brightness": "brightness",
+}
 REFERENCES = frozenset({"none", "previous_target", "previous_action"})
 _FILLERS = (
     _LEADING_FILLERS
@@ -116,7 +149,11 @@ def request_clauses(text: str) -> tuple[str, ...]:
     out: list[str] = []
     for clause in _clauses(_normalise(text)):
         current: list[str] = []
-        for token in clause:
+        for index, token in enumerate(clause):
+            following = clause[index + 1] if index + 1 < len(clause) else ""
+            if (token, following) in _AGAIN_PAIRS:
+                current.append(token)
+                continue
             if token in _CONJUNCTIONS:
                 if current:
                     out.append(" ".join(current))
@@ -208,49 +245,101 @@ def admit(
     *,
     proposable: frozenset[str],
 ) -> Admission:
-    """Structural admission (steps 1-3). Grounding and Authority happen later."""
+    """Structural admission (steps 1-2). Corroboration needs the context target
+    and is done per proposal by :func:`corroborate` after context resolution."""
 
     if not proposals:
         return Admission(reason="no proposal")
     if len(proposals) > MAX_ACTIONS:
         return Admission(reason="too many actions")
-    transcript_tokens = _tokens(transcript)
-    if any(token in _NEGATIONS for token in _normalise(transcript).split()):
+    normalized = _normalise(transcript)
+    words = normalized.split()
+    if any(token in _NEGATIONS for token in words):
         return Admission(reason="negated request goes to the planner")
+    if any(token in _CONDITIONS for token in words):
+        return Admission(reason="conditional request goes to the planner")
+    if "?" in transcript:
+        return Admission(reason="a question is not an instruction")
     clauses = request_clauses(transcript)
     if not clauses:
         return Admission(reason="no request clause")
-    if len(clauses) == 1 and len(proposals) != 1:
-        return Admission(reason="one request clause but several actions")
-    if len(proposals) > len(clauses):
-        return Admission(reason="more actions than request clauses")
-    covered: set[int] = set()
-    for proposal in proposals:
+    if len(proposals) != len(clauses):
+        return Admission(reason="actions do not correspond one-to-one to clauses")
+    for index, proposal in enumerate(proposals):
         if proposal.operation not in proposable:
             return Admission(reason=f"operation not proposable: {proposal.operation}")
         if proposal.reference not in REFERENCES:
             return Admission(reason="unknown reference kind")
         evidence = _tokens(proposal.evidence)
-        if not evidence or not _contains(transcript_tokens, evidence):
+        if not evidence or not _contains(_tokens(transcript), evidence):
             return Admission(reason="evidence is not a quote of the user's words")
-        action_words = [
-            token
-            for token in evidence
-            if token not in _value_tokens(proposal.parameters)
-            and token not in {_tokens(word)[0] for word in _FILLERS if _tokens(word)}
-            and not re.fullmatch(r"\d+(?:\.\d+)?", token)
-        ]
-        if not action_words:
-            return Admission(reason="evidence names no action")
-        hit = [
-            index
-            for index, clause in enumerate(clauses)
-            if _contains(_tokens(clause), evidence)
-            or _contains(evidence, _tokens(clause))
-        ]
-        if not hit:
-            return Admission(reason="evidence spans several clauses")
-        covered.update(hit)
-    if len(covered) != len(clauses):
-        return Admission(reason="part of the request is not covered by any action")
+        if not _contains(_tokens(clauses[index]), evidence):
+            return Admission(
+                reason="evidence does not quote the clause at the action's position"
+            )
     return Admission(admitted=tuple(proposals), clauses=clauses)
+
+
+def _strip_aspect(tokens: list[str]) -> list[str]:
+    result = list(tokens)
+    changed = True
+    while changed and result:
+        changed = False
+        if tuple(result[:2]) in _AGAIN_PAIRS:
+            result = result[2:]
+            changed = True
+        elif result and result[0] in _ASPECT_LEADING:
+            result = result[1:]
+            changed = True
+    while result and result[-1] in _ASPECT_TRAILING:
+        result = result[:-1]
+    return result
+
+
+def target_text_for(
+    operation: str, parameters: dict[str, Any], reference: str
+) -> str | None:
+    """The verified target a reference stands for, as the grammar names it."""
+
+    if reference == "none":
+        return None
+    app = parameters.get("app")
+    if isinstance(app, str) and app.strip():
+        return app.strip()
+    if reference == "previous_action":
+        return _LEVEL_TARGET.get(operation)
+    return None
+
+
+def corroborate(
+    operation: str,
+    parameters: dict[str, Any],
+    clause: str,
+    *,
+    target_text: str | None = None,
+) -> bool:
+    """True only if the deterministic grammar derives exactly this action from
+    the clause (with ``target_text`` standing in for a reference)."""
+
+    tokens = _strip_aspect(_normalise(clause).split())
+    if not tokens:
+        return False
+    # The clause on its own first: an explicitly named target or value always
+    # wins; the context target is only tried where the clause has none.
+    candidates: list[str] = [" ".join(tokens)]
+    if target_text:
+        target = _normalise(target_text)
+        replaced = [
+            target if token in _REFERENCE_TARGETS else token for token in tokens
+        ]
+        if replaced != tokens:
+            candidates.append(" ".join(replaced))
+        else:
+            # Verb-only follow-ups: "बंद कर दो" / "30% kar do" (target first,
+            # Hindi word order) or "close" (target last, English word order).
+            candidates.append(f"{target} {' '.join(tokens)}")
+            candidates.append(f"{' '.join(tokens)} {target}")
+    return any(
+        command_agrees(parse_canonical_command(candidate), operation, parameters)
+        for candidate in candidates
+    )

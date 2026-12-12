@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -161,6 +162,33 @@ def _whole_goal_matches(operation: str, goal: str, parameters: dict[str, Any]) -
     return command_agrees(parse_canonical_command(goal), operation, parameters)
 
 
+def _phrase_tokens(value: object) -> list[str]:
+    return re.sub(r"[^\w]+", " ", str(value).casefold()).split()
+
+
+def _target_phrase_covered(parameters: dict[str, Any], normalized) -> bool:
+    """A fast-path app phrase may not carry words beyond the resolved app's name.
+
+    The resolver can find "Notepad" inside "riya ne kaha notepad" (reported
+    speech) because it searches the transcript for app mentions. On the fast
+    path the phrase IS the target, so a phrase with more words than the resolved
+    display name is not a plain target and goes to the planner instead (13 Dec
+    stability brief, finding A: quoted/reported instructions).
+    """
+
+    spoken = parameters.get("app")
+    if not isinstance(spoken, str) or normalized is None:
+        return True
+    names = [
+        str(item.get("display_name") or "")
+        for item in normalized.entity_trace
+        if item.get("kind", "app") == "app" and item.get("display_name")
+    ]
+    if not names:
+        return True
+    return len(_phrase_tokens(spoken)) <= max(len(_phrase_tokens(n)) for n in names)
+
+
 async def normalize_fast_action(
     orchestrator: VoiceHandsOrchestrator,
     *,
@@ -222,11 +250,19 @@ async def normalize_fast_action(
             else latest
         )
         with perf_timing.stage("grounding"):
-            return await asyncio.to_thread(
+            normalized = await asyncio.to_thread(
                 orchestrator._normalize_action,
                 action,
                 GroundingContext(grounding_text, recent_user_turns),
             )
+        if not _target_phrase_covered(action.parameters, normalized):
+            LOGGER.info(
+                "Hands fast hint rejected before execution | operation=%s | "
+                "reason=spoken target has words the resolved app does not explain",
+                operation,
+            )
+            return None
+        return normalized
     except (HandsOrchestrationError, TypeError, ValueError) as exc:
         LOGGER.info(
             "Hands fast hint rejected before execution | operation=%s | reason=%s",

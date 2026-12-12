@@ -581,6 +581,7 @@ class GeminiStructuredOutputClient:
                 cooldown,
             )
             raise ProviderRateLimited(cooldown, sent=False)
+        cooldown_epoch = GEMINI_PLANNER_COOLDOWN.begin()
         try:
             response = await self._create(
                 input_payload=input_payload,
@@ -594,7 +595,7 @@ class GeminiStructuredOutputClient:
                 wait = GEMINI_PLANNER_COOLDOWN.note_rate_limit(info)
                 raise ProviderRateLimited(wait, sent=True) from exc
             raise
-        GEMINI_PLANNER_COOLDOWN.note_success()
+        GEMINI_PLANNER_COOLDOWN.note_success(cooldown_epoch)
         elapsed_ms = (time.perf_counter() - started) * 1000
         usage, usage_seen = _gemini_usage(response)
         connection = _CONNECTION_STATE.get() or {}

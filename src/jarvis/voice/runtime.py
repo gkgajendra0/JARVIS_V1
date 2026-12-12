@@ -1484,6 +1484,10 @@ class VoiceRuntimeController:
                 and not self._shutdown.is_set()
             ):
                 self._note_wake_session_without_user_turn()
+            if speech_confirm_task is not None and not speech_confirm_task.done():
+                # An unconfirmed speech window must not outlive its session.
+                speech_confirm_task.cancel()
+                await asyncio.gather(speech_confirm_task, return_exceptions=True)
             if wake_ack_task is not None and not wake_ack_task.done():
                 wake_ack_task.cancel()
                 await asyncio.gather(wake_ack_task, return_exceptions=True)

@@ -109,13 +109,6 @@ def test_live_proposal_admitted_for_quoted_request(
     [
         ("Okay. Andhra Bank", "close_app", {"app": "it"}, "band kar do", "not a quote"),
         (
-            "Set volume to 50%",
-            "set_master_volume",
-            {"percent": 50},
-            "50%",
-            "no action word",
-        ),
-        (
             "Don't close Notepad",
             "close_app",
             {"app": "Notepad"},
@@ -131,6 +124,21 @@ def test_live_proposal_rejected(transcript, op, params, evidence, why):
         pytest.skip(f"{op} not proposable in this build")
     admission = admit(_single(op, params, evidence), transcript, proposable=PROPOSABLE)
     assert not admission.ok, why
+
+
+def test_value_only_quote_is_judged_by_clause_corroboration():
+    # 13 Dec stability release: the "evidence names an action word" heuristic was
+    # replaced by corroboration of the whole bound clause by the deterministic
+    # grammar (finding A), so the decision moved from admit() to corroborate().
+    from jarvis.voice.hands_proposals import corroborate
+
+    proposal = _single("set_master_volume", {"percent": 50}, "50%")
+    admission = admit(proposal, "Set volume to 50%", proposable=PROPOSABLE)
+    assert admission.ok
+    clause = admission.clauses[0]
+    assert corroborate("set_master_volume", {"percent": 50}, clause)
+    assert not corroborate("set_master_volume", {"percent": 70}, clause)
+    assert not corroborate("set_display_brightness", {"percent": 50}, clause)
 
 
 def test_cross_script_loanword_quote_fails_closed_to_planner():
@@ -267,7 +275,9 @@ def test_close_it_resolves_to_single_open_app_with_verified_identity():
     assert res.kind == "resolved"
     assert res.parameters["app"] == "Notepad"
     assert res.identity == {"app_id": "notepad.exe"}
-    assert res.grounding_text == "Notepad kholo"
+    # 13 Dec (finding B): only the verified target identity is carried forward,
+    # never the earlier utterance with its obsolete values.
+    assert res.grounding_text == "Notepad"
 
 
 def test_open_it_again_after_close():
@@ -300,7 +310,9 @@ def test_multiple_plausible_targets_ask_instead_of_choosing_by_recency():
     res = ctx.resolve(
         generation=3,
         operation="close_app",
-        parameters={"app": "बंद"},
+        # 13 Dec (finding B): an explicitly named target now always wins over
+        # context, so the referring form is a pronoun (was the verb "बंद").
+        parameters={"app": "it"},
         reference="previous_target",
         domain_of=_domain,
     )

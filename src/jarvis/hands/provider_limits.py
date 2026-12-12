@@ -131,6 +131,9 @@ class ProviderCooldown:
         self._lock = threading.Lock()
         self._until = 0.0
         self._last: RateLimitInfo | None = None
+        # Incremented by every 429; a success only reopens the gate if no 429
+        # arrived after that request was sent (late responses are concurrent).
+        self._epoch = 0
 
     def remaining_s(self) -> float:
         with self._lock:
@@ -151,6 +154,7 @@ class ProviderCooldown:
         with self._lock:
             self._until = max(self._until, self._clock() + wait)
             self._last = info
+            self._epoch += 1
         LOGGER.warning(
             "Hands provider rate limited | scope=%s | quota_ids=%s | quota_values=%s | "
             "retry_after_s=%s | cooldown_s=%.1f",
@@ -162,8 +166,20 @@ class ProviderCooldown:
         )
         return wait
 
-    def note_success(self) -> None:
+    def begin(self) -> int:
+        """Token for a request about to be sent (see :meth:`note_success`)."""
+
         with self._lock:
+            return self._epoch
+
+    def note_success(self, started_epoch: int | None = None) -> None:
+        """Reopen the gate after a success - unless a 429 was recorded after the
+        successful request was sent. An older in-flight request that succeeds
+        late proves nothing about the provider's current refusal."""
+
+        with self._lock:
+            if started_epoch is not None and started_epoch != self._epoch:
+                return
             self._until = 0.0
 
 

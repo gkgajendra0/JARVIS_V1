@@ -77,9 +77,13 @@ class PlanOutcome:
     steps: list[PlanStep] = field(default_factory=list)
     batches: list[list[int]] = field(default_factory=list)
 
+    superseded: bool = False
+
     @property
     def ok(self) -> bool:
-        return all(step.status == "succeeded" for step in self.steps)
+        return not self.superseded and all(
+            step.status == "succeeded" for step in self.steps
+        )
 
 
 def schedule(steps: list[PlanStep]) -> list[list[int]]:
@@ -118,9 +122,12 @@ async def run_plan(
     is_current: Callable[[], bool],
     verified: Callable[[CapabilityResult], bool],
 ) -> PlanOutcome:
+    from jarvis.voice.hands_transaction import HandsGoalSuperseded
+
     outcome = PlanOutcome(steps=steps, batches=schedule(steps))
     for batch in outcome.batches:
         if not is_current():
+            outcome.superseded = True
             for index in batch:
                 steps[index].reason = "a newer request replaced this one"
             break
@@ -140,6 +147,24 @@ async def run_plan(
                     step.status, step.result = "outcome_unknown", exc.result
                     step.reason = "the action may or may not have happened"
                     return
+                except HandsGoalSuperseded:
+                    # The lease refused to START this step: nothing happened.
+                    outcome.superseded = True
+                    step.reason = "a newer request replaced this one"
+                    return
+                except Exception as exc:  # noqa: BLE001 - contain, never retry
+                    # An executor/runtime fault after dispatch: the effect is not
+                    # known, so it is reported as unknown and never retried.
+                    LOGGER.warning(
+                        "Hands plan step raised | operation=%s | error_type=%s",
+                        step.operation,
+                        type(exc).__name__,
+                    )
+                    step.status = "outcome_unknown"
+                    step.reason = (
+                        "the action failed unexpectedly; its effect is unknown"
+                    )
+                    return
             step.result = result
             step.status = "succeeded" if result.ok and verified(result) else "failed"
             step.reason = "" if step.status == "succeeded" else str(result.reason or "")
@@ -151,6 +176,10 @@ async def run_plan(
             )
         awaitables: list[Awaitable[None]] = [run_one(index) for index in batch]
         await asyncio.gather(*awaitables)
-        if any(steps[i].status != "succeeded" for i in batch):
+        if outcome.superseded or any(steps[i].status != "succeeded" for i in batch):
             break
+    if not is_current():
+        # Results that completed after a newer request arrived are reported as
+        # superseded, never announced as the current request's completion.
+        outcome.superseded = True
     return outcome

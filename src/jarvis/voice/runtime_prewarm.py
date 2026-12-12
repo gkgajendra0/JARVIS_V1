@@ -23,9 +23,9 @@ import asyncio
 import logging
 import os
 import platform
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 LOGGER = logging.getLogger(__name__)
@@ -150,19 +150,35 @@ async def run_prewarm(
         raise ValueError("prewarm concurrency must be between 1 and 8")
     started = time.perf_counter()
     loop = asyncio.get_running_loop()
-    executor = ThreadPoolExecutor(
-        max_workers=min(max_workers, len(tasks)), thread_name_prefix="jarvis-prewarm"
-    )
-    futures = [
-        loop.run_in_executor(executor, _run_one, name, task) for name, task in tasks
-    ]
-    try:
-        done, pending = await asyncio.wait(futures, timeout=join_timeout_seconds)
-    finally:
-        # Never cancel running threads (they may own the broker lock); just stop
-        # accepting work. Overrunning tasks finish in the background.
-        executor.shutdown(wait=False, cancel_futures=True)
-    outcomes = [future.result() for future in done if not future.cancelled()]
+    # Daemon threads, not a ThreadPoolExecutor: executor workers are joined at
+    # interpreter exit, so one hung prewarm call (COM, a CLI) would block JARVIS
+    # shutdown indefinitely (13 Dec stability review). Overrunning tasks are never
+    # cancelled (they may hold the broker lock); they just cannot delay exit.
+    gate = threading.BoundedSemaphore(min(max_workers, len(tasks)))
+    futures: list[asyncio.Future[PrewarmOutcome]] = []
+
+    def start(name: str, task: Callable[[], str]) -> None:
+        future: asyncio.Future[PrewarmOutcome] = loop.create_future()
+        futures.append(future)
+
+        def settle(outcome: PrewarmOutcome) -> None:
+            if not future.done():
+                future.set_result(outcome)
+
+        def run() -> None:
+            with gate:
+                outcome = _run_one(name, task)
+            try:
+                loop.call_soon_threadsafe(settle, outcome)
+            except RuntimeError:  # loop already closed: nobody is waiting
+                pass
+
+        threading.Thread(target=run, name=f"jarvis-prewarm-{name}", daemon=True).start()
+
+    for name, task in tasks:
+        start(name, task)
+    done, pending = await asyncio.wait(futures, timeout=join_timeout_seconds)
+    outcomes = [future.result() for future in done]
     if pending:
         LOGGER.warning(
             "Startup prewarm join timed out | pending=%s | timeout_s=%.0f",

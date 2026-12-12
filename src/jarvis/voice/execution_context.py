@@ -191,6 +191,15 @@ class ExecutionContext:
     ) -> Resolution:
         field_name = entity_field(operation)
         needs_target = field_name is not None and is_pronoun(parameters.get(field_name))
+        explicit = (
+            field_name is not None
+            and isinstance(parameters.get(field_name), str)
+            and bool(str(parameters.get(field_name)).strip())
+            and not needs_target
+        )
+        if reference == "previous_target" and explicit:
+            # A target the user named explicitly always wins over context.
+            return Resolution("unchanged", parameters=dict(parameters))
         if reference == "previous_action":
             return self._resolve_action(generation, operation, parameters, domain_of)
         if reference == "previous_target" or needs_target:
@@ -268,7 +277,9 @@ class ExecutionContext:
             "resolved",
             parameters=resolved,
             identity=dict(salient.identity),
-            grounding_text=salient.source_text,
+            # Provenance: only the verified target identity is carried forward,
+            # never the earlier utterance (its other values are obsolete).
+            grounding_text=str(target),
         )
 
     def _resolve_action(
@@ -286,13 +297,14 @@ class ExecutionContext:
                 reason="no recent verified action",
             )
         base = entries[-1]
-        same_domain = base.domain and base.domain == str(domain_of(operation) or "")
-        if operation != base.operation and not same_domain:
+        if operation != base.operation:
+            # "Change/repeat the previous action" keeps its operation; a different
+            # operation is a new request and is planned, not inherited.
             return Resolution(
                 "unsupported",
                 reason="proposal does not continue the previous verified action",
             )
-        merged = dict(base.parameters) if operation == base.operation else {}
+        merged = dict(base.parameters)
         field_name = entity_field(operation)
         if field_name and field_name in base.parameters and field_name not in merged:
             merged[field_name] = base.parameters[field_name]
@@ -300,9 +312,10 @@ class ExecutionContext:
             if value is None or (key == field_name and is_pronoun(value)):
                 continue
             merged[key] = value
+        target = merged.get(field_name) if field_name else None
         return Resolution(
             "resolved",
             parameters=merged,
             identity=dict(base.identity),
-            grounding_text=base.source_text,
+            grounding_text=str(target) if isinstance(target, str) else "",
         )

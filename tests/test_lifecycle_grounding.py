@@ -60,6 +60,9 @@ async def test_ungrounded_standby_asks_first_and_does_not_transition(text):
 async def test_short_affirmative_confirms_a_standby_question_only_within_window():
     tools, conversation, calls, clock = _standby("Okay. Andhra Bank")
     await _invoke(tools)
+    # 13 Dec stability brief (D): a confirmation must answer the question JARVIS
+    # actually asked, so the assistant's question turn is now part of the setup.
+    conversation.accept_turn(ConversationRole.ASSISTANT, "Shall I stand by?")
     conversation.accept_turn(ConversationRole.USER, "haan")
     clock[0] = 5.0
     assert "accepted" in await _invoke(tools)
