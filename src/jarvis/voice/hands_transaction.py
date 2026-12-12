@@ -9,6 +9,7 @@ mutation that has already begun.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -16,6 +17,8 @@ from jarvis.capabilities.models import CapabilityResult
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.hands.orchestrator import HandsOrchestrationError
 from jarvis.hands.planner import HandsPlanningError, HandsRouteGroup
+
+LOGGER = logging.getLogger(__name__)
 
 _UIA_OBSERVATION_ACTIONS = frozenset(
     {"inspect", "search", "get_value", "verify_value", "wait_for"}
@@ -152,7 +155,16 @@ class LeaseAwareHandsPlanner:
                 )
                 if task in done:
                     _require_current(self._is_current, stage=accepting)
-                    return task.result()
+                    try:
+                        return task.result()
+                    except (HandsGoalSuperseded, HandsPlanningError):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - inference boundary
+                        LOGGER.warning(
+                            "Hands inference failed | error_type=%s",
+                            type(exc).__name__,
+                        )
+                        raise HandsPlanningError("Hands inference unavailable") from exc
         finally:
             if not task.done():
                 task.cancel()
@@ -295,5 +307,8 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
 
     def execute_operation(self, **kwargs):
         _require_current(self._is_current, stage="starting a local Hands action")
-        result = self._runtime.execute_operation(**kwargs)
+        result = self._runtime.execute_operation(
+            **kwargs, execution_current=self._is_current
+        )
+        _require_current(self._is_current, stage="accepting local Hands result")
         return _normalize_read_observation(result)

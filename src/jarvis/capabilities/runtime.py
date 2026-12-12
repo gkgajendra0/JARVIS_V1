@@ -373,6 +373,7 @@ class CapabilityRuntime:
         operation: str,
         parameters: dict,
         origin: ActionOrigin = ActionOrigin.DIRECT_USER,
+        execution_current: Callable[[], bool] | None = None,
     ) -> CapabilityResult:
         capability_key = self.capability_for_operation(operation)
         if capability_key is None:
@@ -392,11 +393,21 @@ class CapabilityRuntime:
                 operation=operation,
                 parameters=parameters,
                 origin=origin,
-            )
+            ),
+            **({"execution_current": execution_current} if execution_current else {}),
         )
 
-    def execute(self, request: CapabilityRequest) -> CapabilityResult:
+    def execute(
+        self,
+        request: CapabilityRequest,
+        *,
+        execution_current: Callable[[], bool] | None = None,
+    ) -> CapabilityResult:
         started = time.monotonic()
+        if execution_current is not None and not execution_current():
+            return self._failure(
+                request, CapabilityStatus.DENIED, started, "voice request superseded"
+            )
         descriptor = self.catalog.by_key(request.capability_key)
         if descriptor is None:
             return self._failure(
@@ -446,6 +457,10 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
+        if execution_current is not None and not execution_current():
+            return self._failure(
+                request, CapabilityStatus.DENIED, started, "voice request superseded"
+            )
         try:
             authorized = self._authority.authorize(prepared)
             self._authority.consume(authorized)
@@ -456,7 +471,20 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
-        result = executor.execute(prepared)
+        # Owner verification can block. Recheck voice identity after consuming
+        # the one-use permit and audit a denied result rather than starting a
+        # stale mutation. Once the executor begins it owns atomic completion.
+        if execution_current is not None and not execution_current():
+            result = CapabilityResult(
+                status=CapabilityStatus.DENIED,
+                capability_key=request.capability_key,
+                operation=request.operation,
+                data={},
+                reason="voice request superseded before executor dispatch",
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+        else:
+            result = executor.execute(prepared)
         try:
             self._authority.audit_result(
                 session_id=request.session_id,

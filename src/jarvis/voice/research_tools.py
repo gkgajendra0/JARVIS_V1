@@ -168,6 +168,11 @@ def _research_warrant_reason(user_text: str) -> str | None:
     return None
 
 
+def _observe_discarded_research(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class ResearchAgentTools:
     """Expose read-only web retrieval while the active brain owns research reasoning."""
 
@@ -280,7 +285,16 @@ class ResearchAgentTools:
         query = query.strip()
         if not query or len(query) > MAX_SEARCH_QUERY_CHARS:
             raise ResearchToolGroundingError("research query is empty or too long")
-        cancelled = _contains_marker(turn.text, _CANCEL_MARKERS)
+        normalized_turn = _marker_text(turn.text)
+        cancelled = any(
+            normalized_turn == _marker_text(marker)
+            or normalized_turn.startswith(_marker_text(marker) + " ")
+            for marker in _CANCEL_MARKERS
+        ) or _contains_marker(
+            turn.text,
+            ("don't search", "do not search", "don't research", "do not research",
+             "search mat karo", "research mat karo"),
+        )
         warrant_reason = None if cancelled else _research_warrant_reason(turn.text)
         question = clarification_question.strip()
         if question:
@@ -343,13 +357,23 @@ class ResearchAgentTools:
             }
 
         epoch = self._conversation.user_activity_epoch
-        result = await self._service.research(query, mode=resolved_mode)
-        if (
-            self._conversation.status is not ConversationStatus.ACTIVE
-            or self._conversation.user_activity_epoch != epoch
-            or self._latest_user_turn().turn_id != turn.turn_id
-        ):
-            raise ResearchToolGroundingError("web research result superseded")
+        task = asyncio.create_task(self._service.research(query, mode=resolved_mode))
+        try:
+            while True:
+                if (
+                    self._conversation.status is not ConversationStatus.ACTIVE
+                    or self._conversation.user_activity_epoch != epoch
+                    or self._latest_user_turn().turn_id != turn.turn_id
+                ):
+                    raise ResearchToolGroundingError("web research result superseded")
+                if task.done():
+                    result = task.result()
+                    break
+                await asyncio.wait({task}, timeout=0.05)
+        finally:
+            if not task.done():
+                task.cancel()
+            task.add_done_callback(_observe_discarded_research)
         query_hash = hashlib.sha256(query.strip().encode("utf-8")).hexdigest()[:12]
         LOGGER.info(
             "Web research completed | turn_id=%s | provider=%s | mode=%s | "

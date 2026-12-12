@@ -397,3 +397,28 @@ def test_system_status_executes_through_generic_runtime() -> None:
     assert result.data["memory_total_bytes"] > 0
     assert result.data["cpu_logical_count"] >= 1
     assert authority.events[:2] == ["authorize:system_status", "consume"]
+
+
+def test_supersession_during_authorization_denies_before_executor(tmp_path: Path) -> None:
+    path = tmp_path / "note.txt"
+    path.write_text("test", encoding="utf-8")
+    executor = LocalProjectReadExecutor(ApprovedRootPolicy(project_root=tmp_path))
+    runtime, authority = build_runtime(executor)
+    current = True
+    original_authorize = authority.authorize
+
+    def authorize(prepared):
+        nonlocal current
+        current = False
+        return original_authorize(prepared)
+
+    authority.authorize = authorize
+    result = runtime.execute_operation(
+        session_id="session-1",
+        operation="read_file",
+        parameters={"root": "project", "path": "note.txt"},
+        execution_current=lambda: current,
+    )
+    assert result.status is CapabilityStatus.DENIED
+    assert result.data == {}
+    assert authority.events == ["authorize:read_file", "consume", "audit:denied"]
