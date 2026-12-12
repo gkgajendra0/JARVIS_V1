@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import StopResponse, ToolError
@@ -24,8 +26,12 @@ from jarvis.conversation import (
     ConversationTurn,
 )
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
-from jarvis.hands.planner import HandsPlanningError
+from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
 from jarvis.voice.generic_grounded_hands import GenericGroundedVoiceHandsOrchestrator
+from jarvis.voice.hands_canonical_commands import (
+    CanonicalCommand,
+    parse_canonical_command,
+)
 from jarvis.voice.hands_fast_path import execute_fast_hint
 from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
 from jarvis.voice.hands_transaction import (
@@ -44,6 +50,62 @@ LOGGER = logging.getLogger(__name__)
 _TRANSCRIPT_WAIT_SECONDS = 4.0
 _TRANSCRIPT_POLL_SECONDS = 0.02
 _VOICE_RESULT_DATA_CHARACTERS = 4_000
+# Contextual "close it" may only refer to an app this conversation verifiably opened
+# within the last few USER utterances and minutes.
+_CONTEXT_MAX_UTTERANCES = 4
+_CONTEXT_MAX_SECONDS = 600.0
+_MAX_REMEMBERED_GENERATIONS = 32
+_CLOSE_TARGET_QUESTION = "Which app would you like me to close?"
+_PLANNING_FAILURE_REASONS = {
+    "timeout": (
+        "Computer planning did not finish within its time limit. Nothing was "
+        "started. Do not assume the requested action completed."
+    ),
+    "unavailable": (
+        "The planning service was temporarily unavailable. Nothing was started. "
+        "Tell the user and let them ask again; do not retry automatically."
+    ),
+    "rejected": (
+        "The planning service refused the request (for example a rate or quota "
+        "limit). Nothing was started. Do not retry automatically."
+    ),
+    "invalid_response": (
+        "Computer planning returned an unusable answer. Nothing was started. "
+        "Do not assume the requested action completed."
+    ),
+    "failed": (
+        "Computer planning was unavailable or timed out. "
+        "Do not assume the requested action completed."
+    ),
+}
+
+_TERMINAL_SUCCESS_GUIDANCE = (
+    "Completed and verified. Tell the user the result in one short sentence. "
+    "Do not call use_computer again for this request."
+)
+_TERMINAL_FAILURE_GUIDANCE = (
+    "This request is finished and did not succeed. Tell the user what happened. "
+    "Do not call use_computer again for this request unless the user asks again."
+)
+_CONVERSATIONAL_STOP_GUIDANCE = {
+    "speech": (
+        "The user asked you to stop. Nothing was executed on the computer. Stop "
+        "talking; reply with at most one word such as 'Okay', and do not call any tool."
+    ),
+    "cancel": (
+        "The user cancelled. Nothing new was executed on the computer. Do not start, "
+        "resume or retry any action; acknowledge with at most one short sentence."
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _AppOutcome:
+    generation: int
+    operation: str
+    display_name: str
+    at: float
+
 
 # Compatibility alias for older imports/tests while the implementation is no longer a
 # phrase/keyword grounding parser.
@@ -52,6 +114,16 @@ HandsGoalGroundingError = HandsOrchestrationError
 
 class _HandsTranscriptUnavailable(HandsOrchestrationError):
     """The current activity did not produce a canonical command in time."""
+
+
+class _DuplicateHandsCall(HandsGoalSuperseded):
+    """A second tool call for a USER utterance whose goal is already claimed."""
+
+    def __init__(self, generation: int) -> None:
+        super().__init__(
+            "duplicate Hands tool call for this USER utterance was ignored"
+        )
+        self.generation = generation
 
 
 def _bounded_voice_data(value: object) -> object:
@@ -88,9 +160,20 @@ def _compact_voice_result(result: dict[str, object]) -> dict[str, object]:
         "clarification_question",
         "canonical_user_turn_id",
         "completion_mode",
+        "stop_kind",
+        "earlier_result",
+        "planning_failure",
     ):
         if key in result and result[key] is not None:
             compact[key] = result[key]
+    if "guidance" not in compact and compact.get("status") in {"succeeded", "failed"}:
+        # An unambiguous terminal outcome keeps the realtime model from re-invoking
+        # the tool for the same request (duplicate calls are still rejected).
+        compact["guidance"] = (
+            _TERMINAL_SUCCESS_GUIDANCE
+            if compact.get("ok") is True
+            else _TERMINAL_FAILURE_GUIDANCE
+        )
 
     results = result.get("results")
     if isinstance(results, list) and results:
@@ -211,6 +294,14 @@ class HandsGoalAgentTools:
         self._orchestrator = orchestrator
         self._transcript_wait_seconds = float(transcript_wait_seconds)
         self._claimed_user_generations: set[int] = set()
+        # First outcome per claimed generation (None while still running), so a
+        # duplicate call gets an unambiguous terminal answer instead of "superseded".
+        self._generation_outcomes: OrderedDict[int, dict[str, object] | None] = (
+            OrderedDict()
+        )
+        # Verified app lifecycle outcomes from the governed execution ledger; the
+        # only source a contextual "close it" may resolve against.
+        self._app_outcomes: deque[_AppOutcome] = deque(maxlen=16)
         self._unavailable_activity_epoch: int | None = None
         self._execution_lock = asyncio.Lock()
 
@@ -264,10 +355,11 @@ class HandsGoalAgentTools:
                         "canonical USER turn is missing its generation"
                     )
                 if generation in self._claimed_user_generations:
-                    raise HandsGoalSuperseded(
-                        "duplicate Hands tool call for this USER utterance was ignored"
-                    )
+                    raise _DuplicateHandsCall(generation)
                 self._claimed_user_generations.add(generation)
+                self._generation_outcomes[generation] = None
+                while len(self._generation_outcomes) > _MAX_REMEMBERED_GENERATIONS:
+                    self._generation_outcomes.popitem(last=False)
                 LOGGER.info(
                     "Hands voice lease claimed | generation=%s | activity_epoch=%s | "
                     "turn_id=%s",
@@ -335,6 +427,85 @@ class HandsGoalAgentTools:
             ),
         }
 
+    def _duplicate_result(self, generation: int) -> dict[str, object]:
+        earlier = self._generation_outcomes.get(generation)
+        if earlier is None:
+            return {
+                "ok": False,
+                "status": "already_in_progress",
+                "execution_outcome": "not_started",
+                "guidance": (
+                    "An earlier use_computer call is already handling this exact "
+                    "request. Nothing new was started. Do not call use_computer "
+                    "again; wait for and report that earlier result."
+                ),
+            }
+        return {
+            "ok": False,
+            "status": "already_handled",
+            "execution_outcome": "not_started",
+            "earlier_result": earlier,
+            "guidance": (
+                "This exact request was already handled by an earlier use_computer "
+                "call (see earlier_result). Nothing new was executed. Do not call "
+                "use_computer again for it. If you have not reported that result yet, "
+                "report it once; otherwise say nothing more about it."
+            ),
+        }
+
+    def _remember_outcome(self, generation: int, result: dict[str, object]) -> None:
+        if generation in self._generation_outcomes:
+            self._generation_outcomes[generation] = {
+                key: result[key]
+                for key in ("ok", "status", "execution_outcome", "reason")
+                if result.get(key) is not None
+            }
+
+    def _record_app_outcomes(
+        self, generation: int, ledger: list[CapabilityResult] | None
+    ) -> None:
+        for item in ledger or ():
+            if item.operation not in {"open_app", "close_app"} or not item.ok:
+                continue
+            if not item.data.get("verification_passed", False):
+                continue
+            app = item.data.get("app")
+            name = app.get("display_name") if isinstance(app, dict) else None
+            if isinstance(name, str) and name.strip():
+                self._app_outcomes.append(
+                    _AppOutcome(generation, item.operation, name, time.monotonic())
+                )
+
+    def _contextual_close_target(self, generation: int) -> str | None:
+        """The app a contextual close refers to, or ``None`` when ambiguous.
+
+        Only the most recent verified lifecycle outcome counts, and only if it was an
+        open in one of the last few utterances. The foreground window never decides.
+        """
+
+        if not self._app_outcomes:
+            return None
+        last = self._app_outcomes[-1]
+        if last.operation != "open_app":
+            return None
+        if not 0 < generation - last.generation <= _CONTEXT_MAX_UTTERANCES:
+            return None
+        if time.monotonic() - last.at > _CONTEXT_MAX_SECONDS:
+            return None
+        return last.display_name
+
+    @staticmethod
+    def _stop_result(command: CanonicalCommand) -> dict[str, object]:
+        kind = command.stop_kind or "speech"
+        return {
+            "ok": True,
+            "status": "conversational_stop",
+            "stop_kind": kind,
+            "execution_outcome": "not_started",
+            "completion_mode": "canonical_stop",
+            "guidance": _CONVERSATIONAL_STOP_GUIDANCE[kind],
+        }
+
     async def execute_goal(
         self,
         *,
@@ -355,9 +526,13 @@ class HandsGoalAgentTools:
                 "reason": "canonical_user_transcript_unavailable",
                 "clarification_question": "Please repeat the computer request; I could not confirm the spoken instruction.",
             }
+        except _DuplicateHandsCall as exc:
+            LOGGER.info("Hands voice lease ignored before claim: %s", exc)
+            return self._duplicate_result(exc.generation)
         except HandsGoalSuperseded as exc:
             LOGGER.info("Hands voice lease ignored before claim: %s", exc)
             return self._superseded_result(str(exc))
+        claim_ms = (time.perf_counter() - total_started) * 1000
 
         activity_epoch = turn.user_activity_epoch or 0
 
@@ -370,6 +545,37 @@ class HandsGoalAgentTools:
                 return False
             return self._conversation.user_activity_epoch == activity_epoch
 
+        ledger: list[CapabilityResult] = []
+        result = await self._execute_claimed(
+            turn=turn,
+            generation=generation,
+            activity_epoch=activity_epoch,
+            is_current=is_current,
+            ledger=ledger,
+            operation_hint=operation_hint,
+            parameters_json=parameters_json,
+            total_started=total_started,
+            claim_ms=claim_ms,
+        )
+        self._record_app_outcomes(
+            generation, None if self._orchestrator is not None else ledger
+        )
+        self._remember_outcome(generation, result)
+        return result
+
+    async def _execute_claimed(
+        self,
+        *,
+        turn: ConversationTurn,
+        generation: int,
+        activity_epoch: int,
+        is_current,
+        ledger: list[CapabilityResult],
+        operation_hint: str,
+        parameters_json: str,
+        total_started: float,
+        claim_ms: float,
+    ) -> dict[str, object]:
         async with self._execution_lock:
             if not is_current():
                 LOGGER.info(
@@ -386,11 +592,78 @@ class HandsGoalAgentTools:
                 result["canonical_user_turn_id"] = turn.turn_id
                 return result
 
-            ledger: list[CapabilityResult] = []
             orchestrator = self._build_orchestrator(is_current, ledger=ledger)
             # An injected orchestrator does not execute through this ledger.
             governed_ledger = None if self._orchestrator is not None else ledger
             recent_user_turns = self._recent_user_turns(turn)
+
+            # The canonical transcript, not the provider hint, decides obvious
+            # single-action commands, conversational stops and clarifications.
+            command = parse_canonical_command(turn.text)
+            transcript_admitted = False
+            completion_mode = "voice_fast_hint"
+            if command is not None:
+                LOGGER.info(
+                    "Hands canonical command | kind=%s | operation=%s | "
+                    "preceded_by_stop=%s | hint=%s",
+                    command.kind,
+                    command.operation or "-",
+                    command.preceded_by_stop,
+                    operation_hint or "-",
+                )
+            if command is not None and command.kind == "stop":
+                result = self._stop_result(command)
+                result["canonical_user_turn_id"] = turn.turn_id
+                self._log_goal_latency("canonical_stop", total_started, claim_ms)
+                return result
+            if command is not None and command.kind == "clarify":
+                result = {
+                    "ok": False,
+                    "status": "clarification_required",
+                    "execution_outcome": "not_started",
+                    "reason": "requested value is outside the supported range"
+                    if command.operation
+                    else "requested value is unclear",
+                    "clarification_question": command.question,
+                    "canonical_user_turn_id": turn.turn_id,
+                }
+                self._log_goal_latency(
+                    "canonical_clarification", total_started, claim_ms
+                )
+                return result
+            if command is not None and command.kind == "contextual_close":
+                target = self._contextual_close_target(generation)
+                if target is None:
+                    LOGGER.info("Hands contextual close target ambiguous; clarifying")
+                    result = {
+                        "ok": False,
+                        "status": "clarification_required",
+                        "execution_outcome": "not_started",
+                        "reason": "the app to close is not unambiguous",
+                        "clarification_question": _CLOSE_TARGET_QUESTION,
+                        "canonical_user_turn_id": turn.turn_id,
+                    }
+                    self._log_goal_latency(
+                        "canonical_clarification", total_started, claim_ms
+                    )
+                    return result
+                operation_hint = "close_app"
+                parameters_json = json.dumps({"app": target})
+                transcript_admitted = True
+                completion_mode = "canonical_context"
+            elif command is not None and command.kind == "action":
+                if operation_hint and operation_hint != command.operation:
+                    LOGGER.info(
+                        "Hands provider hint disagrees with the canonical transcript; "
+                        "transcript wins | hint=%s | canonical=%s",
+                        operation_hint,
+                        command.operation,
+                    )
+                operation_hint = command.operation
+                parameters_json = json.dumps(command.parameters)
+                transcript_admitted = True
+                completion_mode = "canonical_transcript"
+
             if is_chrome_tab_goal(turn.text):
                 chrome = self._runtime.catalog.by_key("browser:chrome_tab")
                 if chrome is None or not chrome.execution_enabled:
@@ -402,6 +675,8 @@ class HandsGoalAgentTools:
                     }
                 operation_hint = "open_chrome_tab"
                 parameters_json = "{}"
+                transcript_admitted = False
+                completion_mode = "voice_fast_hint"
 
             if operation_hint and isinstance(orchestrator, VoiceHandsOrchestrator):
                 try:
@@ -420,6 +695,8 @@ class HandsGoalAgentTools:
                             recent_user_turns=recent_user_turns,
                             operation_hint=operation_hint,
                             parameters=fast_parameters,
+                            transcript_admitted=transcript_admitted,
+                            completion_mode=completion_mode,
                         )
                     except HandsGoalSuperseded as exc:
                         fast_result = self._superseded_result(str(exc), ledger)
@@ -431,9 +708,12 @@ class HandsGoalAgentTools:
                                 fast_result, governed_ledger
                             )
                         fast_result["canonical_user_turn_id"] = turn.turn_id
-                        LOGGER.info(
-                            "Hands voice goal latency | path=fast_hint | total_ms=%.1f",
-                            (time.perf_counter() - total_started) * 1000,
+                        self._log_goal_latency(
+                            "fast_hint"
+                            if completion_mode == "voice_fast_hint"
+                            else completion_mode,
+                            total_started,
+                            claim_ms,
                         )
                         return fast_result
 
@@ -461,14 +741,23 @@ class HandsGoalAgentTools:
                     exc.result.operation,
                 )
                 result = self._outcome_unknown_result(exc)
-            except HandsPlanningError:
-                LOGGER.warning("Hands planning failed or exceeded its deadline")
+            except HandsPlanningError as exc:
+                failure_kind = planning_failure_kind(exc)
+                LOGGER.warning(
+                    "Hands planning failed or exceeded its deadline | failure_kind=%s",
+                    failure_kind,
+                )
                 result = {
                     "ok": False,
                     "status": "failed",
+                    "planning_failure": failure_kind,
                     "reason": (
-                        "Computer planning was unavailable or timed out. "
-                        "Do not assume the requested action completed."
+                        _PLANNING_FAILURE_REASONS.get(
+                            failure_kind, _PLANNING_FAILURE_REASONS["failed"]
+                        )
+                        if not ledger
+                        else "Computer planning stopped after some steps had "
+                        "already run (see the results). Do not retry automatically."
                     ),
                 }
                 if not ledger:
@@ -483,11 +772,17 @@ class HandsGoalAgentTools:
             # what already ran.
             result = _superseded_execution(result, governed_ledger)
         result["canonical_user_turn_id"] = turn.turn_id
-        LOGGER.info(
-            "Hands voice goal latency | path=planner | total_ms=%.1f",
-            (time.perf_counter() - total_started) * 1000,
-        )
+        self._log_goal_latency("planner", total_started, claim_ms)
         return result
+
+    @staticmethod
+    def _log_goal_latency(path: str, total_started: float, claim_ms: float) -> None:
+        LOGGER.info(
+            "Hands voice goal latency | path=%s | total_ms=%.1f | claim_ms=%.1f",
+            path,
+            (time.perf_counter() - total_started) * 1000,
+            claim_ms,
+        )
 
     @function_tool()
     async def use_computer(
@@ -532,6 +827,14 @@ class HandsGoalAgentTools:
         repeat it. If status is ``outcome_unknown``, the action may or may not have
         happened: never retry it; tell the user. If status is ``request_unverified``,
         nothing ran: follow its guidance.
+
+        Do NOT call this tool when the USER only says "stop", "cancel", "ruko", "bas"
+        or similar: just stop talking. "Stop the music" is a media request. If such a
+        call happens anyway, status ``conversational_stop`` means nothing ran: follow
+        its guidance. ``already_handled``/``already_in_progress`` mean an earlier call
+        for this same request owns it: never call again; ``earlier_result`` is the
+        outcome. ``planning_failure`` tells whether planning timed out, was
+        unavailable or was rejected; nothing was started and nothing is retried.
 
         If status is ``clarification_required``, ask the returned clarification question.
         For ``canonical_user_transcript_unavailable``, wait for new USER speech and

@@ -128,8 +128,67 @@ Return only the requested schema.
 """
 
 
+PLANNING_FAILURE_KINDS = frozenset(
+    {"timeout", "unavailable", "rejected", "invalid_response", "failed"}
+)
+
+
 class HandsPlanningError(RuntimeError):
-    pass
+    """Planning did not produce a usable decision; nothing further was started.
+
+    ``failure_kind`` distinguishes a deadline expiry (``timeout``), a provider that
+    could not serve the request (``unavailable``: 5xx, connection failure), a request
+    the provider refused (``rejected``: 4xx including quota/rate limits), an
+    unusable structured response (``invalid_response``) and anything else.
+    """
+
+    def __init__(self, *args: object, failure_kind: str = "failed") -> None:
+        super().__init__(*args)
+        self.failure_kind = (
+            failure_kind if failure_kind in PLANNING_FAILURE_KINDS else "failed"
+        )
+
+
+def planning_failure_kind(exc: BaseException) -> str:
+    return str(getattr(exc, "failure_kind", "failed"))
+
+
+def classify_provider_failure(exc: BaseException) -> str:
+    """Classify a provider exception without inspecting any content."""
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        kind = getattr(current, "failure_kind", None)
+        if kind in PLANNING_FAILURE_KINDS and kind != "failed":
+            return str(kind)
+        name = type(current).__name__
+        if isinstance(current, (TimeoutError,)) or "Timeout" in name:
+            return "timeout"
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(current, "code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            if status in {408, 504}:
+                return "timeout"
+            if status >= 500:
+                return "unavailable"
+            if 400 <= status < 500:
+                return "rejected"
+        if name in {
+            "ConnectError",
+            "ConnectionError",
+            "APIConnectionError",
+            "RemoteProtocolError",
+            "ReadError",
+            "NoResponseError",
+        } or isinstance(current, ConnectionError):
+            return "unavailable"
+        if name in {"ValidationError", "JSONDecodeError"}:
+            return "invalid_response"
+        current = current.__cause__ or current.__context__
+    return "failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +318,7 @@ def build_hands_planner(
     chatgpt_plan_model: str | None = None,
     routing_runtime=None,
     paid_output_tokens: int = 4096,
+    provider_retries: bool = True,
 ) -> HandsSemanticPlanner:
     normalized_provider = normalize_ai_provider(provider)
     model_name = resolve_ai_role_model(
@@ -302,5 +362,6 @@ def build_hands_planner(
         client = build_structured_output_client(
             provider=normalized_provider,
             model=model_name,
+            provider_retries=provider_retries,
         )
     return HandsSemanticPlanner(client)

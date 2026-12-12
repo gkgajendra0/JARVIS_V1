@@ -1,0 +1,103 @@
+"""Isolated Windows practical-stability acceptance lab (W1-W8).
+
+Run only through ``Start-JarvisPracticalAcceptance.ps1``: frozen commit in a detached
+worktree, the existing Python environment, a separate lab profile with its own
+memory and audit storage, Free-only Gemini (paid fallback must be disabled), research
+withheld (only ``use_computer`` and ``enter_standby`` are exposed), personal learning
+and background work off. Production configuration, memory and the installed runtime
+are never modified.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+from dataclasses import replace
+from pathlib import Path
+
+from jarvis.authority.tooling import resolve_opa_binary
+from jarvis.config import JarvisConfig
+from jarvis.logging_config import configure_logging
+from jarvis.machine_config import default_machine_config_path, load_machine_settings
+from jarvis.preflight import require_startup_preflight
+from jarvis.voice.production_runtime import build_production_voice_runtime
+from jarvis.voice.project_memory_lab import (
+    prepare_project_profile,
+    project_lab_environment,
+    verify_source,
+)
+from jarvis.voice.project_voice_lab import (
+    managed_tool_path,
+    require_isolated_memory,
+    voice_lab_config,
+)
+
+LAB_TOOLS = frozenset({"use_computer", "enter_standby"})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--run-label", required=True)
+    parser.add_argument("--direct-audio", action="store_true")
+    args = parser.parse_args()
+
+    verify_source(args.source, args.commit)
+    original = default_machine_config_path()
+    settings = load_machine_settings(original)
+    managed_tool_path(original)
+    profile = prepare_project_profile(
+        original,
+        args.profile,
+        resume=args.profile.exists(),
+        commit=args.commit,
+        tool_paths={
+            "JARVIS_OPA_PATH": resolve_opa_binary(machine_settings=settings).resolve()
+        },
+    )
+
+    async def run(config: JarvisConfig) -> None:
+        runtime = build_production_voice_runtime(
+            config,
+            tool_allowlist=LAB_TOOLS,
+            automatic_learning=False,
+            direct_audio_comparison=args.direct_audio,
+        )
+        await runtime.run()
+
+    with project_lab_environment(profile, args.source):
+        database = require_isolated_memory(profile.parent)
+        config = voice_lab_config(JarvisConfig.from_environment(), personal=False)
+        config = replace(
+            config, project_memory_mode="off", visual_computer_use_enabled=False
+        )
+        if config.gemini_fallback.enabled:
+            raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
+        log_path = profile.parent / f"acceptance-{args.run_label}.jsonl"
+        configure_logging(config.log_level, jsonl_path=log_path)
+        require_startup_preflight(config)
+        print("Candidate:", args.commit)
+        print("Run label:", args.run_label)
+        print("Isolated profile:", profile)
+        print("Isolated memory:", database)
+        print("Log:", log_path)
+        print("Gemini paid fallback:", config.gemini_fallback.enabled)
+        print("Research tool: withheld; allowed tools:", ", ".join(sorted(LAB_TOOLS)))
+        print("Direct audio comparison:", args.direct_audio)
+        print(
+            "Player backlog bound:",
+            os.environ.get("JARVIS_PLAYER_BACKLOG_BOUND", "1") != "0",
+        )
+        print(
+            "Local barge-in fallback:",
+            os.environ.get("JARVIS_LOCAL_BARGE_IN_FALLBACK", "0") == "1",
+        )
+        print("Press Ctrl+C to stop.")
+        asyncio.run(run(config))
+
+
+if __name__ == "__main__":
+    main()

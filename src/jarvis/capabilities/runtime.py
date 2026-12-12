@@ -608,6 +608,7 @@ def build_default_capability_runtime(
     catalog_projection: CapabilityCatalogProjection | None = None,
     close_callbacks: tuple[Callable[[], None], ...] = (),
     routing_runtime=None,
+    hands_provider_retries: bool = True,
 ) -> CapabilityRuntime:
     project = LocalProjectReadExecutor()
     system = SystemReadExecutor()
@@ -684,6 +685,7 @@ def build_default_capability_runtime(
                 if routing_runtime is not None
                 else {}
             ),
+            **({} if hands_provider_retries else {"provider_retries": False}),
         )
     return CapabilityRuntime(
         executors=executor_tuple,

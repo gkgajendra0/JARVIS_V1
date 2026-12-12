@@ -20,7 +20,11 @@ from jarvis.capabilities.models import (
 )
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.hands.orchestrator import HandsOrchestrationError
-from jarvis.hands.planner import HandsPlanningError, HandsRouteGroup
+from jarvis.hands.planner import (
+    HandsPlanningError,
+    HandsRouteGroup,
+    classify_provider_failure,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +38,18 @@ _VISUAL_OPERATION = "execute_visual_desktop_task"
 _STRUCTURED_UI_OPERATION = "execute_windows_plan"
 _PLANNER_CALL_SECONDS = 8.0
 _PLANNER_LEASE_POLL_SECONDS = 0.05
+# Route + first next_action share one budget, so a slow route cannot consume a second
+# full per-call deadline before the user hears anything (observed: 4.7 s route then
+# an 8 s planning deadline = 12.7 s). Later steps of a multi-step goal keep the
+# per-call deadline only.
+_FIRST_ACTION_PLANNING_SECONDS = 11.0
+_FIRST_ACTION_PLANNER_CALLS = 2
+# One bounded re-issue of a side-effect-free planner request after a transient
+# provider unavailability (HTTP 5xx / connection failure), only if enough of the
+# deadline remains for a realistic answer. Provider SDK retries are disabled for the
+# voice planner so this is the only retry, and it is visible in the logs.
+_UNAVAILABLE_RETRY_DELAY_SECONDS = 0.4
+_UNAVAILABLE_RETRY_MIN_REMAINING_SECONDS = 3.5
 
 
 class HandsGoalSuperseded(HandsOrchestrationError):
@@ -124,14 +140,24 @@ class LeaseAwareHandsPlanner:
         is_current: Callable[[], bool],
         *,
         call_timeout_seconds: float = _PLANNER_CALL_SECONDS,
+        first_action_seconds: float = _FIRST_ACTION_PLANNING_SECONDS,
     ) -> None:
         if not 0 < call_timeout_seconds <= _PLANNER_CALL_SECONDS:
             raise ValueError("Hands planning deadline must be positive and bounded")
+        if not 0 < first_action_seconds <= 2 * _PLANNER_CALL_SECONDS:
+            raise ValueError(
+                "first-action planning budget must be positive and bounded"
+            )
         self._planner = planner
         self._is_current = is_current
         self._call_timeout_seconds = call_timeout_seconds
         self._hybrid_app_ui = False
         self._selected_operation_names: frozenset[str] | None = None
+        self._first_action_seconds = min(
+            float(first_action_seconds), 2 * self._call_timeout_seconds
+        )
+        self._first_action_deadline: float | None = None
+        self._first_action_calls_remaining = _FIRST_ACTION_PLANNER_CALLS
 
     @staticmethod
     def _observe_discarded_task(task: asyncio.Task) -> None:
@@ -140,39 +166,95 @@ class LeaseAwareHandsPlanner:
             task.exception()
 
     async def _await_current(
-        self, call: Coroutine[Any, Any, Any], *, accepting: str
+        self,
+        call: Callable[[], Coroutine[Any, Any, Any]] | Coroutine[Any, Any, Any],
+        *,
+        accepting: str,
     ) -> Any:
-        """Bound planning waits without cancelling an atomic local action."""
-        task = asyncio.create_task(call)
+        """Bound planning waits without cancelling an atomic local action.
+
+        ``call`` is preferably a zero-argument factory so one transient provider
+        unavailability may be re-issued within the same deadline. Planner requests
+        are side-effect free; no local action is ever retried here.
+        """
+        factory = call if callable(call) else None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._call_timeout_seconds
+        if self._first_action_calls_remaining > 0:
+            if self._first_action_deadline is None:
+                self._first_action_deadline = loop.time() + self._first_action_seconds
+            deadline = min(deadline, self._first_action_deadline)
+            self._first_action_calls_remaining -= 1
+        started = loop.time()
+        attempts = 0
+        task = asyncio.create_task(factory() if factory is not None else call)
         try:
             while True:
                 _require_current(self._is_current, stage=accepting)
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    LOGGER.warning(
+                        "Hands planner call deadline expired | stage=%s | "
+                        "waited_ms=%.1f | attempts=%s",
+                        accepting,
+                        (loop.time() - started) * 1000,
+                        attempts + 1,
+                    )
                     raise HandsPlanningError(
-                        "Hands planning timed out; no further action was started"
+                        "Hands planning timed out; no further action was started",
+                        failure_kind="timeout",
                     )
                 done, _ = await asyncio.wait(
                     {task}, timeout=min(remaining, _PLANNER_LEASE_POLL_SECONDS)
                 )
-                if task in done:
-                    _require_current(self._is_current, stage=accepting)
-                    if loop.time() >= deadline:
-                        raise HandsPlanningError(
-                            "Hands planning timed out; no further action was started"
+                if task not in done:
+                    continue
+                _require_current(self._is_current, stage=accepting)
+                if loop.time() >= deadline:
+                    raise HandsPlanningError(
+                        "Hands planning timed out; no further action was started",
+                        failure_kind="timeout",
+                    )
+                try:
+                    return task.result()
+                except HandsGoalSuperseded:
+                    raise
+                except HandsPlanningError as exc:
+                    if getattr(exc, "failure_kind", "failed") == "failed":
+                        exc.failure_kind = classify_provider_failure(exc)
+                    raise
+                except Exception as exc:
+                    kind = classify_provider_failure(exc)
+                    remaining = deadline - loop.time()
+                    LOGGER.warning(
+                        "Hands inference failed | error_type=%s | failure_kind=%s | "
+                        "attempt=%s | remaining_ms=%.1f",
+                        type(exc).__name__,
+                        kind,
+                        attempts + 1,
+                        remaining * 1000,
+                    )
+                    if (
+                        kind == "unavailable"
+                        and factory is not None
+                        and attempts == 0
+                        and remaining
+                        >= _UNAVAILABLE_RETRY_MIN_REMAINING_SECONDS
+                        + _UNAVAILABLE_RETRY_DELAY_SECONDS
+                    ):
+                        attempts += 1
+                        await asyncio.sleep(_UNAVAILABLE_RETRY_DELAY_SECONDS)
+                        _require_current(self._is_current, stage=accepting)
+                        LOGGER.info(
+                            "Hands planner request re-issued once after transient "
+                            "unavailability | stage=%s",
+                            accepting,
                         )
-                    try:
-                        return task.result()
-                    except (HandsGoalSuperseded, HandsPlanningError):
-                        raise
-                    except Exception as exc:
-                        LOGGER.warning(
-                            "Hands inference failed | error_type=%s",
-                            type(exc).__name__,
-                        )
-                        raise HandsPlanningError("Hands inference unavailable") from exc
+                        task = asyncio.create_task(factory())
+                        continue
+                    raise HandsPlanningError(
+                        "Hands inference unavailable", failure_kind=kind
+                    ) from exc
         finally:
             if not task.done():
                 task.cancel()
@@ -195,7 +277,7 @@ class LeaseAwareHandsPlanner:
     ) -> tuple[str, ...]:
         _require_current(self._is_current, stage="Hands routing")
         selected = await self._await_current(
-            self._planner.route(
+            lambda: self._planner.route(
                 goal=goal,
                 recent_user_turns=recent_user_turns,
                 route_groups=route_groups,
@@ -265,7 +347,7 @@ class LeaseAwareHandsPlanner:
             )
 
         decision = await self._await_current(
-            self._planner.next_action(
+            lambda: self._planner.next_action(
                 goal=goal,
                 recent_user_turns=recent_user_turns,
                 candidate_operations=visible_candidates,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 import re
 import time
@@ -36,6 +37,8 @@ _SECRET_PATTERNS = (
 )
 _MAX_CLIPBOARD_CHARS = 10_000
 _MAX_WINDOWS = 100
+
+LOGGER = logging.getLogger(__name__)
 
 
 class NativeWindowsError(RuntimeError):
@@ -878,16 +881,40 @@ class CatalogAppLifecycleBackend:
 
     def open(self, app: InstalledApp) -> dict[str, Any]:
         ui = self._ui_factory()
+        started = time.perf_counter()
         status = ui.status(app.ui_target, check=False)
+        status_ms = (time.perf_counter() - started) * 1000
         if int(status.payload.get("exit_code", 1)) == 0:
             # A successful live status already establishes the open-app postcondition.
-            return {"app": app.payload(), "launched": False, "running": True}
+            LOGGER.info("App open stages | launched=False | status_ms=%.1f", status_ms)
+            return {
+                "app": app.payload(),
+                "launched": False,
+                "running": True,
+                "stage_ms": {"status": round(status_ms, 1)},
+            }
+        launch_started = time.perf_counter()
         self._catalog.launch(app)
+        launch_ms = (time.perf_counter() - launch_started) * 1000
+        wait_started = time.perf_counter()
         ready = ui.wait_until_running(app.ui_target, timeout_seconds=10.0)
+        wait_ms = (time.perf_counter() - wait_started) * 1000
+        LOGGER.info(
+            "App open stages | launched=True | status_ms=%.1f | launch_ms=%.1f | "
+            "wait_running_ms=%.1f",
+            status_ms,
+            launch_ms,
+            wait_ms,
+        )
         return {
             "app": app.payload(),
             "launched": True,
             "running": int(ready.payload.get("exit_code", 1)) == 0,
+            "stage_ms": {
+                "status": round(status_ms, 1),
+                "launch": round(launch_ms, 1),
+                "wait_running": round(wait_ms, 1),
+            },
         }
 
     def close(self, app: InstalledApp) -> dict[str, Any]:

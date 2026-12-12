@@ -137,8 +137,13 @@ async def test_duplicate_hands_call_for_same_voice_turn_is_ignored() -> None:
     duplicate = await tools.execute_goal()
 
     assert first["ok"] is True
+    # The duplicate is still rejected (nothing runs twice) but now reports an
+    # unambiguous terminal outcome instead of "superseded" (W7).
     assert duplicate["ok"] is False
-    assert duplicate["status"] == "superseded"
+    assert duplicate["status"] == "already_handled"
+    assert duplicate["execution_outcome"] == "not_started"
+    assert duplicate["earlier_result"]["ok"] is True
+    assert "Do not call use_computer again" in duplicate["guidance"]
     assert len(fake.calls) == 1
 
 
