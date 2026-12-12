@@ -345,6 +345,7 @@ class HandsGoalAgentTools:
         latency. Examples include master-volume read/set/mute, generic media play/pause/
         next/previous, app open/close, basic window focus/maximize/minimize, display
         brightness, clipboard text, local read-only status, software lookup and Git status.
+        For set_master_volume, use the typed field `percent` (not `volume`).
         ``parameters_json`` must contain only values explicitly grounded in the current
         USER utterance. This is merely a performance hint: JARVIS independently validates
         the typed contract, canonical transcript, entity resolution, Authority and result.

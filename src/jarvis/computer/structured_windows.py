@@ -11,6 +11,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from jarvis.machine_config import default_machine_config_path
+
+
+def resolve_winapp_executable() -> str | None:
+    """Find the existing portable CLI without modifying PATH or installing it."""
+    discovered = shutil.which("winapp")
+    if discovered:
+        return discovered
+    managed = default_machine_config_path().parent / "tools" / "winapp" / "winapp.exe"
+    return str(managed.resolve()) if managed.is_file() else None
+
 
 class StructuredWindowsError(RuntimeError):
     """Raised when the structured Windows automation backend cannot complete."""
@@ -56,7 +67,7 @@ class WinAppCliBackend:
     ) -> None:
         if platform.system() != "Windows":
             raise StructuredWindowsError("winapp automation currently requires Windows")
-        resolved = executable or shutil.which("winapp")
+        resolved = executable or resolve_winapp_executable()
         if not resolved:
             raise StructuredWindowsError(
                 "Microsoft winapp CLI is not installed; "

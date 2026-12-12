@@ -1,0 +1,25 @@
+# Daily Driver stability — 12 December 2026
+
+Status: isolated first code batch, not qualified. Advanced memory V2 remains paused; Oracle separate. Owner installed 29714335695176752bdd6509a94a65ab61474650; candidate parent protected main 1fa39c9dc40f1cf077fd41470292b481b1197349, descendant preserving newer security fixes. No Release 5 wholesale merge, model/voice change, paid fallback, installed runtime or DB change.
+
+## Observed owner evidence
+
+WinApp 0.7.1 PATH workaround verified 22 schema operations. Notepad open/close and Chrome open verified at Hands total 9.582/1.518/1.702 seconds. Notepad executor 1.172 seconds; residual overhead not yet attributed. Volume hint used volume instead of percent, triggering two extra AI calls, 6.989 seconds total. New-tab planning returned HTTP 503; repeated speech cancellation errors. Earlier source queue clear about 333 ms after speech detection; standby idle 4.05 seconds after acceptance. Physical silence not measured. Interrupted English reply followed by Hinglish on another transcript. Overseas job research skipped on clarifications.
+
+## Implemented first batch
+
+- Shared WinApp lookup through PATH or fixed managed path beside machine config; no installation or PATH mutation. Verify local state root/junction.
+- Normalize observed volume alias through strict existing typed contract and authority, reject conflicts.
+- Cap individual voice Hands planner wait at 8 seconds; poll canonical lease, cancel superseded or timed-out inference, discard late results. No claim of provider-side cancellation or refund. Do not change atomic local action behavior.
+- Wait up to 4 seconds for current canonical research utterance; withhold stale results. On missing warrant advise explicit confirmation, not generic advice. Automatic research continuation not solved.
+- Offline regressions added; not executed by remote editor.
+
+## Remaining integrated work
+
+1. Attribute app enumeration/authority latency without caching authorization or bypassing postconditions.
+2. Governed common browser actions with unambiguous target and verified tab postcondition; no arbitrary global shortcuts. Verify cancellation across planner and local actions.
+3. Preserve native voice; Release 5 opt-in lab output and acoustic probes are not physical acceptance. No guessed delay or disabled AEC. Reuse proven queue/generation mechanisms, measure audible stop <=500 ms, no stuck handles, no unintended language switch, false interruption or premature/stale output.
+4. Bounded research clarification objective with canonical currentness and cancellation/topic/standby invalidation; current conservative confirmation is incomplete.
+5. Batch qualification after integration: exact-head pinned Ruff, full offline pytest, independent review, real OPA CI, Windows native playback and actual Hands/research behavior with matched timing. No merge, deploy, unattended startup or paid calls without owner authorization. Do not reopen paused memory.
+
+No local execution, tests, inference or explicit CI requests performed here. Automatic CI triggers may run; no result claimed.

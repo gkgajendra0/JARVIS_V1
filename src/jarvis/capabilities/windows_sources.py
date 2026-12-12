@@ -10,6 +10,7 @@ import subprocess
 import time
 
 from jarvis.capabilities import discovery, models
+from jarvis.computer.structured_windows import resolve_winapp_executable
 
 
 class WinAppCliSchemaSource:
@@ -29,7 +30,7 @@ class WinAppCliSchemaSource:
                 state=models.DiscoveryState.UNAVAILABLE,
                 reason="Microsoft winapp discovery currently requires Windows",
             )
-        executable = self._executable or shutil.which("winapp")
+        executable = self._executable or resolve_winapp_executable()
         if not executable:
             return models.DiscoverySnapshot(
                 source_id=self.source_id,

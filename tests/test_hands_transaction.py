@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
 from jarvis.capabilities.models import CapabilityResult, CapabilityStatus
-from jarvis.hands.planner import HandsRouteGroup
+from jarvis.hands.planner import HandsPlanningError, HandsRouteGroup
 from jarvis.voice.hands_transaction import (
     HandsGoalSuperseded,
     LeaseAwareCapabilityRuntime,
@@ -187,3 +188,37 @@ def test_unverified_structured_mutation_stays_unverified() -> None:
 
     assert observed.data["verification_passed"] is False
     assert "verification_basis" not in observed.data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supersede", [False, True])
+async def test_slow_planner_is_cancelled_on_deadline_or_new_activity(
+    supersede: bool,
+) -> None:
+    current = True
+    cancelled = asyncio.Event()
+    entered = asyncio.Event()
+
+    class SlowPlanner(RecordingPlanner):
+        async def route(self, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    wrapped = LeaseAwareHandsPlanner(
+        SlowPlanner(), lambda: current, call_timeout_seconds=0.2
+    )
+    task = asyncio.create_task(
+        wrapped.route(
+            goal="Add a new tab", recent_user_turns=(), route_groups=_route_groups()
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    if supersede:
+        current = False
+    error = HandsGoalSuperseded if supersede else HandsPlanningError
+    with pytest.raises(error):
+        await asyncio.wait_for(task, timeout=1)
+    await asyncio.wait_for(cancelled.wait(), timeout=1)

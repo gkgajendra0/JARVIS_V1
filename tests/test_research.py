@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
@@ -298,3 +299,23 @@ async def test_research_service_closes_provider() -> None:
     await service.close()
 
     assert provider.closed is True
+
+
+@pytest.mark.asyncio
+async def test_research_waits_for_current_activity_not_old_research_request() -> None:
+    provider = _FakeProvider(
+        ProviderResearchEvidence(sources=(_source("example.com"),))
+    )
+    conversation = ConversationSession(session_id="research-currentness")
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Research overseas jobs")
+    conversation.begin_user_activity()
+    tools = ResearchAgentTools(CurrentResearchService(provider), conversation)
+    task = asyncio.create_task(tools.research("overseas jobs"))
+    await asyncio.sleep(0)
+    assert provider.calls == []
+    latest = conversation.accept_turn(ConversationRole.USER, "Stop talking")
+    payload = await asyncio.wait_for(task, timeout=1)
+    assert payload["status"] == "research_not_warranted"
+    assert payload["canonical_user_turn_id"] == latest.turn_id
+    assert provider.calls == []

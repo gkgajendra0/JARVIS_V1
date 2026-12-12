@@ -77,6 +77,7 @@ _FAST_PARAMETER_ALIASES: dict[str, dict[str, str]] = {
         "percentage": "percent",
         "value": "percent",
         "volume_percent": "percent",
+        "volume": "percent",
     },
     "set_display_brightness": {
         "level": "percent",

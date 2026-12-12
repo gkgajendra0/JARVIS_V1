@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -10,7 +11,12 @@ from collections.abc import Callable
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import ToolError
 
-from jarvis.conversation import ConversationRole, ConversationSession, ConversationTurn
+from jarvis.conversation import (
+    ConversationRole,
+    ConversationSession,
+    ConversationStatus,
+    ConversationTurn,
+)
 from jarvis.knowledge.research import CurrentResearchService, ResearchMode
 
 LOGGER = logging.getLogger(__name__)
@@ -161,13 +167,38 @@ class ResearchAgentTools:
             )
         return turn
 
+    async def _current_user_turn(self) -> ConversationTurn:
+        """Wait for the accepted current activity rather than a previous request."""
+        epoch = self._conversation.user_activity_epoch
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 4.0
+        while True:
+            if (
+                self._conversation.status is not ConversationStatus.ACTIVE
+                or self._conversation.user_activity_epoch != epoch
+            ):
+                raise ResearchToolGroundingError("web research request superseded")
+            try:
+                turn = self._latest_user_turn()
+            except ResearchToolGroundingError:
+                turn = None
+            if turn is not None and (
+                epoch == 0 or turn.user_activity_epoch == epoch
+            ):
+                return turn
+            if loop.time() >= deadline:
+                raise ResearchToolGroundingError(
+                    "Current research request was not confirmed. Ask the user to repeat it."
+                )
+            await asyncio.sleep(0.02)
+
     async def research(
         self,
         query: str,
         *,
         mode: str = "current",
     ) -> dict[str, object]:
-        turn = self._latest_user_turn()
+        turn = await self._current_user_turn()
         resolved_mode = ResearchMode.parse(mode)
         warrant_reason = _research_warrant_reason(turn.text)
         if warrant_reason is None:
@@ -187,13 +218,21 @@ class ResearchAgentTools:
                 "reason": "research_not_warranted_by_current_user_request",
                 "canonical_user_turn_id": turn.turn_id,
                 "guidance": (
-                    "No network search was executed. Answer from stable model knowledge "
-                    "without mentioning a research failure unless the user explicitly "
-                    "asked for fresh verification."
+                    "No network search was executed. For an earlier unresolved research "
+                    "request, ask the user to confirm the search in the current turn; "
+                    "do not substitute generic advice or imply fresh verification. "
+                    "Otherwise answer stable questions directly."
                 ),
             }
 
+        epoch = self._conversation.user_activity_epoch
         result = await self._service.research(query, mode=resolved_mode)
+        if (
+            self._conversation.status is not ConversationStatus.ACTIVE
+            or self._conversation.user_activity_epoch != epoch
+            or self._latest_user_turn().turn_id != turn.turn_id
+        ):
+            raise ResearchToolGroundingError("web research result superseded")
         query_hash = hashlib.sha256(query.strip().encode("utf-8")).hexdigest()[:12]
         LOGGER.info(
             "Web research completed | turn_id=%s | provider=%s | mode=%s | "
