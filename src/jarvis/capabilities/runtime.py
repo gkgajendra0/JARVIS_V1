@@ -59,6 +59,7 @@ from jarvis.capabilities.windows_sources import WinAppCliSchemaSource, WindowsOd
 from jarvis.hands.models import ExecutionSubstrate
 from jarvis.hands.registry import HandsCapabilityRegistry
 from jarvis.machine_config import configured_text, load_machine_settings
+from jarvis.performance import stages as perf_timing
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -128,6 +129,21 @@ class CapabilityRuntime:
         if any(not callable(callback) for callback in self._close_callbacks):
             raise TypeError("close_callbacks must contain callable values")
         self._catalog: CapabilityCatalog | None = None
+
+    def prewarm_authority(self) -> None:
+        """Prepare the canonical broker's infrastructure without authorizing."""
+
+        prewarm = getattr(self._authority, "prewarm", None)
+        if not callable(prewarm):
+            return
+        timer = perf_timing.StageTimer("prewarm", component="authority")
+        outcome = "error"
+        try:
+            with perf_timing.bound(timer):
+                prewarm()
+            outcome = "ready"
+        finally:
+            timer.emit(outcome)
 
     def authorize_personal_context(
         self,
@@ -408,6 +424,33 @@ class CapabilityRuntime:
         *,
         execution_current: Callable[[], bool] | None = None,
     ) -> CapabilityResult:
+        timer = perf_timing.StageTimer(
+            "capability",
+            operation=request.operation,
+            origin=getattr(request.origin, "value", request.origin),
+        )
+        outcome = "error"
+        try:
+            with perf_timing.bound(timer):
+                result = self._execute(request, execution_current=execution_current)
+            outcome = result.status.value
+            if result.status is CapabilityStatus.DENIED and "superseded" in str(
+                result.reason
+            ):
+                outcome = "cancelled"
+            return result
+        except CapabilityOutcomeUnknown:
+            outcome = "outcome_unknown"
+            raise
+        finally:
+            timer.emit(outcome)
+
+    def _execute(
+        self,
+        request: CapabilityRequest,
+        *,
+        execution_current: Callable[[], bool] | None = None,
+    ) -> CapabilityResult:
         started = time.monotonic()
         if execution_current is not None and not execution_current():
             return self._failure(
@@ -454,7 +497,8 @@ class CapabilityRuntime:
                 "operation is not registered for this capability",
             )
         try:
-            prepared = executor.prepare(request)
+            with perf_timing.stage("prepare"):
+                prepared = executor.prepare(request)
         except (ValueError, TypeError) as exc:
             return self._failure(
                 request,
@@ -467,8 +511,10 @@ class CapabilityRuntime:
                 request, CapabilityStatus.DENIED, started, "voice request superseded"
             )
         try:
-            authorized = self._authority.authorize(prepared)
-            self._authority.consume(authorized)
+            with perf_timing.stage("authorize"):
+                authorized = self._authority.authorize(prepared)
+            with perf_timing.stage("consume_permit"):
+                self._authority.consume(authorized)
         except CapabilityAuthorizationError as exc:
             return self._failure(
                 request,
@@ -490,7 +536,8 @@ class CapabilityRuntime:
             )
         else:
             try:
-                result = executor.execute(prepared)
+                with perf_timing.stage("execute_and_verify"):
+                    result = executor.execute(prepared)
             except Exception as exc:
                 # The permit is consumed and the executor was invoked, so the
                 # side effect may already have happened. Settle it as unknown
@@ -517,6 +564,7 @@ class CapabilityRuntime:
                     LOGGER.exception("Could not audit an unknown capability outcome")
                 self._record_result(unknown)
                 raise CapabilityOutcomeUnknown(unknown) from exc
+        audit_started = time.perf_counter()
         try:
             self._authority.audit_result(
                 session_id=request.session_id,
@@ -524,6 +572,7 @@ class CapabilityRuntime:
                 result=result,
             )
         except AuditError:
+            perf_timing.record("audit_result", perf_timing.elapsed_ms(audit_started))
             return self._record_result(
                 CapabilityResult(
                     status=CapabilityStatus.FAILED,
@@ -534,6 +583,7 @@ class CapabilityRuntime:
                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                 )
             )
+        perf_timing.record("audit_result", perf_timing.elapsed_ms(audit_started))
         return self._record_result(result)
 
     def _record_result(self, result: CapabilityResult) -> CapabilityResult:
@@ -609,6 +659,7 @@ def build_default_capability_runtime(
     close_callbacks: tuple[Callable[[], None], ...] = (),
     routing_runtime=None,
     hands_provider_retries: bool = True,
+    hands_pooled_connection: bool = False,
 ) -> CapabilityRuntime:
     project = LocalProjectReadExecutor()
     system = SystemReadExecutor()
@@ -686,6 +737,7 @@ def build_default_capability_runtime(
                 else {}
             ),
             **({} if hands_provider_retries else {"provider_retries": False}),
+            **({"pooled_connection": True} if hands_pooled_connection else {}),
         )
     return CapabilityRuntime(
         executors=executor_tuple,

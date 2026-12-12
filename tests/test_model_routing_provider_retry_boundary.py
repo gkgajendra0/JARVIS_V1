@@ -89,3 +89,12 @@ def test_structured_client_can_disable_gemini_interactions_retries(
             "attempts": 0,
         }
     }
+    # Only the voice planner opts in to the pooled client (long keep-alive).
+    build_structured_output_client(
+        provider="gemini",
+        model="gemini-test",
+        provider_retries=False,
+        pooled_connection=True,
+    )
+    pooled = captured["http_options"]["httpx_async_client"]
+    assert pooled._transport._pool._keepalive_expiry == 120.0

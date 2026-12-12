@@ -10,6 +10,7 @@ permit and postcondition before any local execution begins.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Literal
 
 from livekit.agents import RunContext, function_tool
@@ -63,6 +64,11 @@ FastHandsMode = Literal[
 ]
 
 
+def _ignore_task_result(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class LatencyOptimizedVoiceHandsOrchestrator(VoiceHandsOrchestrator):
     """Voice orchestrator with deterministic completion for full-goal visual work."""
 
@@ -78,6 +84,21 @@ class LatencyOptimizedVoiceHandsOrchestrator(VoiceHandsOrchestrator):
 
 class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
     """Expose one governed Hands tool with an explicit fast/planner mode decision."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Built once per realtime session (i.e. at wake): open the planner's pooled
+        # TLS connection while the user is still speaking. No model call, no key.
+        planner = getattr(self._runtime, "hands_planner", None)
+        warm = getattr(planner, "warm_connection", None)
+        if callable(warm):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                task = loop.create_task(warm(), name="jarvis-planner-connection-warm")
+                task.add_done_callback(_ignore_task_result)
 
     def _build_orchestrator(self, is_current, *, ledger=None) -> HandsOrchestrator:
         if self._orchestrator is not None:
@@ -137,6 +158,15 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         retrying the tool automatically. The tool result is authoritative: never claim
         success for denied, failed,
         unavailable or unverified work.
+
+        Never call this tool when the USER only says "stop", "cancel", "ruko", "bas" or
+        similar: just stop talking ("stop the music" is a media request). Status
+        ``conversational_stop`` means nothing ran. ``already_handled`` or
+        ``already_in_progress`` mean an earlier call owns this same request: never call
+        again; ``earlier_result`` is its outcome. If ``execution_outcome`` is
+        ``not_started`` (for example a ``planning_failure`` of timeout, unavailable or
+        rejected), say that nothing was changed and that the user can ask again; do not
+        say the action itself failed.
         """
         invocation = bind_invocation(context, self._conversation)
         if invocation is None:

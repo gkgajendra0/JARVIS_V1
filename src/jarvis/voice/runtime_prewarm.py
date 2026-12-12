@@ -1,0 +1,176 @@
+"""Startup prewarm of expensive lazy initialisation (cold-start elimination).
+
+Measured cold costs this removes from the first command (see the performance
+report): ``Uroman()`` construction 3.1 s of GIL-bound Python on the first
+non-ASCII grounding (the 8.2 s "close it" stall in the Windows acceptance log),
+OPA process start + audit store open on the first governed action, the first Shell
+AppsFolder enumeration (1,146 ms cold vs 469-598 ms warm), the first winapp CLI
+process start and the UI Automation type library.
+
+Rules:
+* Infrastructure only. Nothing here authorises, approves, consumes a permit, trusts
+  a session, launches an app or calls a model.
+* Independent tasks run concurrently on a bounded thread pool; the caller awaits
+  the whole prewarm *before* any audio starts, so GIL-heavy work never competes
+  with the audio event loop. A bounded join keeps startup from hanging: a task that
+  overruns keeps running in its worker thread but is reported.
+* Every task fails soft: the lazy path still exists and still fails closed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import platform
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+LOGGER = logging.getLogger(__name__)
+
+PREWARM_ENV = "JARVIS_STARTUP_PREWARM"
+_MAX_WORKERS = 3
+_JOIN_TIMEOUT_SECONDS = 45.0
+
+
+@dataclass(frozen=True, slots=True)
+class PrewarmOutcome:
+    name: str
+    ok: bool
+    elapsed_ms: float
+    detail: str = ""
+
+
+def prewarm_enabled() -> bool:
+    return os.environ.get(PREWARM_ENV, "1") != "0"
+
+
+def warm_romanizer() -> str:
+    from jarvis.hands.multilingual import _romanizer, romanize
+
+    if _romanizer() is None:
+        return "romanizer_unavailable"
+    romanize("नोटपैड")  # exercises the tables once
+    return "ready"
+
+
+def warm_app_catalogue() -> str:
+    if platform.system() != "Windows":
+        return "skipped_non_windows"
+    from jarvis.hands.app_catalog import WindowsAppsFolderCatalog
+
+    return f"entries={len(WindowsAppsFolderCatalog().refresh())}"
+
+
+def warm_winapp_cli() -> str:
+    if platform.system() != "Windows":
+        return "skipped_non_windows"
+    import subprocess
+
+    from jarvis.computer.structured_windows import resolve_winapp_executable
+
+    executable = resolve_winapp_executable()
+    if executable is None:
+        return "winapp_unavailable"
+    completed = subprocess.run(
+        [executable, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return f"exit={completed.returncode}"
+
+
+def warm_uia_typelib() -> str:
+    if platform.system() != "Windows":
+        return "skipped_non_windows"
+    from comtypes.client import GetModule
+
+    GetModule("UIAutomationCore.dll")
+    return "ready"
+
+
+def default_tasks(
+    capability_runtime: object | None,
+) -> list[tuple[str, Callable[[], str]]]:
+    tasks: list[tuple[str, Callable[[], str]]] = [("romanizer", warm_romanizer)]
+    prewarm_authority = getattr(capability_runtime, "prewarm_authority", None)
+    if callable(prewarm_authority):
+
+        def warm_authority() -> str:
+            prewarm_authority()
+            return "ready"
+
+        tasks.append(("authority", warm_authority))
+    tasks += [
+        ("app_catalogue", warm_app_catalogue),
+        ("winapp_cli", warm_winapp_cli),
+        ("uia_typelib", warm_uia_typelib),
+    ]
+    return tasks
+
+
+def _run_one(name: str, task: Callable[[], str]) -> PrewarmOutcome:
+    started = time.perf_counter()
+    try:
+        detail = task()
+        ok = True
+    except Exception as exc:  # noqa: BLE001 - prewarm never blocks startup
+        detail = f"error_type={type(exc).__name__}"
+        ok = False
+    elapsed = (time.perf_counter() - started) * 1000.0
+    LOGGER.info(
+        "Startup prewarm | task=%s | ok=%s | elapsed_ms=%.1f | %s",
+        name,
+        ok,
+        elapsed,
+        detail,
+    )
+    return PrewarmOutcome(name, ok, elapsed, detail)
+
+
+async def run_prewarm(
+    tasks: list[tuple[str, Callable[[], str]]],
+    *,
+    max_workers: int = _MAX_WORKERS,
+    join_timeout_seconds: float = _JOIN_TIMEOUT_SECONDS,
+) -> list[PrewarmOutcome]:
+    """Run independent prewarm tasks concurrently and wait (bounded) for all."""
+
+    if not tasks:
+        return []
+    if not 1 <= max_workers <= 8:
+        raise ValueError("prewarm concurrency must be between 1 and 8")
+    started = time.perf_counter()
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(
+        max_workers=min(max_workers, len(tasks)), thread_name_prefix="jarvis-prewarm"
+    )
+    futures = [
+        loop.run_in_executor(executor, _run_one, name, task) for name, task in tasks
+    ]
+    try:
+        done, pending = await asyncio.wait(futures, timeout=join_timeout_seconds)
+    finally:
+        # Never cancel running threads (they may own the broker lock); just stop
+        # accepting work. Overrunning tasks finish in the background.
+        executor.shutdown(wait=False, cancel_futures=True)
+    outcomes = [future.result() for future in done if not future.cancelled()]
+    if pending:
+        LOGGER.warning(
+            "Startup prewarm join timed out | pending=%s | timeout_s=%.0f",
+            len(pending),
+            join_timeout_seconds,
+        )
+    LOGGER.info(
+        "Startup prewarm complete | tasks=%s | ok=%s | wall_ms=%.1f | serial_ms=%.1f",
+        len(tasks),
+        sum(1 for item in outcomes if item.ok),
+        (time.perf_counter() - started) * 1000.0,
+        sum(item.elapsed_ms for item in outcomes),
+    )
+    return outcomes

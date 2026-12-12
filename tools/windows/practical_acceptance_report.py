@@ -53,6 +53,8 @@ def summarise(path: Path) -> dict:
             text = event[len("user: ") :].split(" | turn_id=")[0].strip('"')
             current = {"at": at, "utterance": text}
             turns.append(current)
+        elif current is not None and event.startswith("ASR shadow comparison"):
+            current["asr_shadow"] = _fields(event)
         elif current is not None and event.startswith("Hands canonical command"):
             current["canonical"] = _fields(event).get("kind")
             current["operation"] = _fields(event).get("operation")
@@ -118,6 +120,61 @@ def summarise(path: Path) -> dict:
     return {"turns": hands_turns, "barge_ins": barge_ins, "standby": standby}
 
 
+_PERF = re.compile(r"(\w+)=([^|]+?)\s*(?:\||$)")
+
+
+def perf_stages(path: Path) -> dict[tuple[str, str], dict[str, list[float]]]:
+    """Group ``Perf stages`` lines by (scope, outcome) -> stage -> values (ms)."""
+
+    groups: dict[tuple[str, str], dict[str, list[float]]] = {}
+    for _at, event in _records(path):
+        if not event.startswith("Perf stages | "):
+            continue
+        fields = dict(_PERF.findall(event[len("Perf stages | ") :] + " |"))
+        scope = fields.get("scope", "?")
+        if scope == "capability":
+            scope = f"capability:{fields.get('operation', '?')}"
+        elif scope == "hands_goal":
+            scope = f"hands_goal:{fields.get('path', '?')}"
+        key = (scope, fields.get("outcome", "?"))
+        bucket = groups.setdefault(key, {})
+        for name, raw in fields.items():
+            if not name.endswith("_ms"):
+                continue
+            try:
+                value = float(raw.split("x")[0])
+            except ValueError:
+                continue
+            bucket.setdefault(name[:-3], []).append(value)
+    return groups
+
+
+def _pct(values: list[float], q: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, round(q * (len(ordered) - 1))))]
+
+
+def render_perf(path: Path) -> str:
+    groups = perf_stages(path)
+    if not groups:
+        return ""
+    lines = [
+        "### Stage latency (p50 / p95 ms, n)",
+        "",
+        "| scope | outcome | stage | p50 | p95 | n |",
+        "|---|---|---|---|---|---|",
+    ]
+    for (scope, outcome), stages in sorted(groups.items()):
+        for stage, values in sorted(
+            stages.items(), key=lambda item: (item[0] != "total", item[0])
+        ):
+            lines.append(
+                f"| {scope} | {outcome} | {stage} | {_pct(values, 0.5):.1f} | "
+                f"{_pct(values, 0.95):.1f} | {len(values)} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
 def render(name: str, summary: dict) -> str:
     lines = [f"## {name}", "", "### Hands turns", ""]
     lines.append(
@@ -177,6 +234,7 @@ def main() -> None:
     parts = ["# JARVIS practical acceptance stage report", ""]
     for log in args.logs:
         parts.append(render(log.name, summarise(log)))
+        parts.append(render_perf(log))
     args.out.write_text("\n".join(parts), encoding="utf-8")
     print(args.out)
 

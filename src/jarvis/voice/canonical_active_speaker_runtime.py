@@ -40,6 +40,11 @@ from jarvis.voice.personal_context import (
 from jarvis.voice.personal_context_audio import PersonalContextAudioOutput
 from jarvis.voice.research_tools import ResearchAgentTools
 from jarvis.voice.runtime import VoiceRuntimeController, VoiceRuntimeState
+from jarvis.voice.runtime_prewarm import (
+    default_tasks,
+    prewarm_enabled,
+    run_prewarm,
+)
 from jarvis.voice.work_tools import WorkAgentTools
 from jarvis.work.models import WorkDeliveryKind, WorkState
 from jarvis.work.provider_retry import delivery_retry_delay_seconds, provider_retry_hint
@@ -1212,7 +1217,25 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
     async def run(self) -> None:
         memory_runtime = self._memory_runtime
         capability_runtime = self._capability_runtime
-        delivery_task: asyncio.Task[None] | None = None
+        prewarm_task: asyncio.Task | None = None
+        if prewarm_enabled():
+            # Overlaps memory/Hello startup; joined below before any audio starts.
+            prewarm_task = asyncio.create_task(
+                run_prewarm(default_tasks(capability_runtime)),
+                name="jarvis-startup-prewarm",
+            )
+        try:
+            await self._start_before_voice(memory_runtime, capability_runtime)
+        except BaseException:
+            # A failed start must not leave a prewarmed OPA process behind.
+            if prewarm_task is not None:
+                await asyncio.gather(prewarm_task, return_exceptions=True)
+            if capability_runtime is not None:
+                capability_runtime.close()
+            raise
+        await self._run_voice(memory_runtime, capability_runtime, prewarm_task)
+
+    async def _start_before_voice(self, memory_runtime, capability_runtime) -> None:
         if memory_runtime is not None:
             await memory_runtime.start()
             LOGGER.info(
@@ -1252,6 +1275,11 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 "browser_control=%s | raw_shell=False",
                 bool(browser_hands and browser_hands.execution_enabled),
             )
+
+    async def _run_voice(
+        self, memory_runtime, capability_runtime, prewarm_task
+    ) -> None:
+        delivery_task: asyncio.Task[None] | None = None
         if self._work_runtime is not None:
             delivery_task = asyncio.create_task(
                 self._deliver_pending_work(),
@@ -1272,8 +1300,16 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     )
                     await self._project_memory.aclose()
                     self._project_memory = None
+            if prewarm_task is not None:
+                # GIL-heavy prewarm (uroman) must finish before audio starts.
+                await asyncio.gather(prewarm_task, return_exceptions=True)
+                prewarm_task = None
             await super().run()
         finally:
+            if prewarm_task is not None:
+                # Startup failed before the join: let prewarm settle (never
+                # cancelled mid-initialisation) before resources close.
+                await asyncio.gather(prewarm_task, return_exceptions=True)
             if self._project_memory is not None:
                 # Committed replies finish recording before memory closes.
                 await self._project_memory.aclose()

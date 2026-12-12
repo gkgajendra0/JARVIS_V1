@@ -17,7 +17,12 @@ from typing import Any
 
 from jarvis.authority.types import ActionOrigin
 from jarvis.hands.contracts import PlannedAction, parameter_model_for
-from jarvis.hands.orchestrator import GroundingContext, HandsOrchestrationError
+from jarvis.hands.orchestrator import (
+    GroundingContext,
+    HandsOrchestrationError,
+    NormalizedAction,
+)
+from jarvis.performance import stages as perf_timing
 from jarvis.voice.atomic_worker import run_atomic_worker
 from jarvis.voice.hands_canonical_commands import (
     SIMPLE_GOALS,
@@ -150,6 +155,7 @@ async def execute_fast_hint(
     parameters: dict[str, Any],
     transcript_admitted: bool = False,
     completion_mode: str = "voice_fast_hint",
+    verified_identity: dict[str, str] | None = None,
 ) -> dict[str, object] | None:
     """Execute one validated fast hint or return ``None`` before any local execution.
 
@@ -157,6 +163,13 @@ async def execute_fast_hint(
     and ``parameters`` itself from the canonical transcript (including a contextual
     reference resolved from verified execution outcomes). Grounding, entity
     resolution, Authority, permit and postcondition verification still apply.
+
+    ``verified_identity`` (``display_name`` + ``app_id``) is supplied only for a
+    contextual reference ("close it") resolved from an app lifecycle outcome that
+    this conversation's governed ledger recorded as verified. That identity is the
+    grounding evidence, so the fuzzy transcript re-grounding (and its cold
+    romanizer/catalogue cost) is skipped; the executor still re-resolves the exact
+    name against the live catalogue, and Authority/permit/postcondition apply.
     """
 
     operation = str(operation_hint).strip()
@@ -181,11 +194,32 @@ async def execute_fast_hint(
             parameters=typed.model_dump(exclude_none=True),
             evidence=latest,
         )
-        normalized = await asyncio.to_thread(
-            orchestrator._normalize_action,
-            action,
-            GroundingContext(latest, recent_user_turns),
-        )
+        if (
+            verified_identity is not None
+            and transcript_admitted
+            and operation == "close_app"
+            and action.parameters.get("app") == verified_identity.get("display_name")
+            and verified_identity.get("app_id")
+        ):
+            normalized = NormalizedAction(
+                operation=operation,
+                parameters=dict(action.parameters),
+                entity_trace=(
+                    {
+                        "kind": "app",
+                        "display_name": str(verified_identity["display_name"]),
+                        "app_id": str(verified_identity["app_id"]),
+                        "source": "verified_execution_ledger",
+                    },
+                ),
+            )
+        else:
+            with perf_timing.stage("grounding"):
+                normalized = await asyncio.to_thread(
+                    orchestrator._normalize_action,
+                    action,
+                    GroundingContext(latest, recent_user_turns),
+                )
     except (HandsOrchestrationError, TypeError, ValueError) as exc:
         LOGGER.info(
             "Hands fast hint rejected before execution | operation=%s | reason=%s",

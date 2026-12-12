@@ -491,6 +491,8 @@ def build_production_voice_runtime(
         # transient 5xx; silent SDK backoff (up to 4 retries, 0.5-8 s) would consume
         # the whole voice deadline after a single 503.
         hands_provider_retries=False,
+        # One long-lived voice event loop: keep the planner's TLS connection warm.
+        hands_pooled_connection=True,
         **routing_options,
     )
     capability_catalog = capability_runtime.refresh_catalog()
@@ -689,7 +691,9 @@ def build_production_voice_runtime(
             LocalBargeInFallback,
             local_barge_in_enabled,
         )
+        from jarvis.voice.turn_latency import VoiceTurnLatencyObserver
 
+        bridge.turn_latency = VoiceTurnLatencyObserver(session)
         if local_barge_in_enabled():
             # Lab-only until hardware-qualified; see jarvis.voice.local_barge_in.
             bridge.local_barge_in = LocalBargeInFallback(session)

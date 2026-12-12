@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
@@ -174,7 +175,7 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
                         google_types.EndSensitivity.END_SENSITIVITY_LOW
                     ),
                     prefix_padding_ms=300,
-                    silence_duration_ms=800,
+                    silence_duration_ms=realtime_silence_duration_ms(),
                 ),
                 activity_handling=(
                     google_types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
@@ -208,6 +209,26 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             interrupt_response=True,
         ),
     )
+
+
+ENDPOINT_SILENCE_ENV = "JARVIS_GEMINI_SILENCE_MS"
+DEFAULT_ENDPOINT_SILENCE_MS = 800
+
+
+def realtime_silence_duration_ms() -> int:
+    """Gemini end-of-speech silence; default unchanged (800 ms).
+
+    ``JARVIS_GEMINI_SILENCE_MS`` exists only for the acceptance A/B of shorter
+    endpointing against Hindi/Hinglish mid-sentence pauses (bounded 400-1200 ms).
+    """
+
+    raw = os.environ.get(ENDPOINT_SILENCE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_ENDPOINT_SILENCE_MS
+    value = int(raw)
+    if not 400 <= value <= 1200:
+        raise ValueError("Gemini endpoint silence must be between 400 and 1200 ms")
+    return value
 
 
 def require_blocking_realtime_tools(llm) -> None:

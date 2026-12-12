@@ -25,6 +25,7 @@ from jarvis.hands.orchestrator import (
     HandsOrchestrationError,
     HandsOrchestrator,
 )
+from jarvis.hands.planner import HandsRouteGroup
 from jarvis.voice.atomic_worker import run_atomic_worker
 
 LOGGER = logging.getLogger(__name__)
@@ -379,14 +380,37 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             "completion_mode": completion_mode,
         }
 
+    @staticmethod
+    def _hinted_route_group(
+        route_hint: str, route_groups: tuple[HandsRouteGroup, ...]
+    ) -> str | None:
+        hint = str(route_hint or "").strip()
+        if not hint or hint == "planner":
+            return None
+        owners = [
+            group.key
+            for group in route_groups
+            if any(item.operation == hint for item in group.operations)
+        ]
+        return owners[0] if len(owners) == 1 else None
+
     async def execute_goal(
         self,
         *,
         session_id: str,
         goal: str,
         recent_user_turns: tuple[str, ...] = (),
+        route_hint: str = "",
     ) -> dict[str, object]:
-        """Execute one voice goal with fewer serial planner calls on verified fast cases."""
+        """Execute one voice goal with fewer serial planner calls on verified fast cases.
+
+        ``route_hint`` is the realtime model's operation hint for a goal the caller
+        has established is ONE request (no conjunction, no extra clause). It only
+        selects which route group's typed candidates the planner sees, replacing the
+        separate routing call; the planner still plans from the whole canonical goal
+        and every grounding/Authority/postcondition check is unchanged. If the planner
+        asks for clarification under that narrowed set, routing runs once in full.
+        """
 
         total_started = time.perf_counter()
         latest = str(goal).strip()
@@ -403,11 +427,16 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             )
 
         route_started = time.perf_counter()
-        selected = await self._planner.route(
-            goal=latest,
-            recent_user_turns=recent_user_turns,
-            route_groups=route_groups,
-        )
+        hinted_group = self._hinted_route_group(route_hint, route_groups)
+        route_source = "hint" if hinted_group is not None else "semantic"
+        if hinted_group is not None:
+            selected = (hinted_group,)
+        else:
+            selected = await self._planner.route(
+                goal=latest,
+                recent_user_turns=recent_user_turns,
+                route_groups=route_groups,
+            )
         route_ms = (time.perf_counter() - route_started) * 1000
         candidates = self._candidate_operations(selected, route_groups)
         if not candidates:
@@ -417,12 +446,13 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
 
         LOGGER.info(
             "Hands semantic route | provider=%s | model=%s | groups=%s | candidates=%s | "
-            "route_ms=%.1f",
+            "route_ms=%.1f | route_source=%s",
             self._planner.provider_name,
             self._planner.model_name,
             ",".join(selected),
             ",".join(item.operation for item in candidates),
             route_ms,
+            route_source,
         )
 
         observations: list[dict[str, Any]] = []
@@ -447,6 +477,29 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 plan_ms,
             )
 
+            if (
+                decision.clarification_question is not None
+                and route_source == "hint"
+                and not results
+            ):
+                # The narrowed candidate set may be why the planner is unsure: run
+                # full semantic routing once instead of asking the user.
+                route_source = "semantic_after_hint"
+                selected = await self._planner.route(
+                    goal=latest,
+                    recent_user_turns=recent_user_turns,
+                    route_groups=route_groups,
+                )
+                candidates = self._candidate_operations(selected, route_groups)
+                if not candidates:
+                    raise HandsOrchestrationError(
+                        "Hands routing produced no executable operations"
+                    )
+                LOGGER.info(
+                    "Hands route widened after hint clarification | groups=%s",
+                    ",".join(selected),
+                )
+                continue
             if decision.clarification_question is not None:
                 return {
                     "ok": False,

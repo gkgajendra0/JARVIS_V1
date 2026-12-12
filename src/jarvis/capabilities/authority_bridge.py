@@ -37,6 +37,7 @@ from jarvis.authority.verifier import WindowsHelloVerifier
 from jarvis.authority.windows_session_events import WindowsSessionEventMonitor
 from jarvis.capabilities.execution import PreparedCapability
 from jarvis.capabilities.models import CapabilityResult
+from jarvis.performance import stages as perf_timing
 
 _TRUSTED_OWNER_TTL_SECONDS = 30.0 * 60.0
 _PROPOSAL_APPROVAL_TTL_SECONDS = 120.0
@@ -83,6 +84,7 @@ class CapabilityAuthorityBroker:
         if trusted_session_ttl_seconds <= 0:
             raise ValueError("trusted session ttl must be positive")
         self._lock = threading.RLock()
+        self._closed = False
         self._opa: ManagedOpaServer | None = None
         self._authority: AuthorityService | None = None
         self._approvals: ApprovalService | None = None
@@ -165,11 +167,24 @@ class CapabilityAuthorityBroker:
             )
             self._authority = AuthorityService(
                 risk_classifier=self._risk_classifier,
-                policy_engine=OpaPolicyEngine(endpoint=opa.endpoint),
+                policy_engine=OpaPolicyEngine(
+                    endpoint=opa.endpoint, liveness=opa.is_running
+                ),
                 approvals=approvals,
                 audit_store=audit,
                 permits=PermitRegistry(),
             )
+
+    def prewarm(self) -> None:
+        """Start OPA and open the audit store only: no session trust, approval,
+        permit or decision. A no-op once the broker has been closed, so a late
+        prewarm can never recreate infrastructure after shutdown."""
+
+        with self._lock:
+            if self._closed or self._authority is not None:
+                return
+            with perf_timing.stage("authority_cold_start"):
+                self._ensure_started()
 
     def _trusted_session_available(self, session_id: str) -> bool:
         with self._lock:
@@ -224,22 +239,31 @@ class CapabilityAuthorityBroker:
         return granted.approval_id
 
     def authorize(self, prepared: PreparedCapability) -> AuthorizedCapability:
+        waited = time.perf_counter()
         with self._lock:
+            perf_timing.record("authority_lock_wait", perf_timing.elapsed_ms(waited))
             return self._authorize(prepared)
 
     def authorize_fresh_owner(
         self, prepared: PreparedCapability
     ) -> AuthorizedCapability:
         """Exact-request consent, with no cached T2 or new cross-purpose T2 grant."""
+        waited = time.perf_counter()
         with self._lock:
+            perf_timing.record("authority_lock_wait", perf_timing.elapsed_ms(waited))
             return self._authorize(prepared, require_fresh_strong=True)
 
     def _authorize(
         self, prepared: PreparedCapability, *, require_fresh_strong: bool = False
     ) -> AuthorizedCapability:
-        windows_session = self._current_windows_session()
+        with perf_timing.stage("windows_session_check"):
+            windows_session = self._current_windows_session()
         try:
-            self._ensure_started()
+            if self._authority is None:
+                with perf_timing.stage("authority_cold_start"):
+                    self._ensure_started()
+            else:
+                self._ensure_started()
         except LocalOpaError as exc:
             raise CapabilityAuthorizationError(str(exc)) from exc
         except OSError as exc:
@@ -294,10 +318,12 @@ class CapabilityAuthorityBroker:
                 windows_session_valid=True,
             )
         else:
-            outcome = strong.verify_and_resolve(
-                proposal=proposal,
-                session_id=session_id,
-            )
+            # Human time (Windows Hello) is measured apart from machine time.
+            with perf_timing.stage("human_strong_verification"):
+                outcome = strong.verify_and_resolve(
+                    proposal=proposal,
+                    session_id=session_id,
+                )
             if not outcome.granted:
                 reasons = ",".join(outcome.verification.reason_codes) or "not_verified"
                 raise CapabilityAuthorizationError(
@@ -314,12 +340,14 @@ class CapabilityAuthorityBroker:
             )
 
         # Hello can be open long enough for a Windows security transition.
-        self._current_windows_session()
-        decision = authority.evaluate(
-            proposal=proposal,
-            context=context,
-            approval_id=approval_id,
-        )
+        with perf_timing.stage("windows_session_check"):
+            self._current_windows_session()
+        with perf_timing.stage("authority_decision"):
+            decision = authority.evaluate(
+                proposal=proposal,
+                context=context,
+                approval_id=approval_id,
+            )
         if (
             decision.effect is not AuthorityEffect.ALLOW
             or decision.execution_permit is None
@@ -430,6 +458,7 @@ class CapabilityAuthorityBroker:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._invalidate_windows_authority()
             self._windows_session = None
             self._session_epochs.clear()

@@ -43,6 +43,8 @@ def main() -> None:
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-label", required=True)
     parser.add_argument("--direct-audio", action="store_true")
+    parser.add_argument("--planner-benchmark", type=Path, default=None)
+    parser.add_argument("--benchmark-levels", default="default,minimal,low")
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -60,13 +62,26 @@ def main() -> None:
     )
 
     async def run(config: JarvisConfig) -> None:
+        shadow = None
+        spec = os.environ.get("JARVIS_ASR_SHADOW_ENGINE", "").strip()
+        if spec:
+            from jarvis.asr.shadow import AsrShadowObserver
+
+            # Observation only: compares local recognition with Gemini's canonical
+            # transcript in a separate process; it can never act.
+            shadow = AsrShadowObserver(spec)
         runtime = build_production_voice_runtime(
             config,
             tool_allowlist=LAB_TOOLS,
             automatic_learning=False,
             direct_audio_comparison=args.direct_audio,
+            **({"session_audio_tap": shadow.tap_factory} if shadow else {}),
         )
-        await runtime.run()
+        try:
+            await runtime.run()
+        finally:
+            if shadow is not None:
+                shadow.close()
 
     with project_lab_environment(profile, args.source):
         database = require_isolated_memory(profile.parent)
@@ -76,6 +91,23 @@ def main() -> None:
         )
         if config.gemini_fallback.enabled:
             raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
+        if args.planner_benchmark is not None:
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import planner_benchmark
+
+            sys.argv = [
+                "planner_benchmark",
+                "--out",
+                str(args.planner_benchmark),
+                "--levels",
+                args.benchmark_levels,
+                "--model",
+                config.hands_planner_model or "gemini-3.5-flash",
+            ]
+            planner_benchmark.main()
+            return
         log_path = profile.parent / f"acceptance-{args.run_label}.jsonl"
         configure_logging(config.log_level, jsonl_path=log_path)
         require_startup_preflight(config)
@@ -95,6 +127,15 @@ def main() -> None:
             "Local barge-in fallback:",
             os.environ.get("JARVIS_LOCAL_BARGE_IN_FALLBACK", "0") == "1",
         )
+        for name in (
+            "JARVIS_STARTUP_PREWARM",
+            "JARVIS_GEMINI_SILENCE_MS",
+            "JARVIS_HANDS_ROUTE_THINKING_LEVEL",
+            "JARVIS_HANDS_PLAN_THINKING_LEVEL",
+            "JARVIS_ASR_SHADOW_ENGINE",
+            "JARVIS_HANDS_HINT_ROUTING",
+        ):
+            print(f"{name}:", os.environ.get(name, "(default)"))
         print("Press Ctrl+C to stop.")
         asyncio.run(run(config))
 

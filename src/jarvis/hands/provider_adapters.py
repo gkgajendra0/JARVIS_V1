@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import uuid4
@@ -23,6 +25,7 @@ from jarvis.chatgpt_plan import (
     ChatGPTPlanError,
     ChatGPTPlanSessionManager,
 )
+from jarvis.performance import stages as perf_timing
 
 LOGGER = logging.getLogger(__name__)
 
@@ -101,6 +104,66 @@ def _openai_usage(response: Any) -> tuple[dict[str, int], bool]:
         _field(output_details, "reasoning_tokens"),
     )
     return result, True
+
+
+THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com/"
+# Planner calls are minutes apart in voice use; httpx's default 5 s keep-alive
+# closes the pooled TLS connection between them.
+_KEEPALIVE_SECONDS = 120.0
+_CONNECTION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "jarvis_provider_connection", default=None
+)
+
+
+def build_gemini_http_client() -> Any:
+    """A persistent httpx client that reports whether a request opened a connection."""
+
+    import httpx
+
+    async def trace(event_name: str, info: dict[str, Any]) -> None:
+        state = _CONNECTION_STATE.get()
+        if state is None:
+            return
+        if event_name == "connection.connect_tcp.started":
+            state["new"] = True
+            state["_started"] = time.perf_counter()
+        elif (
+            event_name
+            in {
+                "connection.start_tls.complete",
+                "connection.connect_tcp.complete",
+            }
+            and "_started" in state
+        ):
+            state["connect_ms"] = (time.perf_counter() - state["_started"]) * 1000.0
+
+    async def on_request(request: Any) -> None:
+        state: dict[str, Any] = {"new": False}
+        _CONNECTION_STATE.set(state)
+        request.extensions["trace"] = trace
+
+    return httpx.AsyncClient(
+        follow_redirects=True,
+        limits=httpx.Limits(
+            max_connections=8,
+            max_keepalive_connections=4,
+            keepalive_expiry=_KEEPALIVE_SECONDS,
+        ),
+        event_hooks={"request": [on_request]},
+    )
+
+
+def configured_thinking_level(kind: str) -> str | None:
+    """``JARVIS_HANDS_{ROUTE,PLAN}_THINKING_LEVEL``; unset keeps the model default."""
+
+    value = os.environ.get(f"JARVIS_HANDS_{kind.upper()}_THINKING_LEVEL", "").strip()
+    if not value:
+        return None
+    value = value.lower()
+    if value not in THINKING_LEVELS:
+        raise ValueError(f"unsupported Hands {kind} thinking level: {value}")
+    return value
 
 
 def _gemini_usage(response: Any) -> tuple[dict[str, int], bool]:
@@ -375,12 +438,28 @@ class GeminiStructuredOutputClient:
     provider_name = "gemini"
 
     def __init__(
-        self, *, client: Any, model: str, max_output_tokens: int | None = None
+        self,
+        *,
+        client: Any,
+        model: str,
+        max_output_tokens: int | None = None,
+        route_thinking_level: str | None = None,
+        plan_thinking_level: str | None = None,
+        http_client: Any | None = None,
     ) -> None:
         aio = getattr(client, "aio", None)
         interactions = getattr(aio, "interactions", None)
         if interactions is None or not callable(getattr(interactions, "create", None)):
             raise TypeError("client must expose aio.interactions.create")
+        for level in (route_thinking_level, plan_thinking_level):
+            if level is not None and level not in THINKING_LEVELS:
+                raise ValueError(f"unsupported Gemini thinking level: {level}")
+        # None keeps the model default (unchanged behaviour). Explicit levels are
+        # selected only from benchmark evidence (tools/windows/planner_benchmark.py).
+        self.route_thinking_level = route_thinking_level
+        self.plan_thinking_level = plan_thinking_level
+        self._http_client = http_client
+        self._last_warm = 0.0
         if max_output_tokens is not None and (
             type(max_output_tokens) is not int or max_output_tokens <= 0
         ):
@@ -393,6 +472,36 @@ class GeminiStructuredOutputClient:
 
     async def aclose(self):
         await self._client.aio.aclose()
+        if self._http_client is not None:
+            await self._http_client.aclose()
+
+    async def warm_connection(self, *, min_interval_seconds: float = 30.0) -> bool:
+        """Open (or keep) the pooled TLS connection to the Gemini API host.
+
+        Sends one unauthenticated HEAD to the API origin: no key, no model call, no
+        quota. Bounded and rate-limited; failures are ignored (the planner call
+        simply opens its own connection, as before).
+        """
+
+        if self._http_client is None:
+            return False
+        now = time.monotonic()
+        if now - self._last_warm < min_interval_seconds:
+            return False
+        self._last_warm = now
+        try:
+            await self._http_client.head(GEMINI_API_ORIGIN, timeout=3.0)
+        except Exception as exc:  # noqa: BLE001 - warm-up is best effort
+            LOGGER.info(
+                "Hands provider connection warm skipped | %s", type(exc).__name__
+            )
+            return False
+        state = _CONNECTION_STATE.get() or {}
+        LOGGER.info(
+            "Hands provider connection warm | new_connection=%s",
+            state.get("new", "unknown"),
+        )
+        return True
 
     async def parse(
         self,
@@ -416,11 +525,15 @@ class GeminiStructuredOutputClient:
         response_model: type[BaseModel],
     ) -> StructuredOutputTelemetry:
         started = time.perf_counter()
-        bounded = (
-            {}
-            if self.max_output_tokens is None
-            else {"generation_config": {"max_output_tokens": self.max_output_tokens}}
-        )
+        is_route = response_model.__name__ == "HandsRouteSelection"
+        thinking = self.route_thinking_level if is_route else self.plan_thinking_level
+        generation_config: dict[str, Any] = {}
+        if self.max_output_tokens is not None:
+            generation_config["max_output_tokens"] = self.max_output_tokens
+        if thinking is not None:
+            generation_config["thinking_level"] = thinking
+        bounded = {"generation_config": generation_config} if generation_config else {}
+        _CONNECTION_STATE.set(None)
         response = await self._client.aio.interactions.create(
             model=self.model_name,
             input=json.dumps(
@@ -439,12 +552,24 @@ class GeminiStructuredOutputClient:
             **bounded,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000
+        usage, usage_seen = _gemini_usage(response)
+        connection = _CONNECTION_STATE.get() or {}
         LOGGER.info(
-            "Hands provider parse | provider=gemini | model=%s | schema=%s | elapsed_ms=%.1f",
+            "Hands provider parse | provider=gemini | model=%s | schema=%s | "
+            "elapsed_ms=%.1f | thinking_level=%s | input_tokens=%s | "
+            "output_tokens=%s | thought_tokens=%s | new_connection=%s | "
+            "connect_ms=%s",
             self.model_name,
             response_model.__name__,
             elapsed_ms,
+            thinking or "default",
+            usage.get("input_tokens", "-") if usage_seen else "-",
+            usage.get("output_tokens", "-") if usage_seen else "-",
+            usage.get("reasoning_tokens", "-") if usage_seen else "-",
+            connection.get("new", "unknown"),
+            f"{connection['connect_ms']:.1f}" if "connect_ms" in connection else "-",
         )
+        perf_timing.record("provider_call", elapsed_ms)
         output_text = getattr(response, "output_text", None)
         if not isinstance(output_text, str) or not output_text.strip():
             raise StructuredOutputError(
@@ -588,6 +713,7 @@ def build_structured_output_client(
     provider: str,
     model: str,
     provider_retries: bool = True,
+    pooled_connection: bool = False,
     credential_ref: str | None = None,
     max_output_tokens: int | None = None,
 ) -> StructuredOutputClient:
@@ -626,13 +752,18 @@ def build_structured_output_client(
     if normalized_provider == "gemini":
         from google import genai
 
-        client_kwargs = {"api_key": api_key}
+        # The pooled client (long keep-alive + connection telemetry) is only for
+        # the long-lived voice event loop; other callers keep the SDK's own client,
+        # because a pooled connection must not be reused across event loops.
+        http_client = build_gemini_http_client() if pooled_connection else None
+        http_options: dict[str, Any] = {}
+        if http_client is not None:
+            http_options["httpx_async_client"] = http_client
         if not provider_retries:
-            client_kwargs["http_options"] = {
-                "retry_options": {
-                    "attempts": 0,
-                }
-            }
+            http_options["retry_options"] = {"attempts": 0}
+        client_kwargs: dict[str, Any] = {"api_key": api_key}
+        if http_options:
+            client_kwargs["http_options"] = http_options
         gemini_client = genai.Client(**client_kwargs)
         if not provider_retries:
             # Pinned Interactions resource normalizes attempts=0 back to its default.
@@ -642,6 +773,9 @@ def build_structured_output_client(
             client=gemini_client,
             model=model_name,
             max_output_tokens=max_output_tokens,
+            route_thinking_level=configured_thinking_level("route"),
+            plan_thinking_level=configured_thinking_level("plan"),
+            http_client=http_client,
         )
 
     raise AssertionError(f"Unhandled Hands planner provider: {normalized_provider}")

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -61,6 +64,14 @@ class ManagedOpaServer:
         self._startup_timeout_seconds = startup_timeout_seconds
         self._process: subprocess.Popen[str] | None = None
         self._port: int | None = None
+        self._instance_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._nonce: str | None = None
+
+    def is_running(self) -> bool:
+        """True only while the OPA process this object started is alive."""
+
+        process = self._process
+        return process is not None and process.poll() is None
 
     @property
     def endpoint(self) -> str:
@@ -75,6 +86,16 @@ class ManagedOpaServer:
             raise LocalOpaError(f"Step 3 policy file is missing: {self._policy_path}")
 
         binary = _resolve_opa_binary()
+        # A per-start secret loaded as OPA data proves that the listener on the
+        # loopback port is the process started here (the port is reserved and then
+        # released before OPA binds it, so another local listener could win it).
+        self._nonce = secrets.token_hex(16)
+        self._instance_dir = tempfile.TemporaryDirectory(prefix="jarvis-opa-")
+        instance = Path(self._instance_dir.name) / "instance.json"
+        instance.write_text(
+            json.dumps({"jarvis_managed_instance": {"nonce": self._nonce}}),
+            encoding="utf-8",
+        )
         self._port = _reserve_loopback_port()
         try:
             self._process = subprocess.Popen(
@@ -82,9 +103,12 @@ class ManagedOpaServer:
                     str(binary),
                     "run",
                     "--server",
+                    # No outbound version check/telemetry from the authority server.
+                    "--disable-telemetry",
                     "--addr",
                     f"127.0.0.1:{self._port}",
                     str(self._policy_path),
+                    str(instance),
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -93,7 +117,7 @@ class ManagedOpaServer:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
-            self._port = None
+            self.close()
             raise LocalOpaError(
                 f"OPA could not start: {describe_launch_failure(exc)}"
             ) from exc
@@ -105,28 +129,55 @@ class ManagedOpaServer:
                 raise LocalOpaError("OPA exited before becoming healthy")
             try:
                 with urllib.request.urlopen(health_url, timeout=0.25) as response:
-                    if response.status == 200:
-                        return self
+                    healthy = response.status == 200
             except (OSError, TimeoutError, urllib.error.URLError):
                 time.sleep(0.05)
+                continue
+            if healthy and self._identity_verified():
+                return self
+            if healthy:
+                self.close()
+                raise LocalOpaError(
+                    "the loopback OPA listener is not the process JARVIS started"
+                )
+            time.sleep(0.05)
         self.close()
         raise LocalOpaError(
             f"OPA did not become healthy within {self._startup_timeout_seconds:g} s"
+        )
+
+    def _identity_verified(self) -> bool:
+        url = f"http://127.0.0.1:{self._port}/v1/data/jarvis_managed_instance/nonce"
+        try:
+            with urllib.request.urlopen(url, timeout=0.5) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (OSError, TimeoutError, urllib.error.URLError, ValueError):
+            return False
+        return (
+            isinstance(payload, dict)
+            and isinstance(self._nonce, str)
+            and secrets.compare_digest(str(payload.get("result", "")), self._nonce)
+            and self.is_running()
         )
 
     def close(self) -> None:
         process = self._process
         self._process = None
         self._port = None
-        if process is None:
-            return
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2.0)
+        self._nonce = None
+        instance_dir = self._instance_dir
+        self._instance_dir = None
+        try:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2.0)
+        finally:
+            if instance_dir is not None:
+                instance_dir.cleanup()
 
     def __enter__(self) -> Self:
         return self.start()

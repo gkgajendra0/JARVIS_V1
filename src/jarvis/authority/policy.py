@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlparse
+
+from jarvis.performance import stages as perf_timing
 
 from .approval import ApprovalRecord
 from .proposal import ActionProposal
@@ -160,6 +163,7 @@ class OpaPolicyEngine:
         endpoint: str = ("http://127.0.0.1:8181/v1/data/jarvis/authority/decision"),
         timeout_seconds: float = 0.5,
         expected_policy_version: str = "step3-v1",
+        liveness: Callable[[], bool] | None = None,
     ) -> None:
         parsed = urlparse(endpoint)
         if parsed.scheme != "http" or parsed.hostname not in {
@@ -175,6 +179,9 @@ class OpaPolicyEngine:
         self._endpoint = endpoint
         self._timeout_seconds = timeout_seconds
         self._expected_policy_version = expected_policy_version
+        # Fails closed if the managed OPA process that owns the endpoint has exited,
+        # so a later listener on the same loopback port is never consulted.
+        self._liveness = liveness
 
     def evaluate(self, policy_input: PolicyInput) -> PolicyDecision:
         body = json.dumps(
@@ -187,11 +194,19 @@ class OpaPolicyEngine:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        if self._liveness is not None and not self._liveness():
+            return PolicyDecision.deny(
+                "policy_unavailable_or_invalid",
+                policy_version="opa:unavailable",
+            )
         try:
-            with urllib.request.urlopen(
-                request,
-                timeout=self._timeout_seconds,
-            ) as response:
+            with (
+                perf_timing.stage("opa_policy_http"),
+                urllib.request.urlopen(
+                    request,
+                    timeout=self._timeout_seconds,
+                ) as response,
+            ):
                 payload = json.loads(response.read().decode("utf-8"))
         except (
             OSError,

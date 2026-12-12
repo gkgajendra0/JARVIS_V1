@@ -218,6 +218,14 @@ class HandsSemanticPlanner:
     def __init__(self, client: StructuredOutputClient) -> None:
         self._client = client
 
+    async def warm_connection(self) -> bool:
+        """Best-effort pooled-connection warm-up; never a model call."""
+
+        warm = getattr(self._client, "warm_connection", None)
+        if not callable(warm):
+            return False
+        return bool(await warm())
+
     @property
     def provider_name(self) -> str:
         return self._client.provider_name
@@ -319,6 +327,7 @@ def build_hands_planner(
     routing_runtime=None,
     paid_output_tokens: int = 4096,
     provider_retries: bool = True,
+    pooled_connection: bool = False,
 ) -> HandsSemanticPlanner:
     normalized_provider = normalize_ai_provider(provider)
     model_name = resolve_ai_role_model(
@@ -363,5 +372,6 @@ def build_hands_planner(
             provider=normalized_provider,
             model=model_name,
             provider_retries=provider_retries,
+            pooled_connection=pooled_connection,
         )
     return HandsSemanticPlanner(client)

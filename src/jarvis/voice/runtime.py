@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from jarvis.identity.speech_region import (
     SpeechRegionDetector,
 )
 from jarvis.logging_config import configure_logging
+from jarvis.performance import stages as perf_timing
 from jarvis.sensors.gstreamer_av import (
     GStreamerPairedAVConfig,
     GStreamerPairedAVSource,
@@ -980,13 +982,20 @@ class VoiceRuntimeController:
 
         self._state = VoiceRuntimeState.ACTIVATING
         self._standby_requested = False
+        startup_timer = perf_timing.StageTimer(
+            "voice_session_startup",
+            follow_up=self._follow_up_listening,
+            wake=pre_roll_after_monotonic is not None,
+        )
         active_end = asyncio.Event()
         self._active_end = active_end
-        notice = await self._before_conversation_session()
+        with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
+            notice = await self._before_conversation_session()
         if notice is not None and initial_instructions is None:
             initial_instructions = notice
             initial_prompt_label = "status notice"
-        session, bridge = self._session_factory(self.config)
+        with perf_timing.bound(startup_timer), perf_timing.stage("session_factory"):
+            session, bridge = self._session_factory(self.config)
         turn_capture = (
             InMemorySpeakerTurnCapture(
                 max_turn_seconds=self.config.max_utterance_seconds
@@ -1352,6 +1361,7 @@ class VoiceRuntimeController:
             if self._follow_up_listening
             else self.config.initial_request_timeout_seconds
         )
+        tools_started = time.perf_counter()
         if session_tool_factory is not None:
             tools = list(session_tool_factory(bridge.conversation))
         else:
@@ -1361,6 +1371,7 @@ class VoiceRuntimeController:
             standby_tools = StandbyAgentTools(request_standby)
             tools.extend(standby_tools.tools)
         tools = restrict_tools(tools, self._tool_allowlist)
+        startup_timer.add("session_tools", perf_timing.elapsed_ms(tools_started))
         try:
             try:
                 agent = JarvisVoiceAgent(
@@ -1373,6 +1384,7 @@ class VoiceRuntimeController:
                     handoff.current_model.state.authorize = handoff._authorized
                     handoff.bind_agent(agent)
                     handoff.bind_io(session_input, session_output)
+                session_start = time.perf_counter()
                 await session.start(
                     agent=agent,
                     **(
@@ -1381,10 +1393,15 @@ class VoiceRuntimeController:
                         else {}
                     ),
                 )
+                startup_timer.add(
+                    "realtime_session_start", perf_timing.elapsed_ms(session_start)
+                )
             except Exception:
                 bridge.conversation.fail()
+                startup_timer.emit("failed")
                 raise
             self._state = VoiceRuntimeState.ACTIVE
+            startup_timer.emit("active")
             LOGGER.info("JARVIS realtime conversation is active")
             if initial_instructions is not None:
                 # A proactive question can itself take longer than the normal

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -27,9 +28,12 @@ from jarvis.conversation import (
 )
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
+from jarvis.performance import stages as perf_timing
 from jarvis.voice.generic_grounded_hands import GenericGroundedVoiceHandsOrchestrator
 from jarvis.voice.hands_canonical_commands import (
     CanonicalCommand,
+    incomplete_request_question,
+    is_single_request,
     parse_canonical_command,
 )
 from jarvis.voice.hands_fast_path import execute_fast_hint
@@ -79,6 +83,21 @@ _PLANNING_FAILURE_REASONS = {
     ),
 }
 
+HINT_ROUTING_ENV = "JARVIS_HANDS_HINT_ROUTING"
+
+
+def hint_routing_enabled() -> bool:
+    """Opt-in until the planner benchmark shows accuracy parity.
+
+    A wrong realtime hint narrows the planner's candidates (e.g. a "minimize
+    Notepad" request hinted as close_app would only see open/close), so replacing
+    the routing call is off by default and qualified with
+    tools/windows/planner_benchmark.py (routing mode "hint").
+    """
+
+    return os.environ.get(HINT_ROUTING_ENV, "0") == "1"
+
+
 _TERMINAL_SUCCESS_GUIDANCE = (
     "Completed and verified. Tell the user the result in one short sentence. "
     "Do not call use_computer again for this request."
@@ -104,6 +123,7 @@ class _AppOutcome:
     generation: int
     operation: str
     display_name: str
+    app_id: str
     at: float
 
 
@@ -471,12 +491,19 @@ class HandsGoalAgentTools:
                 continue
             app = item.data.get("app")
             name = app.get("display_name") if isinstance(app, dict) else None
+            app_id = app.get("app_id") if isinstance(app, dict) else None
             if isinstance(name, str) and name.strip():
                 self._app_outcomes.append(
-                    _AppOutcome(generation, item.operation, name, time.monotonic())
+                    _AppOutcome(
+                        generation,
+                        item.operation,
+                        name,
+                        app_id if isinstance(app_id, str) else "",
+                        time.monotonic(),
+                    )
                 )
 
-    def _contextual_close_target(self, generation: int) -> str | None:
+    def _contextual_close_target(self, generation: int) -> _AppOutcome | None:
         """The app a contextual close refers to, or ``None`` when ambiguous.
 
         Only the most recent verified lifecycle outcome counts, and only if it was an
@@ -492,7 +519,7 @@ class HandsGoalAgentTools:
             return None
         if time.monotonic() - last.at > _CONTEXT_MAX_SECONDS:
             return None
-        return last.display_name
+        return last
 
     @staticmethod
     def _stop_result(command: CanonicalCommand) -> dict[str, object]:
@@ -507,6 +534,34 @@ class HandsGoalAgentTools:
         }
 
     async def execute_goal(
+        self,
+        *,
+        operation_hint: str = "",
+        parameters_json: str = "{}",
+        invocation: VoiceInvocation | None = None,
+    ) -> dict[str, object]:
+        timer = perf_timing.StageTimer("hands_goal")
+        result: dict[str, object] | None = None
+        try:
+            with perf_timing.bound(timer):
+                result = await self._execute_goal(
+                    operation_hint=operation_hint,
+                    parameters_json=parameters_json,
+                    invocation=invocation,
+                )
+            return result
+        finally:
+            if result is None:
+                outcome = "cancelled_or_error"
+            else:
+                outcome = str(result.get("status") or "unknown")
+                timer.label(
+                    path=str(result.get("completion_mode") or "planner"),
+                    execution_outcome=str(result.get("execution_outcome") or "-"),
+                )
+            timer.emit(outcome)
+
+    async def _execute_goal(
         self,
         *,
         operation_hint: str = "",
@@ -533,6 +588,7 @@ class HandsGoalAgentTools:
             LOGGER.info("Hands voice lease ignored before claim: %s", exc)
             return self._superseded_result(str(exc))
         claim_ms = (time.perf_counter() - total_started) * 1000
+        perf_timing.record("claim_transcript", claim_ms)
 
         activity_epoch = turn.user_activity_epoch or 0
 
@@ -599,9 +655,11 @@ class HandsGoalAgentTools:
 
             # The canonical transcript, not the provider hint, decides obvious
             # single-action commands, conversational stops and clarifications.
+            model_hint = operation_hint
             command = parse_canonical_command(turn.text)
             transcript_admitted = False
             completion_mode = "voice_fast_hint"
+            verified_identity: dict[str, str] | None = None
             if command is not None:
                 LOGGER.info(
                     "Hands canonical command | kind=%s | operation=%s | "
@@ -648,9 +706,14 @@ class HandsGoalAgentTools:
                     )
                     return result
                 operation_hint = "close_app"
-                parameters_json = json.dumps({"app": target})
+                parameters_json = json.dumps({"app": target.display_name})
                 transcript_admitted = True
                 completion_mode = "canonical_context"
+                if target.app_id:
+                    verified_identity = {
+                        "display_name": target.display_name,
+                        "app_id": target.app_id,
+                    }
             elif command is not None and command.kind == "action":
                 if operation_hint and operation_hint != command.operation:
                     LOGGER.info(
@@ -663,6 +726,24 @@ class HandsGoalAgentTools:
                 parameters_json = json.dumps(command.parameters)
                 transcript_admitted = True
                 completion_mode = "canonical_transcript"
+
+            if command is None:
+                question = incomplete_request_question(turn.text)
+                if question is not None:
+                    # A bare name/filler or a verb without its object cannot be
+                    # planned into a safe action: ask instead of calling the planner.
+                    self._log_goal_latency(
+                        "canonical_clarification", total_started, claim_ms
+                    )
+                    return {
+                        "ok": False,
+                        "status": "clarification_required",
+                        "execution_outcome": "not_started",
+                        "reason": "the request is incomplete",
+                        "clarification_question": question,
+                        "canonical_user_turn_id": turn.turn_id,
+                        "completion_mode": "canonical_clarification",
+                    }
 
             if is_chrome_tab_goal(turn.text):
                 chrome = self._runtime.catalog.by_key("browser:chrome_tab")
@@ -697,6 +778,7 @@ class HandsGoalAgentTools:
                             parameters=fast_parameters,
                             transcript_admitted=transcript_admitted,
                             completion_mode=completion_mode,
+                            verified_identity=verified_identity,
                         )
                     except HandsGoalSuperseded as exc:
                         fast_result = self._superseded_result(str(exc), ledger)
@@ -717,11 +799,24 @@ class HandsGoalAgentTools:
                         )
                         return fast_result
 
+            planner_kwargs: dict[str, object] = {}
+            if (
+                hint_routing_enabled()
+                and isinstance(orchestrator, VoiceHandsOrchestrator)
+                and model_hint
+                and model_hint != "planner"
+                and is_single_request(turn.text)
+            ):
+                # One request whose operation the realtime model already named: its
+                # route group replaces the separate routing call (see
+                # VoiceHandsOrchestrator.execute_goal for the widening fallback).
+                planner_kwargs["route_hint"] = model_hint
             try:
                 result = await orchestrator.execute_goal(
                     session_id=self._conversation.session_id,
                     goal=turn.text,
                     recent_user_turns=recent_user_turns,
+                    **planner_kwargs,
                 )
             except HandsGoalSuperseded as exc:
                 LOGGER.info(

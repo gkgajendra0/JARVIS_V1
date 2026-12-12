@@ -730,3 +730,64 @@ def command_agrees(
         elif other != value:
             return False
     return True
+
+
+def is_single_request(text: str) -> bool:
+    """True when the utterance is one clause with no conjunction or negation.
+
+    Used only to decide whether the realtime model's operation hint may stand in for
+    a separate semantic routing call; it never admits execution by itself.
+    """
+
+    clauses = _clauses(_normalise(text))
+    while len(clauses) > 1 and _is_prefix_only(clauses[0]):
+        clauses = clauses[1:]
+    if clauses:
+        stop, remainder = _split_leading_stop(clauses)
+        if stop is not None:
+            clauses = remainder
+    if len(clauses) != 1:
+        return False
+    core = _core(clauses[0])
+    if not core:
+        return False
+    text_core = " ".join(core)
+    return not (
+        any(token in _CONJUNCTIONS or token in _NEGATIONS for token in core)
+        or "do not" in text_core
+    )
+
+
+_INCOMPLETE_VERBS = {
+    "open": "What would you like me to open?",
+    "launch": "What would you like me to open?",
+    "kholo": "What would you like me to open?",
+    "खोलो": "What would you like me to open?",
+    "close": "Which app would you like me to close?",
+    "band karo": "Which app would you like me to close?",
+    "बंद करो": "Which app would you like me to close?",
+    "set": "What would you like me to set, and to what level?",
+    "set volume": "What volume level would you like, from 0 to 100 percent?",
+    "set brightness": "What brightness level would you like, from 0 to 100 percent?",
+    "volume": "What volume level would you like, from 0 to 100 percent?",
+    "brightness": "What brightness level would you like, from 0 to 100 percent?",
+}
+INCOMPLETE_GENERIC_QUESTION = "Sorry, I didn't catch the request. What should I do?"
+
+
+def incomplete_request_question(text: str) -> str | None:
+    """A clarification for an utterance that is only a name/filler or a bare verb.
+
+    Such fragments ("jueves", "jardín", "Jarvis, open") cannot be planned into a
+    safe action, so the cloud planner is not called for them.
+    """
+
+    clauses = [clause for clause in _clauses(_normalise(text)) if clause]
+    if not clauses:
+        return INCOMPLETE_GENERIC_QUESTION
+    if all(_is_prefix_only(clause) for clause in clauses):
+        return INCOMPLETE_GENERIC_QUESTION
+    if len(clauses) == 1:
+        core = " ".join(_core(clauses[0]))
+        return _INCOMPLETE_VERBS.get(core)
+    return None

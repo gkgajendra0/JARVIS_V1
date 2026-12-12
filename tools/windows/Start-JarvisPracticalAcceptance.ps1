@@ -18,7 +18,26 @@ param(
     # Summarise every acceptance-*.jsonl of this lab (no voice run, no model call).
     [switch]$Report,
     # Read-only native Chrome UIA shape probe (no invoke, capability stays off).
-    [switch]$ChromeProbe
+    [switch]$ChromeProbe,
+    # A/B: disable startup prewarm (uroman, OPA/audit, app catalogue, winapp, UIA).
+    [switch]$NoPrewarm,
+    # A/B: Gemini end-of-speech silence in ms (default 800; 400-1200).
+    [ValidateRange(400, 1200)][int]$EndpointMs = 0,
+    # Explicit Hands thinking levels (default: model default).
+    [ValidateSet("", "minimal", "low", "medium", "high")][string]$RouteThinking = "",
+    [ValidateSet("", "minimal", "low", "medium", "high")][string]$PlanThinking = "",
+    # A/B: let a single-request realtime hint replace the semantic routing call.
+    [switch]$HintRouting,
+    # Observation-only local ASR next to Gemini, e.g. "vosk:E:\Models\vosk-model-small-hi-0.22".
+    [string]$AsrShadow = "",
+    # Planner-only benchmark (no execution): thinking levels x routing modes.
+    [switch]$PlannerBenchmark,
+    [string]$BenchmarkLevels = "default,minimal,low",
+    # Record the fictional ASR prompt set into this directory.
+    [string]$RecordAsrPrompts = "",
+    # Offline ASR benchmark over recordings; engines separated by ';'.
+    [string]$AsrBenchmarkRecordings = "",
+    [string]$AsrEngines = ""
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -40,7 +59,10 @@ $actual = (& $git -C $source rev-parse HEAD).Trim()
 if ($actual -ne $Commit) { throw "Worktree is at $actual, not the frozen commit." }
 
 $saved = @{}
-foreach ($name in "PYTHONPATH", "PYTHONNOUSERSITE", "JARVIS_LOCAL_BARGE_IN_FALLBACK", "JARVIS_PLAYER_BACKLOG_BOUND") {
+$envNames = "PYTHONPATH", "PYTHONNOUSERSITE", "JARVIS_LOCAL_BARGE_IN_FALLBACK", "JARVIS_PLAYER_BACKLOG_BOUND",
+    "JARVIS_STARTUP_PREWARM", "JARVIS_GEMINI_SILENCE_MS", "JARVIS_HANDS_ROUTE_THINKING_LEVEL",
+    "JARVIS_HANDS_PLAN_THINKING_LEVEL", "JARVIS_ASR_SHADOW_ENGINE", "JARVIS_HANDS_HINT_ROUTING"
+foreach ($name in $envNames) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
 try {
@@ -55,6 +77,25 @@ try {
         Start-Process $out
         return
     }
+    if ($RecordAsrPrompts) {
+        & $python -X utf8 (Join-Path $source "tools\asr_benchmark\record_prompts.py") --out $RecordAsrPrompts
+        return
+    }
+    if ($AsrBenchmarkRecordings) {
+        if (-not $AsrEngines) { throw "Give -AsrEngines, e.g. 'vosk:E:\Models\vosk-model-small-hi-0.22;whisper:small:cpu'." }
+        $engineArgs = @()
+        foreach ($engine in $AsrEngines.Split(";")) { if ($engine.Trim()) { $engineArgs += @("--engine", $engine.Trim()) } }
+        $out = Join-Path $resolvedLab ("asr-benchmark-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".md")
+        & $python -X utf8 (Join-Path $source "tools\asr_benchmark\benchmark.py") --recordings $AsrBenchmarkRecordings @engineArgs --out $out
+        if ($LASTEXITCODE -eq 0) { Start-Process $out }
+        return
+    }
+    if ($PlannerBenchmark) {
+        $out = Join-Path $resolvedLab ("planner-benchmark-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".md")
+        & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_lab.py") --source $source --profile $profile --commit $Commit --run-label planner-benchmark --planner-benchmark $out --benchmark-levels $BenchmarkLevels
+        if ($LASTEXITCODE -eq 0) { Start-Process $out }
+        return
+    }
     if ($ChromeProbe) {
         & $python -X utf8 (Join-Path $source "tools\windows\chrome_uia_probe.py")
         Write-Host "Chrome probe exit code: $LASTEXITCODE (0 = read-only shape qualified; capability remains disabled)"
@@ -62,6 +103,12 @@ try {
     }
     $env:JARVIS_LOCAL_BARGE_IN_FALLBACK = $(if ($LocalBargeIn) { "1" } else { "0" })
     $env:JARVIS_PLAYER_BACKLOG_BOUND = $(if ($NoBacklogBound) { "0" } else { "1" })
+    $env:JARVIS_STARTUP_PREWARM = $(if ($NoPrewarm) { "0" } else { "1" })
+    $env:JARVIS_GEMINI_SILENCE_MS = $(if ($EndpointMs -gt 0) { "$EndpointMs" } else { $null })
+    $env:JARVIS_HANDS_ROUTE_THINKING_LEVEL = $(if ($RouteThinking) { $RouteThinking } else { $null })
+    $env:JARVIS_HANDS_PLAN_THINKING_LEVEL = $(if ($PlanThinking) { $PlanThinking } else { $null })
+    $env:JARVIS_ASR_SHADOW_ENGINE = $(if ($AsrShadow) { $AsrShadow } else { $null })
+    $env:JARVIS_HANDS_HINT_ROUTING = $(if ($HintRouting) { "1" } else { "0" })
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $arguments = @(
         "-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"),
