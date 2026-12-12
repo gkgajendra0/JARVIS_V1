@@ -40,6 +40,19 @@ from jarvis.capabilities.models import CapabilityResult
 from jarvis.performance import stages as perf_timing
 
 _TRUSTED_OWNER_TTL_SECONDS = 30.0 * 60.0
+# Opt-in (default OFF, owner decision pending): reuse a Windows Hello verification
+# across wake sessions for as long as the SAME unlocked Windows session lasts
+# (lock/unlock, user switch, session generation change or expiry invalidate it).
+# Only ever widens reuse for the same risk band the per-conversation trust
+# already covers (above ROUTINE, below CRITICAL, direct-user origin, no
+# fresh-strong requirement). See docs/GENERIC_HANDS_INTELLIGENCE_2026-12-12.md §11.
+RUNTIME_OWNER_TRUST_ENV = "JARVIS_RUNTIME_OWNER_TRUST"
+
+
+def runtime_owner_trust_enabled() -> bool:
+    return os.environ.get(RUNTIME_OWNER_TRUST_ENV, "").strip() == "1"
+
+
 _PROPOSAL_APPROVAL_TTL_SECONDS = 120.0
 
 
@@ -80,6 +93,7 @@ class CapabilityAuthorityBroker:
         trusted_session_ttl_seconds: float = _TRUSTED_OWNER_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         session_provider: WindowsSessionProvider | None = None,
+        runtime_owner_trust: bool | None = None,
     ) -> None:
         if trusted_session_ttl_seconds <= 0:
             raise ValueError("trusted session ttl must be positive")
@@ -94,6 +108,13 @@ class CapabilityAuthorityBroker:
         self._trusted_session_ttl_seconds = float(trusted_session_ttl_seconds)
         self._clock = clock
         self._trusted_sessions: dict[str, float] = {}
+        self._runtime_owner_trust = (
+            runtime_owner_trust_enabled()
+            if runtime_owner_trust is None
+            else runtime_owner_trust
+        )
+        # (windows_session_id, user_sid_hash, generation) -> expiry
+        self._runtime_trust: tuple[tuple[object, ...], float] | None = None
         self._owns_session_provider = session_provider is None
         self._session_provider = session_provider or WindowsWtsSessionProvider(
             event_monitor=WindowsSessionEventMonitor()
@@ -115,6 +136,7 @@ class CapabilityAuthorityBroker:
     def _invalidate_windows_authority(self) -> None:
         self._security_epoch += 1
         self._trusted_sessions.clear()
+        self._runtime_trust = None
         if self._authority is not None:
             for session_id in self._bound_session_ids:
                 self._authority.invalidate_session(session_id)
@@ -200,6 +222,36 @@ class CapabilityAuthorityBroker:
         with self._lock:
             self._trusted_sessions[session_id] = (
                 self._clock() + self._trusted_session_ttl_seconds
+            )
+
+    @staticmethod
+    def _windows_trust_key(windows: AuthoritySession) -> tuple[object, ...]:
+        return (
+            windows.windows_session_id,
+            windows.windows_user_sid_hash,
+            windows.generation,
+        )
+
+    def _runtime_trust_available(self, windows: AuthoritySession) -> bool:
+        if not self._runtime_owner_trust:
+            return False
+        with self._lock:
+            trust = self._runtime_trust
+            if trust is None:
+                return False
+            key, expires_at = trust
+            if key != self._windows_trust_key(windows) or self._clock() >= expires_at:
+                self._runtime_trust = None
+                return False
+            return True
+
+    def _remember_runtime_trust(self, windows: AuthoritySession) -> None:
+        if not self._runtime_owner_trust:
+            return
+        with self._lock:
+            self._runtime_trust = (
+                self._windows_trust_key(windows),
+                self._clock() + self._trusted_session_ttl_seconds,
             )
 
     def _grant_trusted_session_approval(
@@ -294,7 +346,10 @@ class CapabilityAuthorityBroker:
             not require_fresh_strong
             and direct_user
             and RiskClass.ROUTINE < assessment.risk_class < RiskClass.CRITICAL
-            and self._trusted_session_available(session_id)
+            and (
+                self._trusted_session_available(session_id)
+                or self._runtime_trust_available(windows_session)
+            )
         )
 
         approval_id: str | None = None
@@ -359,6 +414,7 @@ class CapabilityAuthorityBroker:
 
         if used_strong_verification and direct_user and not require_fresh_strong:
             self._remember_trusted_session(session_id)
+            self._remember_runtime_trust(windows_session)
 
         return AuthorizedCapability(
             proposal=proposal,

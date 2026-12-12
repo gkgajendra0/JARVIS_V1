@@ -10,6 +10,11 @@ Spec strings (all models are local files the owner downloads; nothing is fetched
   (CTranslate2), utterance-level decoding on energy-segmented audio; supports
   ``cpu``/``cuda``. Multilingual including Hindi; Hinglish is usually written in
   Devanagari or Latin depending on the utterance.
+* ``cmd:<command line containing {wav}>`` - any external recogniser, run once per
+  energy-segmented utterance with the utterance written to a 16 kHz WAV; its stdout
+  is the transcript. This is how candidates that need their own environment or GPU
+  stack (Maya Transcribe / Qwen3-ASR, IndicConformer via NeMo, Nemotron) are
+  benchmarked without adding them as JARVIS dependencies.
 * ``fake:<text>`` - deterministic engine for tests.
 
 All engines consume 16 kHz mono int16 PCM.
@@ -191,6 +196,75 @@ class WhisperEngine:
         return self._decode(utterance) if utterance is not None else []
 
 
+class CommandEngine:
+    """External recogniser per utterance: ``{wav}`` in the command is replaced."""
+
+    def __init__(self, command: str, *, timeout_s: float = 60.0) -> None:
+        import shlex
+
+        if "{wav}" not in command:
+            raise ValueError("cmd engine needs a {wav} placeholder")
+        from jarvis.asr.segmenter import EnergySegmenter
+
+        self._argv = shlex.split(command, posix=False)
+        self.name = f"cmd:{Path(self._argv[0].strip(chr(34))).name}"
+        self._timeout_s = timeout_s
+        self._segmenter = EnergySegmenter()
+        self._clock = _Clock()
+
+    def _decode(self, audio: np.ndarray) -> list[Hypothesis]:
+        import subprocess
+        import tempfile
+        import wave
+
+        started = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="jarvis-asr-") as folder:
+            path = str(Path(folder) / "utterance.wav")
+            with wave.open(path, "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(SAMPLE_RATE)
+                handle.writeframes(audio.astype(np.int16).tobytes())
+            argv = [part.replace("{wav}", path).strip('"') for part in self._argv]
+            completed = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=self._timeout_s,
+                check=False,
+            )
+        text = completed.stdout.strip() if completed.returncode == 0 else ""
+        elapsed = (time.perf_counter() - started) * 1000
+        return [Hypothesis(text, True, self._clock.seconds, elapsed)] if text else []
+
+    def accept(self, pcm: np.ndarray) -> list[Hypothesis]:
+        self._clock.samples += len(pcm)
+        out: list[Hypothesis] = []
+        for utterance in self._segmenter.push(pcm):
+            out += self._decode(utterance)
+        return out
+
+    def flush(self) -> list[Hypothesis]:
+        utterance = self._segmenter.flush()
+        return self._decode(utterance) if utterance is not None else []
+
+
+_WHISPER_DEVICES = ("cpu", "cuda", "auto")
+
+
+def _whisper_spec(rest: str) -> tuple[str, str, str]:
+    """``<model>[:<device>[:<compute>]]`` where <model> may be ``E:\\path``."""
+
+    parts = rest.split(":")
+    for index in range(len(parts) - 1, 0, -1):
+        if parts[index] in _WHISPER_DEVICES:
+            model = ":".join(parts[:index])
+            compute = ":".join(parts[index + 1 :])
+            return model or "small", parts[index], compute
+    return rest or "small", "cpu", ""
+
+
 def build_engine(spec: str) -> StreamingEngine:
     kind, _, rest = str(spec).partition(":")
     if kind == "fake":
@@ -200,7 +274,7 @@ def build_engine(spec: str) -> StreamingEngine:
     if kind == "sherpa":
         return SherpaEngine(rest)
     if kind == "whisper":
-        model, _, tail = rest.partition(":")
-        device, _, compute = tail.partition(":")
-        return WhisperEngine(model or "small", device or "cpu", compute)
+        return WhisperEngine(*_whisper_spec(rest))
+    if kind == "cmd":
+        return CommandEngine(rest)
     raise ValueError(f"unknown ASR engine spec: {spec}")

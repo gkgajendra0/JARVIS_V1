@@ -28,6 +28,9 @@ param(
     [ValidateSet("", "minimal", "low", "medium", "high")][string]$PlanThinking = "",
     # A/B: let a single-request realtime hint replace the semantic routing call.
     [switch]$HintRouting,
+    # A/B (owner decision pending, default OFF): reuse one Windows Hello verification
+    # across wake sessions while the same Windows session stays unlocked.
+    [switch]$RuntimeOwnerTrust,
     # Observation-only local ASR next to Gemini, e.g. "vosk:E:\Models\vosk-model-small-hi-0.22".
     [string]$AsrShadow = "",
     # Planner-only benchmark (no execution): thinking levels x routing modes.
@@ -61,7 +64,8 @@ if ($actual -ne $Commit) { throw "Worktree is at $actual, not the frozen commit.
 $saved = @{}
 $envNames = "PYTHONPATH", "PYTHONNOUSERSITE", "JARVIS_LOCAL_BARGE_IN_FALLBACK", "JARVIS_PLAYER_BACKLOG_BOUND",
     "JARVIS_STARTUP_PREWARM", "JARVIS_GEMINI_SILENCE_MS", "JARVIS_HANDS_ROUTE_THINKING_LEVEL",
-    "JARVIS_HANDS_PLAN_THINKING_LEVEL", "JARVIS_ASR_SHADOW_ENGINE", "JARVIS_HANDS_HINT_ROUTING"
+    "JARVIS_HANDS_PLAN_THINKING_LEVEL", "JARVIS_ASR_SHADOW_ENGINE", "JARVIS_HANDS_HINT_ROUTING",
+    "JARVIS_RUNTIME_OWNER_TRUST", "JARVIS_COMTYPES_GEN_DIR"
 foreach ($name in $envNames) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
@@ -109,6 +113,9 @@ try {
     $env:JARVIS_HANDS_PLAN_THINKING_LEVEL = $(if ($PlanThinking) { $PlanThinking } else { $null })
     $env:JARVIS_ASR_SHADOW_ENGINE = $(if ($AsrShadow) { $AsrShadow } else { $null })
     $env:JARVIS_HANDS_HINT_ROUTING = $(if ($HintRouting) { "1" } else { "0" })
+    $env:JARVIS_RUNTIME_OWNER_TRUST = $(if ($RuntimeOwnerTrust) { "1" } else { "0" })
+    # comtypes wrappers are generated inside the lab, never in the installed Python.
+    $env:JARVIS_COMTYPES_GEN_DIR = Join-Path $profile "comtypes-gen"
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $arguments = @(
         "-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"),

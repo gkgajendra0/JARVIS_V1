@@ -18,6 +18,7 @@ from livekit.agents.llm import ToolError
 
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError
+from jarvis.voice.hands_fast_path import LIVE_PROPOSABLE_OPERATIONS
 from jarvis.voice.hands_goal_tools import HandsGoalAgentTools, _compact_voice_result
 from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
 from jarvis.voice.hands_transaction import (
@@ -26,42 +27,8 @@ from jarvis.voice.hands_transaction import (
 )
 from jarvis.voice.request_binding import bind_invocation, unbound_invocation_result
 
-FastHandsMode = Literal[
-    "planner",
-    "system_status",
-    "list_processes",
-    "get_master_volume",
-    "set_master_volume",
-    "mute_master_volume",
-    "unmute_master_volume",
-    "get_current_media",
-    "play_media",
-    "pause_media",
-    "toggle_media_playback",
-    "next_media",
-    "previous_media",
-    "stop_media",
-    "get_clipboard_text",
-    "set_clipboard_text",
-    "clear_clipboard",
-    "list_windows",
-    "focus_window",
-    "maximize_window",
-    "minimize_window",
-    "restore_window",
-    "move_window_to_next_monitor",
-    "open_app",
-    "open_chrome_tab",
-    "close_app",
-    "list_displays",
-    "get_display_brightness",
-    "set_display_brightness",
-    "list_bluetooth_devices",
-    "search_software",
-    "list_installed_software",
-    "git_status",
-    "git_active_branch",
-]
+# Derived from the registry-backed proposable set: no hand-maintained duplicate.
+FastHandsMode = Literal[("planner", *sorted(LIVE_PROPOSABLE_OPERATIONS))]  # type: ignore[valid-type]
 
 
 def _ignore_task_result(task: asyncio.Task) -> None:
@@ -100,7 +67,9 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                 task = loop.create_task(warm(), name="jarvis-planner-connection-warm")
                 task.add_done_callback(_ignore_task_result)
 
-    def _build_orchestrator(self, is_current, *, ledger=None) -> HandsOrchestrator:
+    def _build_orchestrator(
+        self, is_current, *, ledger=None, action_log=None
+    ) -> HandsOrchestrator:
         if self._orchestrator is not None:
             return self._orchestrator
         planner = self._runtime.hands_planner
@@ -109,7 +78,9 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                 "JARVIS Hands semantic planner is not configured"
             )
         return LatencyOptimizedVoiceHandsOrchestrator(
-            LeaseAwareCapabilityRuntime(self._runtime, is_current, ledger=ledger),
+            LeaseAwareCapabilityRuntime(
+                self._runtime, is_current, ledger=ledger, action_log=action_log
+            ),
             LeaseAwareHandsPlanner(planner, is_current),
         )
 
@@ -119,8 +90,30 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         context: RunContext,
         operation_hint: FastHandsMode,
         parameters_json: str,
+        evidence: str = "",
+        reference: Literal["none", "previous_target", "previous_action"] = "none",
+        actions_json: str = "",
     ) -> dict[str, object]:
         """Operate or inspect the local computer through governed JARVIS Hands.
+
+        Structured proposal (preferred; avoids a slower separate planning call):
+        ``evidence`` is the user's EXACT words from the latest request that ask for
+        the action (copy them verbatim, in the user's language and script, e.g.
+        "Notepad band kar do", "अभी 30% कर दो", "set volume to 50%"). ``reference``
+        says where a missing target or value comes from: ``previous_target`` when the
+        user refers to something JARVIS just acted on ("close it", "isko band karo",
+        "open it again", "move it to the other monitor"), ``previous_action`` when the
+        user changes or repeats the last action ("make it 40%", "phir se 40% kar do",
+        "do that again"); otherwise ``none``. For a follow-up, put only the values the
+        user actually said in ``parameters_json`` (e.g. {"percent": 40}); JARVIS fills
+        the rest from what it verifiably did. For a request with several simple
+        actions ("mute and open Notepad"), set ``actions_json`` to a JSON list of up to
+        four objects {"operation", "parameters", "evidence", "reference"}, one per part,
+        in the user's order. JARVIS treats every proposal as untrusted: it re-checks
+        the quote against the transcript, grounds every value, resolves references
+        only from verified actions, asks when a reference is ambiguous, and applies
+        Authority, a fresh permit and verification; it decides itself what may run
+        concurrently.
 
         ``operation_hint`` is REQUIRED on every call. Choose the exact approved fast
         operation when the USER's ENTIRE request is one obvious simple local read or
@@ -164,9 +157,11 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         ``conversational_stop`` means nothing ran. ``already_handled`` or
         ``already_in_progress`` mean an earlier call owns this same request: never call
         again; ``earlier_result`` is its outcome. If ``execution_outcome`` is
-        ``not_started`` (for example a ``planning_failure`` of timeout, unavailable or
-        rejected), say that nothing was changed and that the user can ask again; do not
-        say the action itself failed.
+        ``not_started`` (for example a ``planning_failure`` of timeout, unavailable,
+        rejected or rate_limited), say that nothing was changed and that the user can
+        ask again; do not say the action itself failed. ``step_outcomes`` reports each
+        part of a multi-action request: report exactly which parts succeeded and which
+        were not started.
         """
         invocation = bind_invocation(context, self._conversation)
         if invocation is None:
@@ -178,6 +173,9 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                     operation_hint="" if mode == "planner" else mode,
                     parameters_json=parameters_json,
                     invocation=invocation,
+                    evidence=evidence,
+                    reference=str(reference or "none"),
+                    actions_json=actions_json,
                 )
             )
         except (

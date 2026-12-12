@@ -63,7 +63,9 @@ async def _route(planner, **kwargs):
     [
         (StatusError(503), "unavailable"),
         (StatusError(500), "unavailable"),
-        (StatusError(429), "rejected"),
+        # 12 Dec brief §10: HTTP 429 is its own class so the voice reply can report
+        # the provider's wait honestly; it is still never reissued (below).
+        (StatusError(429), "rate_limited"),
         (StatusError(400), "rejected"),
         (StatusError(504), "timeout"),
         (TimeoutError(), "timeout"),
@@ -126,7 +128,9 @@ async def test_w6_rejected_requests_are_never_reissued(monkeypatch):
     planner = ScriptedPlanner([StatusError(429), 0.0])
     with pytest.raises(HandsPlanningError) as raised:
         await _route(planner, call_timeout_seconds=1.0)
-    assert planning_failure_kind(raised.value) == "rejected"
+    # 429 is classified "rate_limited" (12 Dec brief §10); the guarantee under
+    # test - a refused request is never reissued - is unchanged.
+    assert planning_failure_kind(raised.value) == "rate_limited"
     assert planner.calls == 1
 
 

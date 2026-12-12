@@ -81,6 +81,8 @@ _UPDATE_APPROVAL_PROMPT = (
 _REALTIME_LIFECYCLE_TIMEOUT_SECONDS = 12.0
 _STANDBY_ACK_TIMEOUT_SECONDS = 8.0
 _WAKE_ACK_GRACE_SECONDS = 0.85
+# Local VAD speech shorter than this does not cancel the wake acknowledgement.
+_OWNER_SPEECH_CONFIRM_SECONDS = 0.25
 _WAKE_ZERO_TURN_DEGRADED_THRESHOLD = 3
 _WAKE_ACK_INSTRUCTIONS = (
     "The owner invoked you and then paused without giving a request. "
@@ -1096,6 +1098,12 @@ class VoiceRuntimeController:
             nonlocal wake_ack_started, wake_ack_handle, wake_ack_audio_before
             try:
                 await asyncio.sleep(_WAKE_ACK_GRACE_SECONDS)
+                pending = speech_confirm_task
+                if pending is not None and not pending.done():
+                    # Local speech is in progress but not yet confirmed: wait
+                    # for it. Sustained speech cancels this task through
+                    # note_owner_activity(); a blip ends and the ack proceeds.
+                    await asyncio.wait({pending})
                 if (
                     owner_activity.is_set()
                     or exit_in_progress
@@ -1224,13 +1232,34 @@ class VoiceRuntimeController:
             self._arm_timeout(_STANDBY_ACK_TIMEOUT_SECONDS)
             return True
 
+        speech_confirm_task: asyncio.Task[None] | None = None
+
+        async def confirm_owner_speech() -> None:
+            # A VAD "speaking" blip of a few ms (12 Dec: 9 ms right after the wake
+            # word) is not owner speech: cancelling the wake acknowledgement for it
+            # left the owner with silence until the 8 s timeout. Only sustained
+            # speech counts; a committed user turn also counts (on_conversation_item).
+            await asyncio.sleep(_OWNER_SPEECH_CONFIRM_SECONDS)
+            note_owner_activity()
+
         def on_user_state(event: UserStateChangedEvent) -> None:
+            nonlocal speech_confirm_task
             if exit_in_progress:
                 return
             if event.new_state == "speaking":
-                note_owner_activity()
+                if owner_activity.is_set() or wake_ack_started:
+                    # Once the acknowledgement was requested, owner speech wins
+                    # at once (it must never talk over the owner).
+                    note_owner_activity()
+                elif speech_confirm_task is None or speech_confirm_task.done():
+                    speech_confirm_task = asyncio.get_running_loop().create_task(
+                        confirm_owner_speech(), name="jarvis-owner-speech-confirm"
+                    )
                 self._arm_timeout(self.config.max_utterance_seconds)
             elif event.new_state == "listening":
+                if speech_confirm_task is not None and not speech_confirm_task.done():
+                    speech_confirm_task.cancel()
+                    speech_confirm_task = None
                 timeout = (
                     self.config.follow_up_timeout_seconds
                     if has_user_turn or self._follow_up_listening
@@ -1368,7 +1397,7 @@ class VoiceRuntimeController:
             tools = (
                 list(self._vision_tools.tools) if self._vision_tools is not None else []
             )
-            standby_tools = StandbyAgentTools(request_standby)
+            standby_tools = StandbyAgentTools(request_standby, bridge.conversation)
             tools.extend(standby_tools.tools)
         tools = restrict_tools(tools, self._tool_allowlist)
         startup_timer.add("session_tools", perf_timing.elapsed_ms(tools_started))

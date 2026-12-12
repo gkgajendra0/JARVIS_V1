@@ -25,6 +25,11 @@ from jarvis.chatgpt_plan import (
     ChatGPTPlanError,
     ChatGPTPlanSessionManager,
 )
+from jarvis.hands.provider_limits import (
+    GEMINI_PLANNER_COOLDOWN,
+    ProviderRateLimited,
+    parse_rate_limit,
+)
 from jarvis.performance import stages as perf_timing
 
 LOGGER = logging.getLogger(__name__)
@@ -145,6 +150,12 @@ def build_gemini_http_client() -> Any:
 
     return httpx.AsyncClient(
         follow_redirects=True,
+        # httpx defaults to a 5 s timeout, unlike google-genai's own client
+        # (timeout=None). On 12 Dec 2026 that cut two planner calls at 5.0 s
+        # (APITimeoutError). The application deadline (LeaseAwareHandsPlanner,
+        # 8 s per call / 11 s first action) is the real bound; these only stop a
+        # dead connection from hanging forever.
+        timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0),
         limits=httpx.Limits(
             max_connections=8,
             max_keepalive_connections=4,
@@ -470,6 +481,32 @@ class GeminiStructuredOutputClient:
         if not self.model_name:
             raise ValueError("Hands planner model must not be empty")
 
+    async def _create(
+        self,
+        *,
+        input_payload: dict[str, Any],
+        system_prompt: str,
+        response_model: type[BaseModel],
+        bounded: dict[str, Any],
+    ) -> Any:
+        return await self._client.aio.interactions.create(
+            model=self.model_name,
+            input=json.dumps(
+                input_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            ),
+            system_instruction=system_prompt,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": response_model.model_json_schema(),
+            },
+            store=False,
+            **bounded,
+        )
+
     async def aclose(self):
         await self._client.aio.aclose()
         if self._http_client is not None:
@@ -534,23 +571,30 @@ class GeminiStructuredOutputClient:
             generation_config["thinking_level"] = thinking
         bounded = {"generation_config": generation_config} if generation_config else {}
         _CONNECTION_STATE.set(None)
-        response = await self._client.aio.interactions.create(
-            model=self.model_name,
-            input=json.dumps(
-                input_payload,
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            ),
-            system_instruction=system_prompt,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": response_model.model_json_schema(),
-            },
-            store=False,
-            **bounded,
-        )
+        cooldown = GEMINI_PLANNER_COOLDOWN.remaining_s()
+        if cooldown > 0:
+            # The provider already said it will refuse: do not send (no quota use,
+            # no added latency) and report the remaining wait honestly.
+            LOGGER.info(
+                "Hands provider request withheld during rate-limit cooldown | "
+                "remaining_s=%.1f",
+                cooldown,
+            )
+            raise ProviderRateLimited(cooldown, sent=False)
+        try:
+            response = await self._create(
+                input_payload=input_payload,
+                system_prompt=system_prompt,
+                response_model=response_model,
+                bounded=bounded,
+            )
+        except Exception as exc:
+            info = parse_rate_limit(exc)
+            if info is not None:
+                wait = GEMINI_PLANNER_COOLDOWN.note_rate_limit(info)
+                raise ProviderRateLimited(wait, sent=True) from exc
+            raise
+        GEMINI_PLANNER_COOLDOWN.note_success()
         elapsed_ms = (time.perf_counter() - started) * 1000
         usage, usage_seen = _gemini_usage(response)
         connection = _CONNECTION_STATE.get() or {}

@@ -388,12 +388,16 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
         is_current: Callable[[], bool],
         *,
         ledger: list[CapabilityResult] | None = None,
+        action_log: list | None = None,
     ) -> None:
         # Do not call CapabilityRuntime.__init__: this object is a narrow delegating
         # transaction view over the already-configured canonical runtime.
         self._runtime = runtime
         self._is_current = is_current
         self.executed: list[CapabilityResult] = [] if ledger is None else ledger
+        # (operation, parameters, result) for every executed action, so verified
+        # follow-up context records what actually ran, with its real parameters.
+        self.action_log: list = [] if action_log is None else action_log
 
     @property
     def catalog(self):
@@ -413,6 +417,9 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
     def capability_for_operation(self, operation: str) -> str | None:
         return self._runtime.capability_for_operation(operation)
 
+    def side_effect_profile(self, **kwargs):
+        return self._runtime.side_effect_profile(**kwargs)
+
     def execute_operation(self, **kwargs):
         _require_current(self._is_current, stage="starting a local Hands action")
         try:
@@ -421,9 +428,19 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
             )
         except CapabilityOutcomeUnknown as exc:
             self.executed.append(exc.result)
+            self.action_log.append(
+                (
+                    kwargs.get("operation"),
+                    dict(kwargs.get("parameters") or {}),
+                    exc.result,
+                )
+            )
             raise
         if result.status in _EXECUTED_STATUSES:
             self.executed.append(result)
+            self.action_log.append(
+                (kwargs.get("operation"), dict(kwargs.get("parameters") or {}), result)
+            )
         # Supersession after this point stops the next action (planner and
         # start checks), never the truth of this one.
         return _normalize_read_observation(result)

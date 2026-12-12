@@ -791,7 +791,10 @@ def create_voice_session(
         vad=create_user_activity_vad(),
         turn_handling=TurnHandlingOptions(
             turn_detection=None,
-            interruption={"enabled": True},
+            # resume_false_interruption needs an output that can pause; the
+            # MediaDevices renderer cannot, so LiveKit ignored it with a warning
+            # on every session start. Disabled explicitly (same behaviour).
+            interruption={"enabled": True, "resume_false_interruption": False},
             preemptive_generation={"enabled": False},
         ),
     )

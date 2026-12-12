@@ -130,6 +130,33 @@ class CapabilityRuntime:
             raise TypeError("close_callbacks must contain callable values")
         self._catalog: CapabilityCatalog | None = None
 
+    def side_effect_profile(
+        self, *, session_id: str, operation: str, parameters: dict
+    ) -> ActionAttributes | None:
+        """The executor's own side-effect attributes for a prospective request.
+
+        Uses ``prepare`` (validation only; no authority, permit or execution), so
+        scheduling decisions come from the governed executor, never from a model's
+        claim that an action is safe to run concurrently. ``None`` = unknown.
+        """
+
+        capability_key = self.capability_for_operation(operation)
+        executor = self._executors.get(capability_key) if capability_key else None
+        if executor is None or operation not in executor.operations:
+            return None
+        try:
+            prepared = executor.prepare(
+                CapabilityRequest(
+                    session_id=session_id,
+                    capability_key=capability_key,
+                    operation=operation,
+                    parameters=parameters,
+                )
+            )
+        except (ValueError, TypeError):
+            return None
+        return prepared.attributes
+
     def prewarm_authority(self) -> None:
         """Prepare the canonical broker's infrastructure without authorizing."""
 

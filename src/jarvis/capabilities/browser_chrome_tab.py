@@ -127,6 +127,9 @@ class ChromeTabBackend:
         try:
             from comtypes.client import CreateObject, GetModule
 
+            from jarvis.computer.comtypes_cache import configure_comtypes_gen_dir
+
+            configure_comtypes_gen_dir()
             library = GetModule("UIAutomationCore.dll")
             automation = CreateObject(
                 library.CUIAutomation, interface=library.IUIAutomation

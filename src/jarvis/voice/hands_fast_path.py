@@ -36,6 +36,17 @@ LOGGER = logging.getLogger(__name__)
 # Intentionally excludes persistent writes, browser/UI plans, visual Computer Use,
 # software mutation, power/session changes, Bluetooth pairing and development mutation.
 # Those always retain the full dedicated Hands planning/Authority path.
+LIVE_PROPOSABLE_EXCLUDED = frozenset(
+    {
+        "file_info",
+        "list_directory",
+        "list_project_files",
+        "read_document",
+        "read_file",
+        "search_project",
+    }
+)
+
 FAST_PATH_OPERATIONS = frozenset(
     {
         "system_status",
@@ -79,6 +90,11 @@ FAST_PATH_OPERATIONS = frozenset(
         "git_active_branch",
     }
 )
+
+# Single actions the realtime model may propose directly (registry-derived: the
+# typed single-step capabilities, minus private file reads, which stay on the
+# planner path). Adding a capability here needs no natural-language grammar.
+LIVE_PROPOSABLE_OPERATIONS = FAST_PATH_OPERATIONS - LIVE_PROPOSABLE_EXCLUDED
 
 # Realtime providers can express the same bounded scalar using different field names.
 # Normalize only known semantic synonyms for known operations; all other keys remain in
@@ -145,6 +161,81 @@ def _whole_goal_matches(operation: str, goal: str, parameters: dict[str, Any]) -
     return command_agrees(parse_canonical_command(goal), operation, parameters)
 
 
+async def normalize_fast_action(
+    orchestrator: VoiceHandsOrchestrator,
+    *,
+    goal: str,
+    recent_user_turns: tuple[str, ...],
+    operation: str,
+    parameters: dict[str, Any],
+    transcript_admitted: bool = False,
+    verified_identity: dict[str, str] | None = None,
+    context_grounding_text: str = "",
+) -> NormalizedAction | None:
+    """Typed validation + grounding of one action; ``None`` = not admissible.
+
+    Shared by the single-action fast path and multi-action Live plans, so every
+    admitted action passes the same contract, grounding and entity resolution.
+    """
+
+    operation = str(operation).strip()
+    latest = str(goal).strip()
+    if operation not in FAST_PATH_OPERATIONS or not latest:
+        return None
+    try:
+        parameter_model = parameter_model_for(operation)
+        canonical_parameters = canonicalize_fast_parameters(operation, parameters)
+        typed = parameter_model.model_validate(canonical_parameters)
+        if not transcript_admitted and not _whole_goal_matches(
+            operation, latest, typed.model_dump(exclude_none=True)
+        ):
+            return None
+        action = PlannedAction(
+            operation=operation,
+            parameters=typed.model_dump(exclude_none=True),
+            evidence=latest,
+        )
+        if (
+            verified_identity is not None
+            and transcript_admitted
+            and "app" in action.parameters
+            and action.parameters.get("app") == verified_identity.get("display_name")
+            and verified_identity.get("app_id")
+        ):
+            return NormalizedAction(
+                operation=operation,
+                parameters=dict(action.parameters),
+                entity_trace=(
+                    {
+                        "kind": "app",
+                        "display_name": str(verified_identity["display_name"]),
+                        "app_id": str(verified_identity["app_id"]),
+                        "source": "verified_execution_ledger",
+                    },
+                ),
+            )
+        # Values taken from the verified execution context are grounded in the
+        # utterance that produced that verified action.
+        grounding_text = (
+            f"{latest} {context_grounding_text}".strip()
+            if context_grounding_text
+            else latest
+        )
+        with perf_timing.stage("grounding"):
+            return await asyncio.to_thread(
+                orchestrator._normalize_action,
+                action,
+                GroundingContext(grounding_text, recent_user_turns),
+            )
+    except (HandsOrchestrationError, TypeError, ValueError) as exc:
+        LOGGER.info(
+            "Hands fast hint rejected before execution | operation=%s | reason=%s",
+            operation,
+            exc,
+        )
+        return None
+
+
 async def execute_fast_hint(
     orchestrator: VoiceHandsOrchestrator,
     *,
@@ -156,6 +247,7 @@ async def execute_fast_hint(
     transcript_admitted: bool = False,
     completion_mode: str = "voice_fast_hint",
     verified_identity: dict[str, str] | None = None,
+    context_grounding_text: str = "",
 ) -> dict[str, object] | None:
     """Execute one validated fast hint or return ``None`` before any local execution.
 
@@ -173,59 +265,19 @@ async def execute_fast_hint(
     """
 
     operation = str(operation_hint).strip()
-    if operation not in FAST_PATH_OPERATIONS:
-        return None
-
     latest = str(goal).strip()
-    if not latest:
-        return None
-
     normalize_started = time.perf_counter()
-    try:
-        parameter_model = parameter_model_for(operation)
-        canonical_parameters = canonicalize_fast_parameters(operation, parameters)
-        typed = parameter_model.model_validate(canonical_parameters)
-        if not transcript_admitted and not _whole_goal_matches(
-            operation, latest, typed.model_dump(exclude_none=True)
-        ):
-            return None
-        action = PlannedAction(
-            operation=operation,
-            parameters=typed.model_dump(exclude_none=True),
-            evidence=latest,
-        )
-        if (
-            verified_identity is not None
-            and transcript_admitted
-            and operation == "close_app"
-            and action.parameters.get("app") == verified_identity.get("display_name")
-            and verified_identity.get("app_id")
-        ):
-            normalized = NormalizedAction(
-                operation=operation,
-                parameters=dict(action.parameters),
-                entity_trace=(
-                    {
-                        "kind": "app",
-                        "display_name": str(verified_identity["display_name"]),
-                        "app_id": str(verified_identity["app_id"]),
-                        "source": "verified_execution_ledger",
-                    },
-                ),
-            )
-        else:
-            with perf_timing.stage("grounding"):
-                normalized = await asyncio.to_thread(
-                    orchestrator._normalize_action,
-                    action,
-                    GroundingContext(latest, recent_user_turns),
-                )
-    except (HandsOrchestrationError, TypeError, ValueError) as exc:
-        LOGGER.info(
-            "Hands fast hint rejected before execution | operation=%s | reason=%s",
-            operation,
-            exc,
-        )
+    normalized = await normalize_fast_action(
+        orchestrator,
+        goal=latest,
+        recent_user_turns=recent_user_turns,
+        operation=operation,
+        parameters=parameters,
+        transcript_admitted=transcript_admitted,
+        verified_identity=verified_identity,
+        context_grounding_text=context_grounding_text,
+    )
+    if normalized is None:
         return None
 
     normalize_ms = (time.perf_counter() - normalize_started) * 1000

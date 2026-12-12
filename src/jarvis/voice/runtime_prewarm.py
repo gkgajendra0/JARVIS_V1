@@ -88,6 +88,9 @@ def warm_winapp_cli() -> str:
 def warm_uia_typelib() -> str:
     if platform.system() != "Windows":
         return "skipped_non_windows"
+    from jarvis.computer.comtypes_cache import configure_comtypes_gen_dir
+
+    configure_comtypes_gen_dir()
     from comtypes.client import GetModule
 
     GetModule("UIAutomationCore.dll")

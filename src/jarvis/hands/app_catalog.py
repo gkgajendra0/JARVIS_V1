@@ -19,6 +19,10 @@ _MAX_CATALOG_ITEMS = 2_000
 # grounding/resolution only; a miss refreshes once, and launch re-verifies identity
 # against the live Shell item.
 _ENTRY_CACHE_SECONDS = 60.0
+# 12 Dec acceptance: an expired cache cost 639-661 ms on the request path
+# ("Close Notepad", "Calculator kholo"). Serve names up to 10 min old while
+# refreshing in the background.
+_ENTRY_STALE_SECONDS = 600.0
 
 LOGGER = logging.getLogger(__name__)
 _RESERVED_HIGH_RISK_APPS = {
@@ -49,16 +53,25 @@ class _AppNotFound(AppCatalogError):
 
 
 class _EntryCache:
+    """Shared names cache with refresh coalescing (single flight)."""
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: tuple | None = None
         self._at = 0.0
+        self._refreshing: threading.Event | None = None
 
     def get(self, now: float, ttl: float):
         with self._lock:
             if self._entries is not None and 0 <= now - self._at <= ttl:
                 return self._entries
             return None
+
+    def get_with_age(self, now: float):
+        with self._lock:
+            if self._entries is None:
+                return None, None
+            return self._entries, now - self._at
 
     def put(self, entries: tuple, now: float) -> None:
         with self._lock:
@@ -68,6 +81,21 @@ class _EntryCache:
     def clear(self) -> None:
         with self._lock:
             self._entries = None
+
+    def begin_refresh(self) -> tuple[bool, threading.Event]:
+        """(owner, event): only the owner enumerates; others wait on ``event``."""
+
+        with self._lock:
+            if self._refreshing is not None:
+                return False, self._refreshing
+            self._refreshing = threading.Event()
+            return True, self._refreshing
+
+    def end_refresh(self) -> None:
+        with self._lock:
+            event, self._refreshing = self._refreshing, None
+        if event is not None:
+            event.set()
 
 
 # Shared by the grounding resolver and the lifecycle executor in one process.
@@ -162,6 +190,8 @@ class WindowsAppsFolderCatalog:
         dispatch: Callable[[str], Any] | None = None,
         cache_seconds: float = _ENTRY_CACHE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        stale_seconds: float = _ENTRY_STALE_SECONDS,
+        background_refresh: bool = True,
     ) -> None:
         if not 0 <= cache_seconds <= 300:
             raise ValueError("catalogue cache lifetime must be between 0 and 300 s")
@@ -170,6 +200,11 @@ class WindowsAppsFolderCatalog:
         self._clock = clock
         # Injected dispatchers (tests/diagnostics) never share the process cache.
         self._cache = _SHARED_ENTRY_CACHE if dispatch is None else _EntryCache()
+        # Names older than the fresh lifetime but younger than this are served
+        # while a background refresh runs; older names force a synchronous refresh,
+        # so an uninstalled app's identity is never retained indefinitely.
+        self._stale_seconds = max(self._cache_seconds, stale_seconds)
+        self._background_refresh = background_refresh
 
     def _shell(self):
         if platform.system() != "Windows" and self._dispatch is None:
@@ -201,24 +236,73 @@ class WindowsAppsFolderCatalog:
     def entries(self) -> tuple[InstalledApp, ...]:
         return self._entries_with_freshness()[0]
 
-    def refresh(self) -> tuple[InstalledApp, ...]:
-        """Enumerate the live AppsFolder now and replace the cached names."""
+    def refresh(self, *, background: bool = False) -> tuple[InstalledApp, ...]:
+        """Enumerate the live AppsFolder and replace the cached names.
 
+        Coalesced: if another thread is already enumerating, wait for its result
+        instead of starting a second full COM enumeration.
+        """
+
+        owner, event = self._cache.begin_refresh()
+        if not owner:
+            event.wait(timeout=30.0)
+            entries, _age = self._cache.get_with_age(self._clock())
+            if entries is not None:
+                return entries
+            owner, event = self._cache.begin_refresh()
+            if not owner:
+                raise AppCatalogError("installed-app catalogue refresh is busy")
         started = time.perf_counter()
-        fresh = self._enumerate()
-        self._cache.put(fresh, self._clock())
+        try:
+            fresh = self._enumerate()
+            self._cache.put(fresh, self._clock())
+        finally:
+            self._cache.end_refresh()
         LOGGER.info(
-            "App catalogue enumerated | entries=%s | elapsed_ms=%.1f",
+            "App catalogue enumerated | entries=%s | elapsed_ms=%.1f | background=%s",
             len(fresh),
             (time.perf_counter() - started) * 1000,
+            background,
         )
         return fresh
 
+    def _refresh_in_background(self) -> None:
+        def run() -> None:
+            com = None
+            if self._dispatch is None:
+                try:
+                    import pythoncom
+
+                    pythoncom.CoInitialize()
+                    com = pythoncom
+                except ImportError:  # pragma: no cover - non-Windows
+                    com = None
+            try:
+                self.refresh(background=True)
+            except Exception as exc:  # noqa: BLE001 - stale names stay usable
+                LOGGER.info(
+                    "Background app catalogue refresh failed | %s", type(exc).__name__
+                )
+            finally:
+                if com is not None:
+                    com.CoUninitialize()
+
+        threading.Thread(
+            target=run, name="jarvis-app-catalogue-refresh", daemon=True
+        ).start()
+
     def _entries_with_freshness(self) -> tuple[tuple[InstalledApp, ...], bool]:
         if self._cache_seconds > 0:
-            cached = self._cache.get(self._clock(), self._cache_seconds)
-            if cached is not None:
-                return cached, False
+            entries, age = self._cache.get_with_age(self._clock())
+            if entries is not None and 0 <= age <= self._cache_seconds:
+                return entries, False
+            if entries is not None and 0 <= age <= self._stale_seconds:
+                # Stale-while-revalidate: names are only for grounding/resolution;
+                # launch re-verifies the live Shell identity. Refresh off the
+                # request path (single flight).
+                if self._background_refresh:
+                    self._refresh_in_background()
+                return entries, False
         return self.refresh(), True
 
     def _enumerate(self) -> tuple[InstalledApp, ...]:

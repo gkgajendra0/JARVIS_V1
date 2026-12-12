@@ -29,6 +29,7 @@ from jarvis.conversation import (
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
 from jarvis.performance import stages as perf_timing
+from jarvis.voice.execution_context import ExecutedAction, ExecutionContext
 from jarvis.voice.generic_grounded_hands import GenericGroundedVoiceHandsOrchestrator
 from jarvis.voice.hands_canonical_commands import (
     CanonicalCommand,
@@ -36,8 +37,14 @@ from jarvis.voice.hands_canonical_commands import (
     is_single_request,
     parse_canonical_command,
 )
-from jarvis.voice.hands_fast_path import execute_fast_hint
+from jarvis.voice.hands_fast_path import (
+    LIVE_PROPOSABLE_OPERATIONS,
+    execute_fast_hint,
+    normalize_fast_action,
+)
 from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
+from jarvis.voice.hands_proposals import admit, parse_proposals
+from jarvis.voice.hands_scheduler import PlanStep, is_read_only, run_plan
 from jarvis.voice.hands_transaction import (
     HandsGoalSuperseded,
     LeaseAwareCapabilityRuntime,
@@ -70,8 +77,13 @@ _PLANNING_FAILURE_REASONS = {
         "Tell the user and let them ask again; do not retry automatically."
     ),
     "rejected": (
-        "The planning service refused the request (for example a rate or quota "
-        "limit). Nothing was started. Do not retry automatically."
+        "The planning service refused the request. Nothing was started. Do not "
+        "retry automatically."
+    ),
+    "rate_limited": (
+        "The separate cloud planning service is rate limited by the provider right "
+        "now{wait}. Nothing was started. Tell the user plainly; do not retry "
+        "automatically. Simple direct commands still work."
     ),
     "invalid_response": (
         "Computer planning returned an unusable answer. Nothing was started. "
@@ -82,6 +94,36 @@ _PLANNING_FAILURE_REASONS = {
         "Do not assume the requested action completed."
     ),
 }
+
+
+def _safe_keys(parameters_json: str) -> list[str]:
+    try:
+        value = json.loads(parameters_json or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return ["<invalid>"]
+    return [str(key) for key in value] if isinstance(value, dict) else ["<invalid>"]
+
+
+def _planning_reason(failure_kind: str, exc: BaseException) -> str:
+    template = _PLANNING_FAILURE_REASONS.get(
+        failure_kind, _PLANNING_FAILURE_REASONS["failed"]
+    )
+    wait = ""
+    current: BaseException | None = exc
+    for _ in range(6):
+        if current is None:
+            break
+        retry_after = getattr(current, "retry_after_s", None)
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            wait = (
+                f" (about {round(retry_after)} seconds)"
+                if retry_after < 3600
+                else " (until the daily quota resets)"
+            )
+            break
+        current = current.__cause__ or current.__context__
+    return template.replace("{wait}", wait)
+
 
 HINT_ROUTING_ENV = "JARVIS_HANDS_HINT_ROUTING"
 
@@ -322,6 +364,8 @@ class HandsGoalAgentTools:
         # Verified app lifecycle outcomes from the governed execution ledger; the
         # only source a contextual "close it" may resolve against.
         self._app_outcomes: deque[_AppOutcome] = deque(maxlen=16)
+        # Verified follow-up context for this conversation (any capability).
+        self._context = ExecutionContext()
         self._unavailable_activity_epoch: int | None = None
         self._execution_lock = asyncio.Lock()
 
@@ -405,7 +449,11 @@ class HandsGoalAgentTools:
         return tuple(users[-6:])
 
     def _build_orchestrator(
-        self, is_current, *, ledger: list[CapabilityResult] | None = None
+        self,
+        is_current,
+        *,
+        ledger: list[CapabilityResult] | None = None,
+        action_log: list | None = None,
     ) -> HandsOrchestrator:
         if self._orchestrator is not None:
             return self._orchestrator
@@ -415,7 +463,9 @@ class HandsGoalAgentTools:
                 "JARVIS Hands semantic planner is not configured"
             )
         return GenericGroundedVoiceHandsOrchestrator(
-            LeaseAwareCapabilityRuntime(self._runtime, is_current, ledger=ledger),
+            LeaseAwareCapabilityRuntime(
+                self._runtime, is_current, ledger=ledger, action_log=action_log
+            ),
             LeaseAwareHandsPlanner(planner, is_current),
         )
 
@@ -522,6 +572,211 @@ class HandsGoalAgentTools:
         return last
 
     @staticmethod
+    def _clarification(question: str, reason: str, turn) -> dict[str, object]:
+        return {
+            "ok": False,
+            "status": "clarification_required",
+            "execution_outcome": "not_started",
+            "reason": reason,
+            "clarification_question": question,
+            "canonical_user_turn_id": turn.turn_id,
+            "completion_mode": "context_clarification",
+        }
+
+    async def _execute_live_proposals(
+        self,
+        *,
+        orchestrator: VoiceHandsOrchestrator,
+        turn: ConversationTurn,
+        generation: int,
+        recent_user_turns: tuple[str, ...],
+        is_current,
+        ledger: list[CapabilityResult],
+        governed_ledger,
+        operation_hint: str,
+        parameters_json: str,
+        evidence: str,
+        reference: str,
+        actions_json: str,
+    ) -> dict[str, object] | None:
+        """Admit the realtime model's structured proposal(s) without cloud planning.
+
+        Returns ``None`` (before any execution) when the proposal is absent or not
+        admissible, so the caller falls back to the planner. See
+        :mod:`jarvis.voice.hands_proposals` for the admission rules.
+        """
+
+        parsed = parse_proposals(
+            operation_hint=operation_hint,
+            parameters_json=parameters_json,
+            evidence=evidence,
+            reference=reference,
+            actions_json=actions_json,
+        )
+        if isinstance(parsed, str):
+            LOGGER.info("Hands live proposal not used | reason=%s", parsed)
+            return None
+        admission = await asyncio.to_thread(
+            admit, parsed, turn.text, proposable=LIVE_PROPOSABLE_OPERATIONS
+        )
+        if not admission.ok:
+            LOGGER.info(
+                "Hands live proposal not admitted | reason=%s", admission.reason
+            )
+            return None
+        resolved = []
+        for proposal in admission.admitted:
+            resolution = self._context.resolve(
+                generation=generation,
+                operation=proposal.operation,
+                parameters=dict(proposal.parameters),
+                reference=proposal.reference,  # type: ignore[arg-type]
+                domain_of=self._domain_of,
+            )
+            if resolution.kind == "clarify":
+                LOGGER.info(
+                    "Hands live proposal needs clarification | reason=%s",
+                    resolution.reason,
+                )
+                return self._clarification(resolution.question, resolution.reason, turn)
+            if resolution.kind == "unsupported":
+                LOGGER.info(
+                    "Hands live proposal reference unsupported | reason=%s",
+                    resolution.reason,
+                )
+                return None
+            resolved.append((proposal, resolution))
+        contextual = any(item.kind == "resolved" for _, item in resolved)
+        mode = "live_proposal_context" if contextual else "live_proposal"
+        LOGGER.info(
+            "Hands live proposal admitted | actions=%s | contextual=%s",
+            ",".join(proposal.operation for proposal, _ in resolved),
+            contextual,
+        )
+        if len(resolved) == 1:
+            proposal, resolution = resolved[0]
+            try:
+                result = await execute_fast_hint(
+                    orchestrator,
+                    session_id=self._conversation.session_id,
+                    goal=turn.text,
+                    recent_user_turns=recent_user_turns,
+                    operation_hint=proposal.operation,
+                    parameters=_decode_fast_parameters(
+                        json.dumps(resolution.parameters)
+                    ),
+                    transcript_admitted=True,
+                    completion_mode=mode,
+                    verified_identity=resolution.identity or None,
+                    context_grounding_text=resolution.grounding_text,
+                )
+            except HandsGoalSuperseded as exc:
+                return self._superseded_result(str(exc), ledger)
+            except CapabilityOutcomeUnknown as exc:
+                return self._outcome_unknown_result(exc)
+            if result is not None and not is_current():
+                result = _superseded_execution(result, governed_ledger)
+            return result
+        return await self._execute_live_plan(
+            orchestrator=orchestrator,
+            turn=turn,
+            recent_user_turns=recent_user_turns,
+            is_current=is_current,
+            resolved=resolved,
+            mode="live_plan_context" if contextual else "live_plan",
+        )
+
+    async def _execute_live_plan(
+        self,
+        *,
+        orchestrator: VoiceHandsOrchestrator,
+        turn: ConversationTurn,
+        recent_user_turns: tuple[str, ...],
+        is_current,
+        resolved,
+        mode: str,
+    ) -> dict[str, object] | None:
+        # Ground and normalise EVERY step before the first one runs.
+        steps: list[PlanStep] = []
+        normalized_actions = []
+        for index, (proposal, resolution) in enumerate(resolved):
+            normalized = await normalize_fast_action(
+                orchestrator,
+                goal=turn.text,
+                recent_user_turns=recent_user_turns,
+                operation=proposal.operation,
+                parameters=_decode_fast_parameters(json.dumps(resolution.parameters)),
+                transcript_admitted=True,
+                verified_identity=resolution.identity or None,
+                context_grounding_text=resolution.grounding_text,
+            )
+            if normalized is None:
+                LOGGER.info(
+                    "Hands live plan step not grounded; planner decides | step=%s",
+                    index,
+                )
+                return None
+            profile = await asyncio.to_thread(
+                orchestrator._runtime.side_effect_profile,
+                session_id=self._conversation.session_id,
+                operation=normalized.operation,
+                parameters=normalized.parameters,
+            )
+            normalized_actions.append(normalized)
+            steps.append(
+                PlanStep(
+                    index=index,
+                    operation=normalized.operation,
+                    parameters=dict(normalized.parameters),
+                    domain=self._domain_of(normalized.operation),
+                    read_only=is_read_only(profile),
+                )
+            )
+        outcome = await run_plan(
+            steps,
+            execute=orchestrator._runtime.execute_operation,
+            session_id=self._conversation.session_id,
+            is_current=is_current,
+            verified=lambda result: bool(
+                result.data.get("verification_passed", result.ok)
+            ),
+        )
+        results = [
+            orchestrator._result_payload(step.result)
+            for step in outcome.steps
+            if step.result is not None
+        ]
+        failed = next(
+            (step for step in outcome.steps if step.status != "succeeded"), None
+        )
+        return {
+            "ok": outcome.ok,
+            "status": "succeeded" if outcome.ok else "failed",
+            "goal": turn.text,
+            "completed_steps": sum(
+                step.status == "succeeded" for step in outcome.steps
+            ),
+            "failed_operation": None if failed is None else failed.operation,
+            "reason": None if failed is None else (failed.reason or failed.status),
+            "results": results,
+            "step_outcomes": [
+                {"operation": step.operation, "status": step.status}
+                for step in outcome.steps
+            ],
+            "execution_outcome": (
+                "outcome_unknown"
+                if any(step.status == "outcome_unknown" for step in outcome.steps)
+                else None
+            ),
+            "entity_trace": [
+                dict(item)
+                for action in normalized_actions
+                for item in action.entity_trace
+            ],
+            "completion_mode": mode,
+        }
+
+    @staticmethod
     def _stop_result(command: CanonicalCommand) -> dict[str, object]:
         kind = command.stop_kind or "speech"
         return {
@@ -539,6 +794,9 @@ class HandsGoalAgentTools:
         operation_hint: str = "",
         parameters_json: str = "{}",
         invocation: VoiceInvocation | None = None,
+        evidence: str = "",
+        reference: str = "none",
+        actions_json: str = "",
     ) -> dict[str, object]:
         timer = perf_timing.StageTimer("hands_goal")
         result: dict[str, object] | None = None
@@ -548,6 +806,9 @@ class HandsGoalAgentTools:
                     operation_hint=operation_hint,
                     parameters_json=parameters_json,
                     invocation=invocation,
+                    evidence=evidence,
+                    reference=reference,
+                    actions_json=actions_json,
                 )
             return result
         finally:
@@ -567,6 +828,9 @@ class HandsGoalAgentTools:
         operation_hint: str = "",
         parameters_json: str = "{}",
         invocation: VoiceInvocation | None = None,
+        evidence: str = "",
+        reference: str = "none",
+        actions_json: str = "",
     ) -> dict[str, object]:
         total_started = time.perf_counter()
         try:
@@ -602,22 +866,71 @@ class HandsGoalAgentTools:
             return self._conversation.user_activity_epoch == activity_epoch
 
         ledger: list[CapabilityResult] = []
+        action_log: list = []
+        LOGGER.info(
+            "Hands proposal | hint=%s | parameter_keys=%s | evidence=%s | "
+            "reference=%s | actions=%s",
+            operation_hint or "-",
+            ",".join(sorted(_safe_keys(parameters_json))) or "-",
+            "yes" if evidence.strip() else "no",
+            reference or "none",
+            "yes" if actions_json.strip() not in {"", "[]"} else "no",
+        )
         result = await self._execute_claimed(
             turn=turn,
             generation=generation,
             activity_epoch=activity_epoch,
             is_current=is_current,
             ledger=ledger,
+            action_log=action_log,
             operation_hint=operation_hint,
             parameters_json=parameters_json,
+            evidence=evidence,
+            reference=reference,
+            actions_json=actions_json,
             total_started=total_started,
             claim_ms=claim_ms,
         )
         self._record_app_outcomes(
             generation, None if self._orchestrator is not None else ledger
         )
+        self._record_context(generation, turn.text, action_log)
         self._remember_outcome(generation, result)
         return result
+
+    def _domain_of(self, operation: str) -> str:
+        registry = getattr(self._runtime, "hands_registry", None)
+        item = registry.operation(operation) if registry is not None else None
+        return item.domain.value if item is not None else ""
+
+    def _record_context(self, generation: int, source_text: str, action_log) -> None:
+        actions: list[ExecutedAction] = []
+        for operation, parameters, result in action_log:
+            app = result.data.get("app") if isinstance(result.data, dict) else None
+            identity = (
+                {
+                    key: str(app[key])
+                    for key in ("display_name", "app_id")
+                    if isinstance(app, dict) and app.get(key)
+                }
+                if isinstance(app, dict)
+                else {}
+            )
+            actions.append(
+                ExecutedAction(
+                    operation=str(operation),
+                    parameters=dict(parameters),
+                    ok=bool(result.ok),
+                    verified=bool(result.data.get("verification_passed", result.ok)),
+                    identity=identity,
+                )
+            )
+        self._context.record(
+            generation=generation,
+            source_text=source_text,
+            actions=actions,
+            domain_of=self._domain_of,
+        )
 
     async def _execute_claimed(
         self,
@@ -627,8 +940,12 @@ class HandsGoalAgentTools:
         activity_epoch: int,
         is_current,
         ledger: list[CapabilityResult],
+        action_log: list,
         operation_hint: str,
         parameters_json: str,
+        evidence: str,
+        reference: str,
+        actions_json: str,
         total_started: float,
         claim_ms: float,
     ) -> dict[str, object]:
@@ -648,7 +965,9 @@ class HandsGoalAgentTools:
                 result["canonical_user_turn_id"] = turn.turn_id
                 return result
 
-            orchestrator = self._build_orchestrator(is_current, ledger=ledger)
+            orchestrator = self._build_orchestrator(
+                is_current, ledger=ledger, action_log=action_log
+            )
             # An injected orchestrator does not execute through this ledger.
             governed_ledger = None if self._orchestrator is not None else ledger
             recent_user_turns = self._recent_user_turns(turn)
@@ -689,31 +1008,36 @@ class HandsGoalAgentTools:
                     "canonical_clarification", total_started, claim_ms
                 )
                 return result
+            context_grounding_text = ""
             if command is not None and command.kind == "contextual_close":
-                target = self._contextual_close_target(generation)
-                if target is None:
-                    LOGGER.info("Hands contextual close target ambiguous; clarifying")
-                    result = {
-                        "ok": False,
-                        "status": "clarification_required",
-                        "execution_outcome": "not_started",
-                        "reason": "the app to close is not unambiguous",
-                        "clarification_question": _CLOSE_TARGET_QUESTION,
-                        "canonical_user_turn_id": turn.turn_id,
-                    }
+                resolution = self._context.resolve(
+                    generation=generation,
+                    operation="close_app",
+                    parameters={"app": "it"},
+                    reference="previous_target",
+                    domain_of=self._domain_of,
+                )
+                if resolution.kind != "resolved":
+                    LOGGER.info(
+                        "Hands contextual target not resolved; clarifying | reason=%s",
+                        resolution.reason,
+                    )
+                    result = self._clarification(
+                        resolution.question or _CLOSE_TARGET_QUESTION,
+                        "the app to close is not unambiguous",
+                        turn,
+                    )
                     self._log_goal_latency(
                         "canonical_clarification", total_started, claim_ms
                     )
                     return result
                 operation_hint = "close_app"
-                parameters_json = json.dumps({"app": target.display_name})
+                parameters_json = json.dumps(resolution.parameters)
                 transcript_admitted = True
                 completion_mode = "canonical_context"
-                if target.app_id:
-                    verified_identity = {
-                        "display_name": target.display_name,
-                        "app_id": target.app_id,
-                    }
+                context_grounding_text = resolution.grounding_text
+                if resolution.identity.get("app_id"):
+                    verified_identity = dict(resolution.identity)
             elif command is not None and command.kind == "action":
                 if operation_hint and operation_hint != command.operation:
                     LOGGER.info(
@@ -744,6 +1068,34 @@ class HandsGoalAgentTools:
                         "canonical_user_turn_id": turn.turn_id,
                         "completion_mode": "canonical_clarification",
                     }
+
+            if (
+                command is None
+                and not is_chrome_tab_goal(turn.text)
+                and isinstance(orchestrator, VoiceHandsOrchestrator)
+            ):
+                proposal_result = await self._execute_live_proposals(
+                    orchestrator=orchestrator,
+                    turn=turn,
+                    generation=generation,
+                    recent_user_turns=recent_user_turns,
+                    is_current=is_current,
+                    ledger=ledger,
+                    governed_ledger=governed_ledger,
+                    operation_hint=operation_hint,
+                    parameters_json=parameters_json,
+                    evidence=evidence,
+                    reference=reference,
+                    actions_json=actions_json,
+                )
+                if proposal_result is not None:
+                    proposal_result["canonical_user_turn_id"] = turn.turn_id
+                    self._log_goal_latency(
+                        str(proposal_result.get("completion_mode") or "live_proposal"),
+                        total_started,
+                        claim_ms,
+                    )
+                    return proposal_result
 
             if is_chrome_tab_goal(turn.text):
                 chrome = self._runtime.catalog.by_key("browser:chrome_tab")
@@ -779,6 +1131,7 @@ class HandsGoalAgentTools:
                             transcript_admitted=transcript_admitted,
                             completion_mode=completion_mode,
                             verified_identity=verified_identity,
+                            context_grounding_text=context_grounding_text,
                         )
                     except HandsGoalSuperseded as exc:
                         fast_result = self._superseded_result(str(exc), ledger)
@@ -847,9 +1200,7 @@ class HandsGoalAgentTools:
                     "status": "failed",
                     "planning_failure": failure_kind,
                     "reason": (
-                        _PLANNING_FAILURE_REASONS.get(
-                            failure_kind, _PLANNING_FAILURE_REASONS["failed"]
-                        )
+                        _planning_reason(failure_kind, exc)
                         if not ledger
                         else "Computer planning stopped after some steps had "
                         "already run (see the results). Do not retry automatically."

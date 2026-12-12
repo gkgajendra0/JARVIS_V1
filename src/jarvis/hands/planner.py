@@ -129,7 +129,7 @@ Return only the requested schema.
 
 
 PLANNING_FAILURE_KINDS = frozenset(
-    {"timeout", "unavailable", "rejected", "invalid_response", "failed"}
+    {"timeout", "unavailable", "rejected", "rate_limited", "invalid_response", "failed"}
 )
 
 
@@ -170,6 +170,8 @@ def classify_provider_failure(exc: BaseException) -> str:
         if status is None:
             status = getattr(current, "code", None)
         if isinstance(status, int) and not isinstance(status, bool):
+            if status == 429:
+                return "rate_limited"
             if status in {408, 504}:
                 return "timeout"
             if status >= 500:
