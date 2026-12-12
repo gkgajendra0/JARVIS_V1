@@ -79,9 +79,7 @@ Isolated development branch; not installed, not merged, not physically qualified
 
 ### Response-chain identity
 
-LiveKit 1.8.3 creates a fresh speech handle for every provider-initiated generation, including Gemini's automatic reply to tool results (`auto_tool_reply_generation=True`; `_on_generation_created` emits `speech_created` with `user_initiated=False`). The candidate bound every such handle to the newest USER activity, so a continuation of an older tool result could act for a newer request (claim its Hands turn, run a stale model-authored research query under the newer turn's warrant).
-
-`ConversationSession` now keeps a bounded causal ledger. The bridge observes `function_tools_executed`, maps each call to the handle that issued it through the handle's own recorded `FunctionCall`, and registers one pending continuation. The next provider-initiated generation inherits the originating request (`parent_speech_id`), which is simply stale when newer activity exists. When a newer activity is still unanswered, the continuation and the reply to that activity cannot be told apart (order is provider-determined), so both are bound without authority (`ambiguous`), resolving after two generations or 15 s after the results were dispatched. Unmapped or mixed origins are ambiguous. No continuation is expected when LiveKit reuses the handle (no automatic reply generation) or when Gemini NON_BLOCKING results asked for no reply (sent SILENT); BLOCKING results are always answered. `say` and anything created during a transport handoff never bind; Jarvis's own `generate_reply` requests act for the latest accepted request. Handoff and standby discard pending continuations. Cost: when the owner speaks while a tool result is outstanding and the provider has not yet answered, one reply may be denied tool authority; the owner repeats the request. Learning settlement (`memory/reply_settlement.py`) keeps its own chain tracker; it is not merged with this authority ledger.
+Superseded by the stability release candidate below: the 15-second expiry, FIFO pairing and ambiguity counting introduced in this batch were found to restore stale authority (C1, C3) and to let explicit replies absorb older follow-ups (C2), and were replaced.
 
 ### Research dispatch boundary
 
@@ -102,3 +100,100 @@ LiveKit 1.8.3 creates a fresh speech handle for every provider-initiated generat
 ### Not verified here
 
 Physical audible stop, native SDK/device behaviour under the new settlement paths, Gemini's actual ordering of continuations versus replies, real provider billing after discard, and native Chrome remain for controlled qualification. Native Chrome execution stays disabled by default.
+
+
+## Stability release candidate — C1–C6 (branch `claude/daily-driver-stability-rc-20261212`)
+
+Parent: `87ee538d288e625e98e71967c2a2e247030094d1` (audited consolidated candidate). Earlier candidates: `5c52f541`, `44779e05`. Installed runtime unchanged at `29714335`. Protected main `1fa39c9` untouched. Not installed, not merged, not physically qualified; no remote CI started by this batch. Self-review only — not an independent audit.
+
+### Provider facts this design rests on (installed SDK, byte-identical on Windows)
+
+LiveKit agents 1.8.3, google plugin 1.8.3, rtc 1.1.18, google-genai 2.22.0; the agents/plugin Python files hash identically to `E:\\Jarvis\\App\\.venv`, rtc wrappers differ only in line endings.
+
+1. **No causal identifier for continuations.** `livekit/plugins/google/realtime/realtime_api.py` `_start_new_generation` creates every generation with a fresh random `response_id`; `GenerationCreatedEvent` carries no link to a tool response or user turn. Gemini's tool response carries call ids, its subsequent generation does not.
+2. **Explicit replies take whatever comes next.** `generate_reply` sets `_pending_generation_fut`; the next server generation, whatever caused it, resolves it with `user_initiated=True` (`realtime_api.py` around lines 846–872, 1360–1368).
+3. **No ordering guarantee.** Gemini documents transcription as sent independently with no guaranteed ordering; NON_BLOCKING `WHEN_IDLE` results are answered "when idle" with no stated order relative to user turns.
+4. **SILENT is a documented no-generation guarantee.** A NON_BLOCKING result with `reply_required=False` is sent with `FunctionResponseScheduling.SILENT` (`plugins/google/utils.py get_tool_results_for_realtime`, `realtime_api._sync_chat_ctx`); Gemini documents SILENT as "absorb into context, do not trigger generation". The plugin reads `reply_required` and adopts the items into its chat context in the same synchronous step, so absence from `realtime_llm_session.chat_ctx` proves they have not been sent. The production model (`gemini-3.8-live`) declares NON_BLOCKING tools by default; BLOCKING (project voice) is always answered.
+5. **Handle reuse.** When `auto_tool_reply_generation` is False (Jarvis's controlled Live model) LiveKit continues on the original handle, so no new identity is needed.
+
+### Final ownership architecture
+
+`ConversationSession` keeps **outstanding causes**: tool-result batches whose provider continuation may still come (with the request of the handle that issued the calls) and explicit Jarvis `generate_reply` requests that hold authority (with the request they act for). There is no expiry and no pairing.
+
+- **Binding rule.** A new response handle (provider-initiated or explicit) is bound to the current request only if every outstanding cause belongs to the current request; whichever cause produced it, it can then only act for that request. If any outstanding cause belongs to a stale or unknown request, the conversation is **contested**: every new handle is bound without authority (`ambiguous`).
+- **Retirement without inference.** In the uncontested state, each observed provider-initiated handle retires one cause; miscounting can only be within the current request. An explicit cause is retired only on direct evidence it received its generation: it issued tool calls, its audio started (`agent_state` speaking with it as `current_speech`), or it completed uninterrupted without error.
+- **Source silencing.** When results' origin is stale or unknown at completion, or when the user speaks before they are sent, they are converted to `reply_required=False` — only if the plugin will send them SILENT and they are not yet in the realtime chat context. Then no continuation can exist and nothing is contested. Otherwise (already sent, BLOCKING, Vertex, unknown state) the conversation is contested.
+- **Contest is sticky and fails closed.** It ends only at a provider-session boundary: transport handoff (`begin_transport_handoff` → `invalidate_response_requests`), standby, or the next wake's conversation. Time, counts, queue eviction (`MAX_OUTSTANDING_CAUSES = 32`, overflow contests) and arrival order can never grant authority.
+- **Recovery for the user.** Governed tools called while contested do nothing and return `status=request_unverified` with guidance to tell the user that the request could not be confirmed and to wake JARVIS again. Conversation continues; only Hands and research authority pause.
+- **Unchanged.** Authority broker, single-use permits, canonical-turn claim per utterance, research worker-entry admission, audio settlement, Chrome disabled.
+
+### Execution settlement (C5, C6)
+
+- `CapabilityStatus.OUTCOME_UNKNOWN = "outcome_unknown"` (additive). An executor that raises after invocation is audited and observed as `outcome_unknown` and `CapabilityOutcomeUnknown` (a `RuntimeError` chained from the original error) is raised: fail stop, no retry. Statuses now mean: DENIED/INVALID/UNAVAILABLE = not started/rejected before execution; FAILED = executor reported failure; SUCCEEDED/PARTIAL = confirmed; OUTCOME_UNKNOWN = invoked, outcome unknown.
+- `LeaseAwareCapabilityRuntime` no longer raises "superseded" after an action ran; it returns the real result, records executed results in an optional `ledger`, and still refuses to start any further action once superseded.
+- Hands voice results keep the real outcome: `execution_outcome` (`not_started`/`succeeded`/`partial`/`failed`/`unknown`), `superseded_by_newer_request` and `guidance` (do not announce unless asked; never repeat). Unknown outcomes return `status=outcome_unknown`; the utterance's single claim prevents a retry. Audit records are never rewritten.
+
+### Findings
+
+| ID | Sev. | Classification | Root cause | Correction (source) | Tests | Before (87ee538) | After |
+|---|---|---|---|---|---|---|---|
+| C1 | P2 | Incomplete correction | Expiry/ambiguity TTL fell back to latest binding | Causes never expire; contest sticky (`conversation.py` `bind_response_request`, `_outdate_causes`, `note_tool_results`, `invalidate_response_requests`) | `test_stability_rc_identity.py::test_c1_*` | 6 of 8 fail (stale authority at 16 s/600 s, after ambiguity expiry, after repeated interruptions; stale research query dispatched under newer warrant; overflow) | pass |
+| C2 | P2 lab / P3 prod | Inherited | Explicit reply bound to latest regardless of pending older causes | Explicit replies are causes; bound only if uncontested; retired on evidence (`livekit_session.py` `_on_speech_created`, `_explicit_reply_*`, `_on_agent_state_changed`) | `test_c2_*` | 2 of 6 fail (older continuation absorbed with newer authority, BLOCKING too) | pass |
+| C3 | P2 | Regression (87ee538) | FIFO pairing of continuations to results | Pairing removed; stale-at-completion results sent SILENT (`livekit_session.py` `_on_function_tools_executed`, `_results_not_yet_sent`, `_results_sent_silent_when_unreplied`) | `test_c3_*` | 1 of 4 fail (no SILENT; mis-pairing) | pass |
+| C4 | P2 functional | Regression (87ee538) | Ambiguity spread to the whole newer chain; no truthful recovery | Silence-before-send removes most contests; contested tools return `request_unverified` with recovery guidance (`request_binding.py` `unbound_invocation_result`; hands/research tools) | `test_c4_*` | 3 of 6 fail (no silencing before send; contested denial reported as superseded) | pass |
+| C5 | P3 | Regression (87ee538) | Unknown outcome audited as `failed` | `OUTCOME_UNKNOWN`, `CapabilityOutcomeUnknown` (`capabilities/models.py`, `capabilities/runtime.py` `execute`) | `test_stability_rc_settlement.py::test_c5_*`, `test_capability_runtime.py` | 4 of 6 fail (audited `failed`; raw error escapes) | pass |
+| C6 | P3 | Inherited | Post-execution lease check rewrote completed actions as superseded | Real result kept; ledger; annotated publication (`hands_transaction.py`, `hands_goal_tools.py`, `hands_latency_tool.py`) | `test_c6_*`, `test_hands_goal_tools.py::test_superseded_completed_hands_result_keeps_its_real_outcome` | 6 of 6 fail (post-execution raise; outcome lost) | pass |
+
+Audit probes retained as production-path tests: `audit_e2e_continuation_probes.py` expiry → `test_c1_stale_continuation_never_gains_authority_after_delay[16.0/600.0]`; absorption → `test_c2_explicit_reply_with_older_continuation_outstanding`; FIFO mis-pairing → `test_c3_older_slow_tool_finishing_after_newer_request_is_silent`; `audit_ambiguity_expiry_probe.py` → `test_c1_ambiguity_state_expiry_restores_no_authority`. The production-path tests run the real `AgentSession`, stock Gemini plugin and Jarvis bridge with only the Gemini websocket simulated.
+
+Reproduce: `python -m pytest -o addopts="" -o pythonpath=<checkout>/src tests/test_stability_rc_identity.py tests/test_stability_rc_settlement.py` against `87ee538` (22 fail, 14 pass — the passing ones guard legitimate behaviour) and against this branch (all pass). Pin `pythonpath`: `pyproject.toml` otherwise overrides `PYTHONPATH`.
+
+### Changed interfaces and callers
+
+- `ConversationSession.bind_response_request(speech_id, *, provider_initiated=False, explicit_reply=False) -> int | None` (was `-> None`; `explicit_reply` new, opt-in). Callers: `LiveKitConversationBridge._on_speech_created` (only one passing `explicit_reply`); tests call it directly as a plain binding (no cause registered, unchanged semantics).
+- `ConversationSession.note_tool_results(origins, *, silence=None) -> int | None` (was returning a dispatch callback). Caller: bridge only.
+- New: `contested`, `contested_reason`, `retire_cause`, `MAX_OUTSTANDING_CAUSES`. Removed: `RESPONSE_CONTINUATION_TTL_SECONDS`, `RESPONSE_CONTINUATION_DISPATCH_LIMIT_SECONDS`, `_PendingContinuation`, `_clock` (only `tests/test_response_chain_identity.py` used them; updated).
+- `begin_user_activity()` may now invoke registered silence callbacks (synchronous, loop thread). Callers: `canonical_active_speaker_runtime.track_user_activity`, tests.
+- `CapabilityStatus.OUTCOME_UNKNOWN` (additive). Consumers checked: `CapabilityResult.ok` (False), `health_adapters` (non-success), `model_routing/live_budget_admin` (non-success sets), audit metadata `status`, voice tool payloads (serialize `.value`).
+- `CapabilityRuntime.execute` raises `CapabilityOutcomeUnknown` (chained) instead of the raw executor error. Callers (`hands_transaction`, `hands/workflow`, smoke/acceptance tools, `capability_acquisition/external_acceptance`) catch no specific executor exception types.
+- `LeaseAwareCapabilityRuntime(runtime, is_current, *, ledger=None)`; `.executed`; no post-execution raise. Callers: `hands_goal_tools`, `hands_latency_tool`, tests.
+- `HandsGoalAgentTools._build_orchestrator(is_current, *, ledger=None)`; override in `LatencyOptimizedHandsGoalAgentTools` updated.
+- Model-facing Hands fields `execution_outcome`, `superseded_by_newer_request`, `guidance`; statuses `outcome_unknown`, `request_unverified`. Research contested `ToolError` text. Tool docstrings updated.
+- Updated retained tests (contract changes, not weakened): `test_response_chain_identity.py` (expiry/FIFO expectations → contest semantics), `test_hands_goal_tools.py::test_superseded_completed_hands_result_keeps_its_real_outcome` (C6), `test_capability_runtime.py::test_executor_failure_after_authorization_is_audited_not_escaped` (C5).
+
+### Trade-offs and residual limits (not security guarantees)
+
+- **Contest cost.** If the user speaks after tool results were sent but before Gemini's follow-up started (typically a sub-second gap), or barges into a Jarvis-requested reply in project voice, governed tools pause for the rest of that wake. Speech continues. Measured frequency is a Windows qualification item.
+- **Lingering same-request causes.** If Gemini merges two pending results of one request into one follow-up, one cause lingers; the next user activity then contests. Fail closed, wake-bounded.
+- **Unregistered generations.** A generation Jarvis never registered as a cause (Gemini producing an extra, unsolicited, or very late reply to older speech) is bound to the latest request, as every reply always has been. Jarvis cannot detect this without provider identifiers; it is not specific to tools.
+- **No forced reconnect.** A fresh provider session is the only in-wake recovery; it is used only where a handoff already happens (routing enabled). Adding reconnect-on-contest was rejected for this stability batch.
+- **Not exercised here.** Native audio DLL, physical devices, real Gemini ordering/SILENT behaviour in practice, provider billing of discarded research.
+
+### Backlog (non-blocking, not changed)
+
+- `memory/reply_settlement.py` still uses a 30 s chain idle expiry for learning settlement (no tool authority); review separately.
+- Real sounddevice/MediaDevices playback, Chromium-dependent UI tests and SQLCipher tests are skipped in Linux runs and need Windows runs.
+
+### Windows acceptance matrix (next controlled stage)
+
+Run on the isolated install of this exact commit, same hardware and Free-only Gemini as baseline `29714335`, with `JARVIS_VOICE_REPLY_DIAGNOSTICS=1`. Record every result; a cloud run never passes these.
+
+| Area | Preconditions | Procedure | Expected / pass | Measure / logs | Baseline | Needs |
+|---|---|---|---|---|---|---|
+| A1 Cold app launch | App closed | "Open Notepad" ×5 | Opens once each; verified | Hands latency lines (normalization, authority, executor, total) | same on 29714335 | HW |
+| A2 Running app activation | Notepad open | "Open Notepad" ×5 | Focuses, no second instance; total ≤ 2 s internal | same | same | HW |
+| A3 Volume | — | "Set volume to 30 percent", "mute" | Exact value; no extra planner call | fast path log | same | HW |
+| A4 Brightness | Supported display | "Set brightness to 40 percent" | Exact value or truthful unavailable | same | same | HW |
+| B1 Planner stall/deadline | Network shaping or provider error | Multi-step goal | Fails within 8 s per call; "no further action started"; no late execution | `Hands planning timed out` | same | HW + provider |
+| B2 Gemini 503 | Simulated 503 at planner | Goal, then fresh goal | Truthful failure, next goal works | planner error lines | same | provider |
+| B3 Chrome | Chrome foreground | "Open a new tab in Chrome" | `unavailable` (not qualified); no other route | result status | n/a | HW |
+| C1 Interrupt long answer | Ask "explain X in detail" | Speak mid-answer | Audible stop ≤ 500 ms; no restart | `clear_buffer`, playback diagnostics; stopwatch/recording | same | HW |
+| C2 Command right after interrupt | — | Interrupt, then "open Calculator" | Executes; no `request_unverified` unless the log shows sent-unreplied results at activity | `Response ownership contested` count | same | HW |
+| C3 Renderer comparison | — | C1/C2 on default and `--daily-driver-direct-audio` | Both settle; no stuck playout | playback diagnostics | — | HW |
+| D1 Multi-turn + clarification | — | Research with one clarification, answer with "search for …" | Runs once, correct query | research logs, query hash | same | provider |
+| D2 Interrupt research | Research running | New research request mid-search | Old result discarded (`external_request_sent=True` if already sent), new request answered; stale result sent SILENT | research + `sent SILENT` logs | same | provider |
+| D3 Follow-ups | — | Tool request then follow-up question | Follow-up tools authorized | no contest logs | — | provider |
+| D4 Contest frequency | — | 20 natural tool requests with natural barge-ins | Count `contested`; each contest yields `request_unverified` guidance and recovers on next wake | log counts | — | HW + provider |
+| E1 Language | — | English, Hindi, Hinglish turns | Same language replies, no unsolicited switch | transcripts | same | provider |
+| E2 Standby | — | "go to sleep" | Standby within measured time; next wake clean (no contest carried over) | standby log timing | same | HW |
+| E3 Recovery after interruption | After C1 | Continue conversation | No stale or private output | transcripts | — | HW |

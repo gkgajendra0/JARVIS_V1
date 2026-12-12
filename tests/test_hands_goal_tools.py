@@ -229,7 +229,8 @@ async def test_concurrent_missing_transcript_calls_clarify_only_once():
 
 
 @pytest.mark.asyncio
-async def test_superseded_completed_hands_result_not_reported_as_current() -> None:
+async def test_superseded_completed_hands_result_keeps_its_real_outcome() -> None:
+    """A newer request suppresses the report, never the execution history (C6)."""
     conversation = ConversationSession()
     conversation.start()
     conversation.accept_turn(ConversationRole.USER, "Open Notepad")
@@ -243,8 +244,10 @@ async def test_superseded_completed_hands_result_not_reported_as_current() -> No
         runtime(), conversation, orchestrator=SupersededOrchestrator()
     )
     result = await tools.execute_goal()
-    assert result["status"] == "superseded"
-    assert result["ok"] is False
+    assert result["status"] == "succeeded"
+    assert result["ok"] is True
+    assert result["execution_outcome"] == "succeeded"
+    assert result["superseded_by_newer_request"] is True
 
 
 @pytest.mark.asyncio

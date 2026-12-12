@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import time
+import itertools
+import logging
 import uuid
-from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _new_id() -> str:
@@ -105,27 +107,26 @@ class ResponseRequest:
     ambiguous: bool = False
 
 
-# A provider continuation normally follows its dispatched tool results within
-# seconds. An outstanding continuation, or an unresolved ambiguity, expires this
-# long after dispatch so one the provider never sends cannot deny authority
-# indefinitely. Results wait to be dispatched while other speech plays out; that
-# wait is bounded separately.
-RESPONSE_CONTINUATION_TTL_SECONDS = 15.0
-RESPONSE_CONTINUATION_DISPATCH_LIMIT_SECONDS = 120.0
+# Gemini exposes no identifier tying an automatic tool continuation, or the
+# generation an explicit generate_reply receives, to its cause. Authority is
+# therefore never inferred from continuation order, count or elapsed time: a
+# generation may act only when every outstanding cause belongs to the current
+# request. A cause whose request became stale cannot be retired by observation,
+# so it marks the conversation contested until a provider-session boundary
+# (transport replacement, standby, or a new wake's conversation).
+MAX_OUTSTANDING_CAUSES = 32
 
 
 @dataclass(slots=True)
-class _PendingContinuation:
-    origin: ResponseRequest | None
-    registered_at: float
-    expires_at: float | None = None
+class _OutstandingCause:
+    """Something that may make the provider generate a response later."""
 
-    def expired(self, now: float) -> bool:
-        if self.expires_at is None:
-            return (
-                now >= self.registered_at + RESPONSE_CONTINUATION_DISPATCH_LIMIT_SECONDS
-            )
-        return now >= self.expires_at
+    origin: ResponseRequest | None
+    kind: str  # "tool_results" | "explicit_reply"
+    # Called when the origin becomes stale. Returns True only when the provider
+    # is guaranteed never to generate for this cause (e.g. results not yet sent
+    # and sendable SILENT).
+    silence: Callable[[], bool] | None = None
 
 
 class ConversationSession:
@@ -144,11 +145,9 @@ class ConversationSession:
         self._user_utterance_generation = 0
         self._response_requests: dict[str, ResponseRequest] = {}
         self._response_requests_enabled = True
-        self._continuations: deque[_PendingContinuation] = deque()
-        self._ambiguous_generations = 0
-        self._ambiguous_until = 0.0
-        self._replied_epoch = 0
-        self._clock: Callable[[], float] = time.monotonic
+        self._causes: dict[int, _OutstandingCause] = {}
+        self._cause_ids = itertools.count(1)
+        self._contested_reason: str | None = None
 
     @property
     def session_id(self) -> str:
@@ -174,16 +173,75 @@ class ConversationSession:
 
         return self._user_utterance_generation
 
+    @property
+    def contested(self) -> bool:
+        """True when a pending provider response may belong to a stale request.
+
+        While contested, no response handle acquires tool authority; the state
+        ends only at a provider-session boundary. It never ends by time.
+        """
+        return self._contested_reason is not None
+
+    @property
+    def contested_reason(self) -> str | None:
+        return self._contested_reason
+
+    def _contest(self, reason: str) -> None:
+        if self._contested_reason is None:
+            self._contested_reason = reason
+            LOGGER.warning(
+                "Response ownership contested; governed tool authority paused "
+                "until a provider-session boundary | reason=%s",
+                reason,
+            )
+
+    def _cause_current(self, cause: _OutstandingCause) -> bool:
+        origin = cause.origin
+        return (
+            origin is not None
+            and not origin.ambiguous
+            and origin.activity_epoch == self._user_activity_epoch
+        )
+
+    def _add_cause(self, cause: _OutstandingCause) -> int:
+        cause_id = next(self._cause_ids)
+        self._causes[cause_id] = cause
+        if len(self._causes) > MAX_OUTSTANDING_CAUSES:
+            # Eviction must never make a pending response look unowned.
+            self._causes.pop(next(iter(self._causes)))
+            self._contest("outstanding_cause_registry_overflow")
+        return cause_id
+
+    def retire_cause(self, cause_id: int) -> None:
+        """An explicit reply received its generation (bookkeeping only).
+
+        If a provider-initiated response already retired that cause in its
+        place, retire another instead: while uncontested every cause belongs
+        to the current request, so only the count matters.
+        """
+        if self._causes.pop(cause_id, None) is None and self._causes:
+            self._causes.pop(next(iter(self._causes)))
+
     def bind_response_request(
-        self, speech_id: str, *, provider_initiated: bool = False
-    ) -> None:
+        self,
+        speech_id: str,
+        *,
+        provider_initiated: bool = False,
+        explicit_reply: bool = False,
+    ) -> int | None:
         """Bind once, before dispatch; never infer identity in a tool handler.
 
-        A provider-initiated generation that follows dispatched tool results is
-        that response chain's continuation: it inherits the originating request
-        (stale if newer activity exists), never the latest activity. When the
-        continuation cannot be told apart from a reply to newer, still
-        unanswered activity, both candidates are bound without authority.
+        Every outstanding cause (tool results awaiting a provider continuation,
+        explicit replies awaiting their generation) belongs to some request.
+        A new response handle may be produced by any of them, or by the
+        latest user activity, so it receives authority only when all of them
+        belong to the current request; otherwise it is bound without authority.
+
+        ``explicit_reply`` marks a Jarvis-requested ``generate_reply``: the
+        provider may give it any pending generation and send its own later, so
+        when it receives authority it is registered as an outstanding cause and
+        its id returned; the caller retires it once the reply has demonstrably
+        received its generation. Plain bindings register nothing.
         """
         if (
             self._status is not ConversationStatus.ACTIVE
@@ -191,17 +249,26 @@ class ConversationSession:
             or not speech_id
             or speech_id in self._response_requests
         ):
-            return
-        if provider_initiated:
-            request = self._bind_provider_generation(speech_id)
-            if request is not None:
-                self._store_response_request(request)
-                return
+            return None
+        if self.contested:
+            self._store_response_request(self._ambiguous_request(speech_id))
+            return None
         request = self._latest_request(speech_id)
         if request is None:
-            return
-        self._replied_epoch = self._user_activity_epoch
+            return None
+        if provider_initiated and self._causes:
+            # Every outstanding cause is the current request's (otherwise the
+            # conversation would be contested), so whichever one this is, it
+            # acts for the current request. Retire one: counting can only err
+            # within the same request, never across requests.
+            cause_id = next(iter(self._causes))
+            cause = self._causes.pop(cause_id)
+            if not self._causes and cause.origin is not None:
+                request = replace(request, parent_speech_id=cause.origin.speech_id)
         self._store_response_request(request)
+        if not explicit_reply:
+            return None
+        return self._add_cause(_OutstandingCause(origin=request, kind="explicit_reply"))
 
     def _latest_request(self, speech_id: str) -> ResponseRequest | None:
         latest = next(
@@ -236,80 +303,66 @@ class ConversationSession:
             ambiguous=True,
         )
 
-    def _bind_provider_generation(self, speech_id: str) -> ResponseRequest | None:
-        now = self._clock()
-        self._continuations = deque(
-            pending for pending in self._continuations if not pending.expired(now)
-        )
-        if self._ambiguous_generations and now >= self._ambiguous_until:
-            self._ambiguous_generations = 0
-        epoch = self._user_activity_epoch
-        if self._continuations:
-            pending = self._continuations.popleft()
-            origin = pending.origin
-            newer_unanswered = self._replied_epoch < epoch and (
-                origin is None or epoch > origin.activity_epoch
-            )
-            if newer_unanswered:
-                # Either this generation or the next one is the continuation;
-                # the other answers the newer activity. Order is not observable.
-                self._ambiguous_generations = 1
-                self._ambiguous_until = now + RESPONSE_CONTINUATION_TTL_SECONDS
-                return self._ambiguous_request(speech_id)
-            if origin is None or origin.ambiguous:
-                return self._ambiguous_request(speech_id)
-            return ResponseRequest(
-                speech_id,
-                origin.activity_epoch,
-                origin.baseline_generation,
-                origin.accepted_generation,
-                parent_speech_id=origin.speech_id,
-            )
-        if self._ambiguous_generations:
-            self._ambiguous_generations -= 1
-            # The pair is resolved: one of the two answered the newer activity.
-            self._replied_epoch = epoch
-            return self._ambiguous_request(speech_id)
-        return None
-
     def _store_response_request(self, request: ResponseRequest) -> None:
         self._response_requests[request.speech_id] = request
         if len(self._response_requests) > 256:
             self._response_requests.pop(next(iter(self._response_requests)))
 
     def note_tool_results(
-        self, origin_speech_ids: tuple[str | None, ...]
-    ) -> Callable[[], None]:
-        """Record tool results whose provider continuation will follow.
+        self,
+        origin_speech_ids: tuple[str | None, ...],
+        *,
+        silence: Callable[[], bool] | None = None,
+    ) -> int | None:
+        """Register tool results whose provider continuation may follow.
 
         ``origin_speech_ids`` names the response that issued each call (None
-        when the call cannot be mapped). Mixed or unmapped origins make the
-        continuation ambiguous. Call the returned function once the results
-        have been dispatched to the provider; the expiry bound starts then.
+        when unmapped). Results of a stale, unknown or mixed origin are
+        silenced at once when ``silence`` guarantees the provider will not
+        respond; otherwise they keep the conversation contested. Results of the
+        current request stay outstanding; if the user speaks before they are
+        sent, ``silence`` is tried again then.
         """
         if (
             self._status is not ConversationStatus.ACTIVE
             or not self._response_requests_enabled
             or not origin_speech_ids
         ):
-            return lambda: None
+            return None
         origins = {
             self._response_requests.get(speech_id) if speech_id else None
             for speech_id in origin_speech_ids
         }
-        pending = _PendingContinuation(
+        cause = _OutstandingCause(
             origin=next(iter(origins)) if len(origins) == 1 else None,
-            registered_at=self._clock(),
+            kind="tool_results",
+            silence=silence,
         )
-        self._continuations.append(pending)
-        while len(self._continuations) > 16:
-            self._continuations.popleft()
+        if not self._cause_current(cause):
+            if self._try_silence(cause):
+                return None
+            self._contest("stale_tool_results_will_be_answered")
+            return None
+        return self._add_cause(cause)
 
-        def dispatched() -> None:
-            if pending.expires_at is None:
-                pending.expires_at = self._clock() + RESPONSE_CONTINUATION_TTL_SECONDS
+    @staticmethod
+    def _try_silence(cause: _OutstandingCause) -> bool:
+        if cause.silence is None:
+            return False
+        try:
+            return cause.silence() is True
+        except Exception:
+            LOGGER.exception("Could not silence stale tool results")
+            return False
 
-        return dispatched
+    def _outdate_causes(self) -> None:
+        for cause_id, cause in tuple(self._causes.items()):
+            if self._cause_current(cause):
+                continue
+            if self._try_silence(cause):
+                self._causes.pop(cause_id, None)
+                continue
+            self._contest(f"stale_{cause.kind}_outstanding")
 
     def response_request(self, speech_id: str) -> ResponseRequest | None:
         return self._response_requests.get(speech_id)
@@ -333,9 +386,10 @@ class ConversationSession:
         }
 
     def invalidate_response_requests(self, *, suspend: bool = False) -> None:
+        """Provider-session boundary: nothing the old session owed can arrive."""
         self._response_requests.clear()
-        self._continuations.clear()
-        self._ambiguous_generations = 0
+        self._causes.clear()
+        self._contested_reason = None
         if suspend:
             self._response_requests_enabled = False
 
@@ -347,6 +401,7 @@ class ConversationSession:
                 f"cannot begin user activity in a {self._status.value} conversation"
             )
         self._user_activity_epoch += 1
+        self._outdate_causes()
         return self._user_activity_epoch
 
     def begin_user_utterance(self) -> int:

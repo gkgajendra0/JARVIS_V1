@@ -34,6 +34,7 @@ from jarvis.capabilities.local_writes import (
 )
 from jarvis.capabilities.models import (
     CapabilityCatalog,
+    CapabilityOutcomeUnknown,
     CapabilityRequest,
     CapabilityResult,
     CapabilityStatus,
@@ -491,18 +492,18 @@ class CapabilityRuntime:
             try:
                 result = executor.execute(prepared)
             except Exception as exc:
-                # The permit is consumed and the action's outcome is unknown.
-                # Audit the failure, then keep the caller's fail-stop behaviour:
-                # the exception still ends the goal, so nothing plans a retry
-                # of a possibly completed side effect.
-                failure = CapabilityResult(
-                    status=CapabilityStatus.FAILED,
+                # The permit is consumed and the executor was invoked, so the
+                # side effect may already have happened. Settle it as unknown
+                # (never "failed"), audit that, and fail stop: the typed error
+                # ends the goal, so nothing plans a retry of the action.
+                unknown = CapabilityResult(
+                    status=CapabilityStatus.OUTCOME_UNKNOWN,
                     capability_key=request.capability_key,
                     operation=request.operation,
                     data={},
                     reason=(
-                        f"capability executor raised {type(exc).__name__}; "
-                        "the action outcome is unknown"
+                        f"capability executor raised {type(exc).__name__} after "
+                        "invocation; the action outcome is unknown"
                     ),
                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                 )
@@ -510,12 +511,12 @@ class CapabilityRuntime:
                     self._authority.audit_result(
                         session_id=request.session_id,
                         authorized=authorized,
-                        result=failure,
+                        result=unknown,
                     )
                 except AuditError:
-                    LOGGER.exception("Could not audit a failed capability execution")
-                self._record_result(failure)
-                raise
+                    LOGGER.exception("Could not audit an unknown capability outcome")
+                self._record_result(unknown)
+                raise CapabilityOutcomeUnknown(unknown) from exc
         try:
             self._authority.audit_result(
                 session_id=request.session_id,

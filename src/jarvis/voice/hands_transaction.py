@@ -13,7 +13,11 @@ import logging
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from jarvis.capabilities.models import CapabilityResult
+from jarvis.capabilities.models import (
+    CapabilityOutcomeUnknown,
+    CapabilityResult,
+    CapabilityStatus,
+)
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.hands.orchestrator import HandsOrchestrationError
 from jarvis.hands.planner import HandsPlanningError, HandsRouteGroup
@@ -273,23 +277,41 @@ class LeaseAwareHandsPlanner:
         return decision
 
 
+# Results whose executor actually ran (or may have): anything else was refused
+# before invocation and changed nothing.
+_EXECUTED_STATUSES = frozenset(
+    {
+        CapabilityStatus.SUCCEEDED,
+        CapabilityStatus.PARTIAL,
+        CapabilityStatus.FAILED,
+        CapabilityStatus.OUTCOME_UNKNOWN,
+    }
+)
+
+
 class LeaseAwareCapabilityRuntime(CapabilityRuntime):
     """Delegate to the canonical runtime with a last-moment turn lease check.
 
     Atomic execution is intentionally not cancelled once it has started. A new user
     utterance prevents the next action from starting; this avoids half-completed local
-    mutations while still stopping stale multi-step goals promptly.
+    mutations while still stopping stale multi-step goals promptly. An action that
+    already ran keeps its real result even if newer activity arrived meanwhile: its
+    execution history is never rewritten as "superseded". ``ledger`` (optional)
+    collects every result whose executor ran, including unknown outcomes.
     """
 
     def __init__(
         self,
         runtime: CapabilityRuntime,
         is_current: Callable[[], bool],
+        *,
+        ledger: list[CapabilityResult] | None = None,
     ) -> None:
         # Do not call CapabilityRuntime.__init__: this object is a narrow delegating
         # transaction view over the already-configured canonical runtime.
         self._runtime = runtime
         self._is_current = is_current
+        self.executed: list[CapabilityResult] = [] if ledger is None else ledger
 
     @property
     def catalog(self):
@@ -311,8 +333,15 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
 
     def execute_operation(self, **kwargs):
         _require_current(self._is_current, stage="starting a local Hands action")
-        result = self._runtime.execute_operation(
-            **kwargs, execution_current=self._is_current
-        )
-        _require_current(self._is_current, stage="accepting local Hands result")
+        try:
+            result = self._runtime.execute_operation(
+                **kwargs, execution_current=self._is_current
+            )
+        except CapabilityOutcomeUnknown as exc:
+            self.executed.append(exc.result)
+            raise
+        if result.status in _EXECUTED_STATUSES:
+            self.executed.append(result)
+        # Supersession after this point stops the next action (planner and
+        # start checks), never the truth of this one.
         return _normalize_read_observation(result)

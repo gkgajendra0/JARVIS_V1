@@ -38,3 +38,30 @@ def bind_invocation(
         return None
     invocation = VoiceInvocation(conversation, request, handle)
     return invocation if invocation.is_current() else None
+
+
+UNVERIFIED_REQUEST_GUIDANCE = (
+    "Nothing was run. A newer request arrived while an earlier automatic "
+    "follow-up could still be delivered, and the provider gives no way to tell "
+    "them apart, so tool use is paused for the rest of this conversation. Say "
+    "briefly that you could not confirm which request this was and ask the user "
+    "to wake JARVIS again and repeat it."
+)
+
+
+def unbound_invocation_result(conversation: ConversationSession) -> dict[str, object]:
+    """Model-facing result for a tool call that holds no request authority."""
+    if conversation.contested:
+        return {
+            "ok": False,
+            "status": "request_unverified",
+            "execution_outcome": "not_started",
+            "reason": "response ownership could not be verified",
+            "guidance": UNVERIFIED_REQUEST_GUIDANCE,
+        }
+    return {
+        "ok": False,
+        "status": "superseded",
+        "execution_outcome": "not_started",
+        "reason": "unbound or superseded response",
+    }

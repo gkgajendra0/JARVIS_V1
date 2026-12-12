@@ -25,7 +25,11 @@ from jarvis.knowledge.research import (
     ResearchMode,
     ResearchSuperseded,
 )
-from jarvis.voice.request_binding import VoiceInvocation, bind_invocation
+from jarvis.voice.request_binding import (
+    UNVERIFIED_REQUEST_GUIDANCE,
+    VoiceInvocation,
+    bind_invocation,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -532,6 +536,10 @@ class ResearchAgentTools:
         """
         invocation = bind_invocation(context, self._conversation)
         if invocation is None:
+            if self._conversation.contested:
+                raise ToolError(
+                    "unverified research request: " + UNVERIFIED_REQUEST_GUIDANCE
+                )
             raise ToolError("unbound or superseded research response")
         try:
             return await self.research(

@@ -2,9 +2,13 @@
 
 LiveKit creates a fresh speech handle for every provider-initiated generation,
 including the automatic continuation Gemini produces after tool results. That
-handle must inherit the request of the response that issued the tool calls; it
-must never acquire the authority of whatever USER activity is newest when it is
-created. These tests drive the bridge with the installed SDK's own event types.
+handle must never acquire the authority of whatever USER activity is newest
+when it is created. Gemini exposes no causal identifier for continuations, so
+a handle acts only when every outstanding cause belongs to the current
+request; otherwise it is bound without authority until a provider-session
+boundary. There is no expiry and no order-based pairing. These tests drive the
+bridge with the installed SDK's own event types; the production-path versions
+are in test_stability_rc_identity.py.
 """
 
 from __future__ import annotations
@@ -24,11 +28,9 @@ from livekit.plugins import google
 from jarvis.capabilities.discovery import CapabilityResolver
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.config import DEFAULT_GEMINI_REALTIME_MODEL
-from jarvis.conversation import (
-    RESPONSE_CONTINUATION_TTL_SECONDS,
-    ConversationRole,
-    ConversationSession,
-)
+from jarvis.conversation import ConversationRole, ConversationSession
+
+LONG_DELAY_SECONDS = 600.0
 from jarvis.memory.live_context import LiveContext
 from jarvis.voice.hands_goal_tools import HandsGoalAgentTools
 from jarvis.voice.livekit_session import LiveKitConversationBridge
@@ -153,7 +155,8 @@ async def test_old_tool_result_continuation_never_acquires_newer_answered_author
     call_tool(session, old)  # the older call's result is dispatched afterwards
     continuation = generation(session)
     assert authority(conversation, continuation) is None
-    assert conversation.response_request(continuation.id).parent_speech_id == old.id
+    assert conversation.response_request(continuation.id).ambiguous
+    # Ownership of the newer reply was established before the stale result.
     assert authority(conversation, newer) is not None
 
 
@@ -175,24 +178,28 @@ async def test_continuation_indistinguishable_from_newer_reply_fails_closed(
     assert authority(conversation, second) is None
     assert conversation.response_request(first.id).ambiguous
     assert conversation.response_request(second.id).ambiguous
-    # The ambiguity is resolved: the next response is bound normally.
+    # Neither count nor time resolves it: a third response is no safer.
+    clock.now += LONG_DELAY_SECONDS
     after = generation(session)
-    assert authority(conversation, after) is not None
-    del clock
+    assert authority(conversation, after) is None
+    assert conversation.contested
 
 
-async def test_unresolved_ambiguity_expires_and_does_not_deny_indefinitely():
-    session, _bridge, conversation, clock = bridge_for()
+async def test_contest_ends_only_at_a_provider_session_boundary():
+    session, bridge, conversation, clock = bridge_for()
     speak(conversation, "Research overseas jobs")
     old = generation(session)
     call_tool(session, old)
     speak(conversation, "noise")  # false VAD: no reply will ever come
     stale = generation(session)
     assert authority(conversation, stale) is None
-    clock.now += RESPONSE_CONTINUATION_TTL_SECONDS + 0.1
+    clock.now += LONG_DELAY_SECONDS
     speak(conversation, "Open Notepad")
-    fresh = generation(session)
-    assert authority(conversation, fresh) is not None
+    assert authority(conversation, generation(session)) is None
+    epoch = bridge.begin_transport_handoff()
+    bridge.finish_transport_handoff(epoch)
+    assert not conversation.contested
+    assert authority(conversation, generation(session)) is not None
 
 
 async def test_unmapped_tool_call_continuation_has_no_authority():
@@ -357,28 +364,26 @@ async def test_stale_continuation_cannot_consume_the_newer_hands_request():
         orchestrator=orchestrator,
     )
     stale = await tools.use_computer(SimpleNamespace(speech_handle=continuation))
-    assert stale["status"] == "superseded"
+    assert stale["status"] == "request_unverified"
+    assert stale["execution_outcome"] == "not_started"
     assert orchestrator.goals == []
     current = await tools.use_computer(SimpleNamespace(speech_handle=newer))
     assert current["ok"]
     assert orchestrator.goals == ["Open Calculator"]
 
 
-async def test_continuation_expiry_starts_when_results_are_dispatched():
+async def test_outstanding_continuation_never_expires_into_authority():
     session, _bridge, conversation, clock = bridge_for()
     speak(conversation, "Open Notepad")
     first = generation(session)
     call_tool(session, first)
-    # Results wait while other speech plays out: no expiry before dispatch.
-    clock.now += RESPONSE_CONTINUATION_TTL_SECONDS * 2
-    first._mark_done()  # the SDK completes the handle after sending results
+    clock.now += LONG_DELAY_SECONDS  # results wait; nothing newer happened
+    first._mark_done()
     await asyncio.sleep(0)
     follow_up = generation(session)
     assert conversation.response_request(follow_up.id).parent_speech_id == first.id
-    call_tool(session, follow_up)
-    follow_up._mark_done()
-    await asyncio.sleep(0)
-    clock.now += RESPONSE_CONTINUATION_TTL_SECONDS + 0.1  # never continued
-    unrelated = generation(session)
-    assert conversation.response_request(unrelated.id).parent_speech_id is None
-    assert authority(conversation, unrelated) is not None
+    assert authority(conversation, follow_up) is not None
+    call_tool(session, follow_up)  # the provider never continues this one
+    clock.now += LONG_DELAY_SECONDS
+    speak(conversation, "Open Calculator")
+    assert authority(conversation, generation(session)) is None

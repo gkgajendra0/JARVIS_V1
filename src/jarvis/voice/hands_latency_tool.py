@@ -23,7 +23,7 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareCapabilityRuntime,
     LeaseAwareHandsPlanner,
 )
-from jarvis.voice.request_binding import bind_invocation
+from jarvis.voice.request_binding import bind_invocation, unbound_invocation_result
 
 FastHandsMode = Literal[
     "planner",
@@ -79,7 +79,7 @@ class LatencyOptimizedVoiceHandsOrchestrator(VoiceHandsOrchestrator):
 class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
     """Expose one governed Hands tool with an explicit fast/planner mode decision."""
 
-    def _build_orchestrator(self, is_current) -> HandsOrchestrator:
+    def _build_orchestrator(self, is_current, *, ledger=None) -> HandsOrchestrator:
         if self._orchestrator is not None:
             return self._orchestrator
         planner = self._runtime.hands_planner
@@ -88,7 +88,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                 "JARVIS Hands semantic planner is not configured"
             )
         return LatencyOptimizedVoiceHandsOrchestrator(
-            LeaseAwareCapabilityRuntime(self._runtime, is_current),
+            LeaseAwareCapabilityRuntime(self._runtime, is_current, ledger=ledger),
             LeaseAwareHandsPlanner(planner, is_current),
         )
 
@@ -127,7 +127,11 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
 
         Desktop app/window/screen inspection belongs here, not to Pocket3 physical-camera
         vision. If status is ``superseded``, continue with the newer USER request rather
-        than reporting the older goal as a failure. If status is
+        than reporting the older goal as a failure. If ``superseded_by_newer_request`` is
+        true, the action already ran with the reported ``execution_outcome``: do not
+        announce it unless asked and never repeat it. If status is ``outcome_unknown``,
+        the action may or may not have happened: never retry it; tell the user. If status
+        is ``request_unverified``, nothing ran: follow its guidance. If status is
         ``clarification_required``, ask the returned clarification question. For reason
         ``canonical_user_transcript_unavailable``, wait for new USER speech rather than
         retrying the tool automatically. The tool result is authoritative: never claim
@@ -136,7 +140,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         """
         invocation = bind_invocation(context, self._conversation)
         if invocation is None:
-            return self._superseded_result("unbound or superseded response")
+            return unbound_invocation_result(self._conversation)
         try:
             mode = str(operation_hint)
             return _compact_voice_result(

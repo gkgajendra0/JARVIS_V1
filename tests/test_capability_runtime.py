@@ -22,6 +22,7 @@ from jarvis.capabilities.local_reads import (
 from jarvis.capabilities.models import (
     CapabilityDescriptor,
     CapabilityKind,
+    CapabilityOutcomeUnknown,
     CapabilityRequest,
     CapabilityStatus,
 )
@@ -438,12 +439,18 @@ def test_executor_failure_after_authorization_is_audited_not_escaped(
         raise OSError("native call failed after the permit was consumed")
 
     executor.execute = broken
-    with pytest.raises(OSError, match="native call failed"):
+    with pytest.raises(CapabilityOutcomeUnknown) as raised:
         runtime.execute_operation(
             session_id="session-1",
             operation="read_file",
             parameters={"root": "project", "path": "note.txt"},
         )
     # The exception still stops the goal (no retry of an unknown side effect),
-    # but the consumed permit's outcome is audited.
-    assert authority.events == ["authorize:read_file", "consume", "audit:failed"]
+    # and the consumed permit's outcome is audited as unknown, not failed.
+    assert isinstance(raised.value.__cause__, OSError)
+    assert raised.value.result.status is CapabilityStatus.OUTCOME_UNKNOWN
+    assert authority.events == [
+        "authorize:read_file",
+        "consume",
+        "audit:outcome_unknown",
+    ]
