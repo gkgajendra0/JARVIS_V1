@@ -487,6 +487,10 @@ class MediaDevicesAudioOutput(io.AudioOutput):
 class MediaDevicesConversationRuntime(LocalAudioRuntime):
     """Local wake/conversation runtime using LiveKit MediaDevices end to end."""
 
+    def __init__(self, *args, direct_output_comparison=False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._direct_output_comparison = direct_output_comparison
+
     @staticmethod
     def _require_48k_output(output_device: int | None) -> None:
         import sounddevice as sd
@@ -549,12 +553,26 @@ class MediaDevicesConversationRuntime(LocalAudioRuntime):
             num_channels=DEVICE_CHANNELS,
             frame_size_ms=10,
         )
-        output = MediaDevicesAudioOutput(
-            self._media_devices,
-            output_device=output_device,
-        )
-        await output.start()
-        self.output = output  # type: ignore[assignment]
+        if self._direct_output_comparison:
+            from jarvis.voice.daily_driver_direct_audio import DailyDriverDirectOutput
+
+            apm = getattr(self._media_devices, "_apm", None)
+            delay = getattr(self._media_devices, "_delay_estimator", None)
+            if apm is None or delay is None:
+                raise RuntimeError("Direct audio comparison requires shared AEC and delay state")
+            direct = DailyDriverDirectOutput(
+                output_device=output_device, apm=apm, delay_estimator=delay
+            )
+            direct.start()
+            self.output = direct
+            LOGGER.warning("Opt-in daily-driver direct audio comparison active")
+        else:
+            output = MediaDevicesAudioOutput(
+                self._media_devices,
+                output_device=output_device,
+            )
+            await output.start()
+            self.output = output  # type: ignore[assignment]
 
         self.detector.enable()
         self._router_task = asyncio.create_task(
