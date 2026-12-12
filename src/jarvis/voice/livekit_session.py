@@ -266,9 +266,14 @@ class LiveKitConversationBridge:
         self._close_observers: list[ConversationCloseObserver] = []
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("conversation_item_added", self._on_conversation_item_added)
+        session.on("speech_created", self._on_speech_created)
         session.on("error", self._on_error)
         session.on("close", self._on_close)
         _note_instructions_sent(session)
+
+    def _on_speech_created(self, event) -> None:
+        if not self._transport_paused and event.source == "generate_reply":
+            self.conversation.bind_response_request(event.speech_handle.id)
 
     def project_accepted_context(self):
         from livekit.agents import ChatContext
@@ -300,6 +305,7 @@ class LiveKitConversationBridge:
         if self.conversation.status is not ConversationStatus.ACTIVE:
             raise RuntimeError("Canonical conversation is no longer active")
         self.transport_epoch += 1
+        self.conversation.invalidate_response_requests()
         self._transport_paused = True
         return self.transport_epoch
 

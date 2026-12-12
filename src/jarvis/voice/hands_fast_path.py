@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -118,6 +119,62 @@ def canonicalize_fast_parameters(
     return canonical
 
 
+# Exact whole-goal admission for common one-action requests. Unsupported
+# language/phrasing, additional clauses and complex targets use the full planner.
+_SIMPLE_GOALS = {
+    "system_status": {"system status", "show system status"},
+    "list_processes": {"list processes", "show running processes"},
+    "get_master_volume": {"what is my volume", "what is the volume", "get volume"},
+    "mute_master_volume": {"mute volume", "mute my volume", "mute the volume", "mute"},
+    "unmute_master_volume": {"unmute volume", "unmute my volume", "unmute"},
+    "get_current_media": {"what is playing", "what is currently playing"},
+    "play_media": {"play music", "resume music", "resume playback"},
+    "pause_media": {"pause music", "pause playback"},
+    "toggle_media_playback": {"toggle playback"},
+    "next_media": {"next song", "next track"},
+    "previous_media": {"previous song", "previous track"},
+    "stop_media": {"stop music", "stop playback"},
+    "get_clipboard_text": {"read clipboard", "what is on my clipboard"},
+    "clear_clipboard": {"clear clipboard", "clear my clipboard"},
+    "list_windows": {"list windows", "show open windows"},
+    "list_displays": {"list displays", "list monitors"},
+    "get_display_brightness": {"get brightness", "what is the brightness"},
+    "list_bluetooth_devices": {"list bluetooth devices"},
+    "list_installed_software": {"list installed software", "list installed apps"},
+}
+
+
+def _whole_goal_matches(operation: str, goal: str, parameters: dict[str, Any]) -> bool:
+    text = " ".join(goal.casefold().strip().split()).rstrip(".!?।")
+    text = re.sub(r"^(?:jarvis[, ]+)?(?:please )?", "", text).removesuffix(" please")
+    if operation in {"set_master_volume", "set_display_brightness"}:
+        target = (
+            r"(?:master |system )?volume"
+            if operation == "set_master_volume"
+            else r"(?:display |screen |monitor )?brightness"
+        )
+        match = re.fullmatch(
+            rf"set (?:my |the )?{target} (?:to )?(\d+(?:\.\d+)?)\s*(?:%|percent)?",
+            text,
+        )
+        return (
+            match is not None
+            and not parameters.get("display")
+            and float(match.group(1)) == parameters.get("percent")
+        )
+    if operation in {"open_app", "close_app"}:
+        app = str(parameters.get("app") or "").casefold()
+        if not app or re.search(r"\b(?:and|then|or|after|before)\b|[,;]", app):
+            return False
+        verb = "open" if operation == "open_app" else "close"
+        return text == f"{verb} {app}"
+    if operation == "open_chrome_tab":
+        from jarvis.capabilities.browser_chrome_tab import is_chrome_tab_goal
+
+        return not parameters and is_chrome_tab_goal(goal)
+    return text in _SIMPLE_GOALS.get(operation, set()) and not any(parameters.values())
+
+
 async def execute_fast_hint(
     orchestrator: VoiceHandsOrchestrator,
     *,
@@ -142,6 +199,10 @@ async def execute_fast_hint(
         parameter_model = parameter_model_for(operation)
         canonical_parameters = canonicalize_fast_parameters(operation, parameters)
         typed = parameter_model.model_validate(canonical_parameters)
+        if not _whole_goal_matches(
+            operation, latest, typed.model_dump(exclude_none=True)
+        ):
+            return None
         action = PlannedAction(
             operation=operation,
             parameters=typed.model_dump(exclude_none=True),

@@ -86,6 +86,16 @@ class ConversationTurn:
         object.__setattr__(self, "external_item_id", external_item_id)
 
 
+@dataclass(frozen=True, slots=True)
+class ResponseRequest:
+    """Request identity captured when a local response handle is created."""
+
+    speech_id: str
+    activity_epoch: int
+    baseline_generation: int
+    accepted_generation: int | None
+
+
 class ConversationSession:
     """Own accepted turns and the product-level conversation lifecycle."""
 
@@ -100,6 +110,8 @@ class ConversationSession:
         self._turns: list[ConversationTurn] = []
         self._user_activity_epoch = 0
         self._user_utterance_generation = 0
+        self._response_requests: dict[str, ResponseRequest] = {}
+        self._response_requests_enabled = True
 
     @property
     def session_id(self) -> str:
@@ -124,6 +136,61 @@ class ConversationSession:
         """Newest canonical accepted USER-turn generation."""
 
         return self._user_utterance_generation
+
+    def bind_response_request(self, speech_id: str) -> None:
+        """Bind once, before dispatch; never infer identity in a tool handler."""
+        if (
+            self._status is not ConversationStatus.ACTIVE
+            or not self._response_requests_enabled
+            or not speech_id
+            or speech_id in self._response_requests
+        ):
+            return
+        latest = next(
+            (turn for turn in reversed(self._turns) if turn.role is ConversationRole.USER),
+            None,
+        )
+        accepted = (
+            latest.user_utterance_generation
+            if latest is not None
+            and (latest.user_activity_epoch or 0) == self._user_activity_epoch
+            else None
+        )
+        if accepted is None and self._user_activity_epoch == 0:
+            return
+        self._response_requests[speech_id] = ResponseRequest(
+            speech_id,
+            self._user_activity_epoch,
+            self._user_utterance_generation,
+            accepted,
+        )
+        if len(self._response_requests) > 256:
+            self._response_requests.pop(next(iter(self._response_requests)))
+
+    def response_request(self, speech_id: str) -> ResponseRequest | None:
+        return self._response_requests.get(speech_id)
+
+    def response_request_current(self, request: ResponseRequest) -> bool:
+        if (
+            self._status is not ConversationStatus.ACTIVE
+            or not self._response_requests_enabled
+            or self._response_requests.get(request.speech_id) is not request
+            or self._user_activity_epoch != request.activity_epoch
+        ):
+            return False
+        if request.accepted_generation is not None:
+            return self._user_utterance_generation == request.accepted_generation
+        # A response that precedes transcription may admit only the first
+        # canonical utterance of that exact activity, never a second transcript.
+        return self._user_utterance_generation in {
+            request.baseline_generation,
+            request.baseline_generation + 1,
+        }
+
+    def invalidate_response_requests(self, *, suspend: bool = False) -> None:
+        self._response_requests.clear()
+        if suspend:
+            self._response_requests_enabled = False
 
     def begin_user_activity(self) -> int:
         """Advance local user activity without creating canonical conversation truth."""

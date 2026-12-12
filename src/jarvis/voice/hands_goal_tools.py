@@ -28,6 +28,7 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareCapabilityRuntime,
     LeaseAwareHandsPlanner,
 )
+from jarvis.voice.request_binding import VoiceInvocation, bind_invocation
 
 LOGGER = logging.getLogger(__name__)
 
@@ -156,13 +157,22 @@ class HandsGoalAgentTools:
             None,
         )
 
-    async def _claim_current_user_turn(self) -> tuple[ConversationTurn, int]:
+    async def _claim_current_user_turn(
+        self, invocation: VoiceInvocation | None = None
+    ) -> tuple[ConversationTurn, int]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._transcript_wait_seconds
-        activity_epoch = self._conversation.user_activity_epoch
+        activity_epoch = (
+            invocation.activity_epoch
+            if invocation is not None
+            else self._conversation.user_activity_epoch
+        )
 
         while True:
-            if self._conversation.user_activity_epoch != activity_epoch:
+            if (
+                self._conversation.user_activity_epoch != activity_epoch
+                or (invocation is not None and not invocation.is_current())
+            ):
                 raise HandsGoalSuperseded(
                     "Hands tool call was superseded before its canonical transcript arrived"
                 )
@@ -234,10 +244,11 @@ class HandsGoalAgentTools:
         *,
         operation_hint: str = "",
         parameters_json: str = "{}",
+        invocation: VoiceInvocation | None = None,
     ) -> dict[str, object]:
         total_started = time.perf_counter()
         try:
-            turn, generation = await self._claim_current_user_turn()
+            turn, generation = await self._claim_current_user_turn(invocation)
         except _HandsTranscriptUnavailable:
             LOGGER.info(
                 "Hands awaiting a repeated USER instruction after transcript timeout"
@@ -258,6 +269,7 @@ class HandsGoalAgentTools:
             if (
                 self._conversation.status is not ConversationStatus.ACTIVE
                 or self._conversation.user_utterance_generation != generation
+                or (invocation is not None and not invocation.is_current())
             ):
                 return False
             return self._conversation.user_activity_epoch == activity_epoch
@@ -281,6 +293,14 @@ class HandsGoalAgentTools:
             orchestrator = self._build_orchestrator(is_current)
             recent_user_turns = self._recent_user_turns(turn)
             if is_chrome_tab_goal(turn.text):
+                chrome = self._runtime.catalog.by_key("browser:chrome_tab")
+                if chrome is None or not chrome.execution_enabled:
+                    return {
+                        "ok": False,
+                        "status": "unavailable",
+                        "reason": "Native Chrome tab execution is not qualified",
+                        "canonical_user_turn_id": turn.turn_id,
+                    }
                 operation_hint = "open_chrome_tab"
                 parameters_json = "{}"
 
@@ -388,7 +408,7 @@ class HandsGoalAgentTools:
         Never split a multi-step goal into repeated calls for the same USER utterance.
 
         A realtime provider may call this before its final transcript is emitted. JARVIS
-        binds the call to the current local USER activity epoch, waits for the canonical
+        binds the call to its originating response's USER activity epoch, waits for the canonical
         accepted USER turn for that activity, and then leases execution to that canonical
         turn. Raw VAD activity never becomes command identity. A newer USER activity or
         canonical USER turn supersedes stale planning before another action may start. An
@@ -402,12 +422,15 @@ class HandsGoalAgentTools:
         Otherwise treat the tool result as authoritative and never claim success for denied,
         failed, unavailable, or unverified work.
         """
-        del context
+        invocation = bind_invocation(context, self._conversation)
+        if invocation is None:
+            return self._superseded_result("unbound or superseded response")
         try:
             return _compact_voice_result(
                 await self.execute_goal(
                     operation_hint=operation_hint,
                     parameters_json=parameters_json,
+                    invocation=invocation,
                 )
             )
         except (

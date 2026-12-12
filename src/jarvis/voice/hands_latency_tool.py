@@ -23,6 +23,7 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareCapabilityRuntime,
     LeaseAwareHandsPlanner,
 )
+from jarvis.voice.request_binding import bind_invocation
 
 FastHandsMode = Literal[
     "planner",
@@ -133,13 +134,16 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         success for denied, failed,
         unavailable or unverified work.
         """
-        del context
+        invocation = bind_invocation(context, self._conversation)
+        if invocation is None:
+            return self._superseded_result("unbound or superseded response")
         try:
             mode = str(operation_hint)
             return _compact_voice_result(
                 await self.execute_goal(
                     operation_hint="" if mode == "planner" else mode,
                     parameters_json=parameters_json,
+                    invocation=invocation,
                 )
             )
         except (

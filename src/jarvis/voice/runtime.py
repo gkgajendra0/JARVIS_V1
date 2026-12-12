@@ -1189,6 +1189,7 @@ class VoiceRuntimeController:
                 return False
             exit_in_progress = True
             self._standby_requested = True
+            bridge.conversation.invalidate_response_requests(suspend=True)
             self._cancel_timeout()
             LOGGER.info(
                 "Semantic voice-session standby accepted; realtime JARVIS will "

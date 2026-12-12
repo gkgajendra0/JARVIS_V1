@@ -25,6 +25,8 @@ from jarvis.knowledge.research import (
     ResearchMode,
 )
 
+from jarvis.voice.request_binding import VoiceInvocation, bind_invocation
+
 LOGGER = logging.getLogger(__name__)
 
 # The active brain still owns semantic research planning, but a model tool-selection
@@ -134,6 +136,26 @@ _CANCEL_MARKERS = (
 )
 
 
+# Restricted or negated disclosure is not delegated to a free-text parser.
+_DISCLOSURE_RESTRICTIONS = (
+    "don't share",
+    "do not share",
+    "don't disclose",
+    "do not disclose",
+    "don't include",
+    "do not include",
+    "don't send",
+    "do not send",
+    "keep private",
+    "keep confidential",
+    "not for search",
+    "private",
+    "confidential",
+    "share mat karo",
+    "include mat karo",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _PendingResearch:
     origin_turn_id: str
@@ -212,15 +234,22 @@ class ResearchAgentTools:
             )
         return turn
 
-    async def _current_user_turn(self) -> ConversationTurn:
-        """Wait for the accepted current activity rather than a previous request."""
-        epoch = self._conversation.user_activity_epoch
+    async def _current_user_turn(
+        self, invocation: VoiceInvocation | None = None
+    ) -> ConversationTurn:
+        """Wait only for the canonical activity bound to this response."""
+        epoch = (
+            invocation.activity_epoch
+            if invocation is not None
+            else self._conversation.user_activity_epoch
+        )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 4.0
         while True:
             if (
                 self._conversation.status is not ConversationStatus.ACTIVE
                 or self._conversation.user_activity_epoch != epoch
+                or (invocation is not None and not invocation.is_current())
             ):
                 raise ResearchToolGroundingError("web research request superseded")
             try:
@@ -262,13 +291,24 @@ class ResearchAgentTools:
             or answer.turn_id != turn.turn_id
         ):
             return False
-        # Keep the original query; permit only added words grounded in the reply.
+        # Word occurrence does not prove semantic relevance or permission to
+        # disclose. For arbitrary model-authored questions, require the owner
+        # to explicitly confirm the complete refined query, not an inferred
+        # free-text answer. A rejected continuation is consumed, never retried.
         base = _marker_text(pending.base_query)
         normalized = _marker_text(query)
-        if not base or not normalized.startswith(base + " "):
+        if (
+            not base
+            or not normalized.startswith(base + " ")
+            or _contains_marker(turn.text, _DISCLOSURE_RESTRICTIONS)
+        ):
             return False
-        added = normalized[len(base) + 1 :].split()
-        return bool(added) and set(added) <= set(_marker_text(turn.text).split())
+        return _marker_text(turn.text) in {
+            f"search for {normalized}",
+            f"search {normalized}",
+            f"research {normalized}",
+            f"look up {normalized}",
+        }
 
     async def research(
         self,
@@ -277,8 +317,9 @@ class ResearchAgentTools:
         mode: str = "current",
         clarification_question: str = "",
         continue_clarification: bool = False,
+        invocation: VoiceInvocation | None = None,
     ) -> dict[str, object]:
-        turn = await self._current_user_turn()
+        turn = await self._current_user_turn(invocation)
         resolved_mode = ResearchMode.parse(mode)
         if not isinstance(query, str):
             raise TypeError("research query must be a string")
@@ -295,7 +336,10 @@ class ResearchAgentTools:
             ("don't search", "do not search", "don't research", "do not research",
              "search mat karo", "research mat karo"),
         )
-        warrant_reason = None if cancelled else _research_warrant_reason(turn.text)
+        restricted = _contains_marker(turn.text, _DISCLOSURE_RESTRICTIONS)
+        warrant_reason = (
+            None if cancelled or restricted else _research_warrant_reason(turn.text)
+        )
         question = clarification_question.strip()
         if question:
             if (
@@ -328,6 +372,8 @@ class ResearchAgentTools:
             warrant_reason = (
                 "adjacent_research_clarification"
                 if self._consume_clarification(turn, query, resolved_mode)
+                and not cancelled
+                and not restricted
                 else None
             )
         else:
@@ -357,6 +403,8 @@ class ResearchAgentTools:
             }
 
         epoch = self._conversation.user_activity_epoch
+        if invocation is not None and not invocation.is_current():
+            raise ResearchToolGroundingError("web research request superseded")
         task = asyncio.create_task(self._service.research(query, mode=resolved_mode))
         try:
             while True:
@@ -364,6 +412,7 @@ class ResearchAgentTools:
                     self._conversation.status is not ConversationStatus.ACTIVE
                     or self._conversation.user_activity_epoch != epoch
                     or self._latest_user_turn().turn_id != turn.turn_id
+                    or (invocation is not None and not invocation.is_current())
                 ):
                     raise ResearchToolGroundingError("web research result superseded")
                 if task.done():
@@ -421,11 +470,12 @@ class ResearchAgentTools:
         For an explicit research request missing an essential detail, register one
         clarification before speaking: supply the initial search query and a concise
         clarification_question ending in a question mark. This makes no web request.
-        Ask exactly the returned question. If the next USER turn directly answers it,
-        call with continue_clarification=true, the same mode, and the original query
-        followed only by relevant terms actually stated in that answer. Do not
-        continue after cancellation, an unrelated turn or an interrupted question.
-        If continuation is rejected, obtain fresh explicit search authorization.
+        Ask exactly the returned question. A clarification answer alone does not
+        authorize inferred external disclosure. Continue only if the next USER turn
+        explicitly requests the complete refined query, e.g. "search for overseas
+        jobs Snowflake", with continue_clarification=true and the same mode.
+        Do not continue after cancellation, an unrelated or restricted reply, or an
+        interrupted question. Otherwise obtain fresh explicit search authorization.
         Prefer immediate broad research if the missing detail is not essential.
 
         Ordinary stable definitions and explanations should be answered directly. If
@@ -436,13 +486,16 @@ class ResearchAgentTools:
         For other `ok=false` results, say fresh verification was insufficient
         or unavailable. Never invent sources beyond the tool result.
         """
-        del context
+        invocation = bind_invocation(context, self._conversation)
+        if invocation is None:
+            raise ToolError("unbound or superseded research response")
         try:
             return await self.research(
                 query,
                 mode=mode,
                 clarification_question=clarification_question,
                 continue_clarification=continue_clarification,
+                invocation=invocation,
             )
         except (ResearchToolGroundingError, TypeError, ValueError) as exc:
             raise ToolError(str(exc)) from exc

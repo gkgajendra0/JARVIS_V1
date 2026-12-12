@@ -541,3 +541,32 @@ def test_transcript_visibility_logs_canonical_words_and_masks_credentials(
         assert f"session_id={bridge.conversation.session_id}" in caplog.text
     assert bridge.conversation.turns[0].text == "I own a City"
     assert bridge.conversation.turns[-1].text == "Here is " + key
+
+def test_speech_created_binds_before_a_later_user_activity() -> None:
+    from types import SimpleNamespace
+
+    from jarvis.voice.request_binding import bind_invocation
+
+    livekit, bridge = active_bridge()
+    conversation = bridge.conversation
+    conversation.begin_user_activity()
+    first = conversation.accept_turn(ConversationRole.USER, "Set volume to 30")
+    old = SimpleNamespace(id="old-response", interrupted=False)
+    livekit.emit(
+        "speech_created", SimpleNamespace(source="generate_reply", speech_handle=old)
+    )
+    invocation = bind_invocation(SimpleNamespace(speech_handle=old), conversation)
+    assert invocation is not None
+    assert invocation.request.accepted_generation == first.user_utterance_generation
+
+    conversation.begin_user_activity()
+    conversation.accept_turn(ConversationRole.USER, "Set brightness to 30")
+    assert not invocation.is_current()
+    assert bind_invocation(SimpleNamespace(speech_handle=old), conversation) is None
+    new = SimpleNamespace(id="new-response", interrupted=False)
+    livekit.emit(
+        "speech_created", SimpleNamespace(source="generate_reply", speech_handle=new)
+    )
+    assert bind_invocation(SimpleNamespace(speech_handle=new), conversation) is not None
+    conversation.invalidate_response_requests(suspend=True)
+    assert bind_invocation(SimpleNamespace(speech_handle=new), conversation) is None
