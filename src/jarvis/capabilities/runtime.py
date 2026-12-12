@@ -129,6 +129,17 @@ class CapabilityRuntime:
             raise TypeError("close_callbacks must contain callable values")
         self._catalog: CapabilityCatalog | None = None
 
+    def prewarm_authority(self) -> None:
+        """Prepare the canonical broker without authorizing any action."""
+        if not isinstance(self._authority, CapabilityAuthorityBroker):
+            return
+        started = time.monotonic()
+        self._authority.prewarm()
+        LOGGER.info(
+            "Capability authority prewarm | elapsed_ms=%.1f",
+            (time.monotonic() - started) * 1000.0,
+        )
+
     def authorize_personal_context(
         self,
         *,
@@ -453,6 +464,7 @@ class CapabilityRuntime:
                 started,
                 "operation is not registered for this capability",
             )
+        prepare_started = time.monotonic()
         try:
             prepared = executor.prepare(request)
         except (ValueError, TypeError) as exc:
@@ -466,9 +478,14 @@ class CapabilityRuntime:
             return self._failure(
                 request, CapabilityStatus.DENIED, started, "voice request superseded"
             )
+        prepare_ms = (time.monotonic() - prepare_started) * 1000.0
+        authorize_started = time.monotonic()
         try:
             authorized = self._authority.authorize(prepared)
+            authorize_ms = (time.monotonic() - authorize_started) * 1000.0
+            consume_started = time.monotonic()
             self._authority.consume(authorized)
+            consume_ms = (time.monotonic() - consume_started) * 1000.0
         except CapabilityAuthorizationError as exc:
             return self._failure(
                 request,
@@ -476,6 +493,7 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
+        execute_started = time.monotonic()
         # Owner verification can block. Recheck voice identity after consuming
         # the one-use permit and audit a denied result rather than starting a
         # stale mutation. Once the executor begins it owns atomic completion.
@@ -517,6 +535,8 @@ class CapabilityRuntime:
                     LOGGER.exception("Could not audit an unknown capability outcome")
                 self._record_result(unknown)
                 raise CapabilityOutcomeUnknown(unknown) from exc
+        execute_ms = (time.monotonic() - execute_started) * 1000.0
+        audit_started = time.monotonic()
         try:
             self._authority.audit_result(
                 session_id=request.session_id,
@@ -534,6 +554,18 @@ class CapabilityRuntime:
                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                 )
             )
+        audit_ms = (time.monotonic() - audit_started) * 1000.0
+        LOGGER.info(
+            "Capability stages | operation=%s | prepare_ms=%.1f | authorize_ms=%.1f | "
+            "consume_ms=%.1f | execute_ms=%.1f | audit_ms=%.1f | total_ms=%.1f",
+            request.operation,
+            prepare_ms,
+            authorize_ms,
+            consume_ms,
+            execute_ms,
+            audit_ms,
+            (time.monotonic() - started) * 1000.0,
+        )
         return self._record_result(result)
 
     def _record_result(self, result: CapabilityResult) -> CapabilityResult:
