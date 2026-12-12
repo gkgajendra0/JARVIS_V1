@@ -306,6 +306,9 @@ class LiveKitConversationBridge:
             raise RuntimeError("Canonical conversation is no longer active")
         self.transport_epoch += 1
         self.conversation.invalidate_response_requests()
+        recovery = getattr(self, "silent_audio_recovery", None)
+        if recovery is not None:
+            recovery.invalidate()
         self._transport_paused = True
         return self.transport_epoch
 

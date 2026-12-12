@@ -1,17 +1,17 @@
-"""Recover assistant turns whose realtime transcript exists but PCM is silent."""
+"""Recover silent realtime replies only under their originating response lease."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 from jarvis.config import JarvisConfig
-from jarvis.conversation import ConversationRole, ConversationTurn
-from jarvis.voice.media_devices_audio import (
-    MediaDevicesAudioOutput,
-    PlaybackQualitySnapshot,
-)
+from jarvis.conversation import ConversationRole, ConversationSession, ConversationTurn
+from jarvis.voice.media_devices_audio import PlaybackQualitySnapshot
+from jarvis.voice.request_binding import VoiceInvocation
 from jarvis.voice.scripted_speech import ScriptedSpeech, build_scripted_speech
 from jarvis.voice.voice_output_safety import (
     non_user_facing_reason,
@@ -24,14 +24,11 @@ _SILENT_RMS_DBFS = -55.0
 _SILENT_PEAK_ABS = 512
 _QUALITY_WAIT_SECONDS = 10.0
 _QUALITY_POLL_SECONDS = 0.02
-# An assistant turn is committed after its playout; if no playback segment has
-# started by then (plus this grace), Gemini produced no PCM at all.
 _NO_AUDIO_GRACE_SECONDS = 1.5
 
 
 def needs_scripted_recovery(quality: PlaybackQualitySnapshot) -> bool:
     """Return True only for objectively near-silent completed assistant audio."""
-
     return (
         not quality.interrupted
         and quality.rms_dbfs <= _SILENT_RMS_DBFS
@@ -39,215 +36,241 @@ def needs_scripted_recovery(quality: PlaybackQualitySnapshot) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _RecoveryLease:
+    invocation: VoiceInvocation
+    output: Any
+    renderer_generation: int
+    baseline_sequence: int
+    scheduled: bool = False
+
+
+class _LeasedOutput:
+    """Delegate SDK output events, but never admit PCM from an expired producer."""
+
+    def __init__(self, output, current: Callable[[], bool]) -> None:
+        self.output = output
+        self.current = current
+        self.submitted = False
+
+    def __getattr__(self, name):
+        return getattr(self.output, name)
+
+    async def capture_frame(self, frame) -> None:
+        if not self.current():
+            raise asyncio.CancelledError
+        self.submitted = True
+        # The renderer repeats this check after its capture lock / backpressure
+        # wait, before each native submission. A wrapper-only check is not enough.
+        await self.output.capture_frame(frame, lease_current=self.current)
+        if not self.current():
+            raise asyncio.CancelledError
+
+    def flush(self) -> None:
+        if not self.current():
+            raise asyncio.CancelledError
+        self.output.flush()
+
+
 class SilentRealtimeAudioRecovery:
-    """Replay assistant text through deterministic TTS when realtime PCM is silent."""
+    """Replay only a uniquely correlated, still-current assistant reply."""
 
     def __init__(
         self,
         config: JarvisConfig,
         *,
-        output_getter: Callable[[], MediaDevicesAudioOutput | None],
-        speech_factory: Callable[
-            [JarvisConfig], ScriptedSpeech
-        ] = build_scripted_speech,
+        conversation: ConversationSession,
+        output_getter: Callable[[], Any],
+        speech_factory: Callable[[JarvisConfig], ScriptedSpeech] = build_scripted_speech,
     ) -> None:
         self._config = config
+        self._conversation = conversation
         self._output_getter = output_getter
         self._speech_factory = speech_factory
-        output = output_getter()
-        initial = output.last_completed_quality if output is not None else None
-        self._last_consumed_sequence = initial.sequence if initial is not None else 0
-        self._last_started_seen = (
-            getattr(output, "started_segment_sequence", 0) if output is not None else 0
-        )
-        # Opt-in recovery for turns with NO playback (transcript only). Bound by
-        # project voice memory, whose response gate must approve the replay.
+        self._lease: _RecoveryLease | None = None
+        self._active_replay: tuple[_RecoveryLease, _LeasedOutput] | None = None
         self._allow_unplayed = None
         self._replayed = None
-        self._fallback = None
         self._tasks: set[asyncio.Task[None]] = set()
-        self._lock = asyncio.Lock()
         self._closed = False
 
-    def bind_unplayed_turn_policy(self, *, allow, replayed=None, fallback=None) -> None:
-        """Replay an assistant turn that produced no audio at all, once.
-
-        ``allow(turn)`` is the response gate: a turn it withheld is never
-        replayed. ``replayed(turn)`` runs after an audible replay (e.g. to save
-        it). ``fallback(text)`` speaks another way when scripted TTS fails.
-        """
+    def bind_unplayed_turn_policy(self, *, allow, replayed=None) -> None:
+        """Preserve the project response gate; no unleased realtime fallback."""
         self._allow_unplayed = allow
         self._replayed = replayed
-        self._fallback = fallback
+
+    def invalidate(self) -> None:
+        self._lease = None
+        active, self._active_replay = self._active_replay, None
+        if active is not None:
+            lease, proxy = active
+            if (
+                proxy.submitted
+                and self._output_getter() is lease.output
+                and lease.output.playback_generation == lease.renderer_generation
+            ):
+                try:
+                    lease.output.clear_buffer()
+                except Exception:
+                    LOGGER.exception("Could not clear invalidated scripted recovery audio")
+        for task in tuple(self._tasks):
+            task.cancel()
+
+    def close(self) -> None:
+        self._closed = True
+        self.invalidate()
+
+    def observe_user_state(self, event) -> None:
+        if event.new_state == "speaking":
+            self.invalidate()
+
+    def observe_speech(self, event) -> None:
+        # A new response or system speech invalidates old recovery even when
+        # there was no new owner utterance. Bind before any PCM is rendered.
+        self.invalidate()
+        if self._closed or event.source != "generate_reply":
+            return
+        handle = event.speech_handle
+        request = self._conversation.response_request(handle.id)
+        output = self._output_getter()
+        if request is None or output is None:
+            return
+        invocation = VoiceInvocation(self._conversation, request, handle)
+        if not invocation.is_current():
+            return
+        started = getattr(output, "started_segment_sequence", None)
+        generation = getattr(output, "playback_generation", None)
+        quality = output.last_completed_quality
+        completed = quality.sequence if quality is not None else 0
+        if (
+            not isinstance(started, int)
+            or not isinstance(generation, int)
+            or started != completed
+        ):
+            # Another segment is pending or the renderer cannot expose an exact
+            # boundary. Do not attribute its eventual quality to this response.
+            return
+        self._lease = _RecoveryLease(invocation, output, generation, started)
+
+    def _current(self, lease: _RecoveryLease) -> bool:
+        return (
+            not self._closed
+            and self._lease is lease
+            and lease.invocation.is_current()
+            and self._output_getter() is lease.output
+            and lease.output.playback_generation == lease.renderer_generation
+        )
 
     def observe_turn(self, turn: ConversationTurn) -> None:
-        if self._closed or turn.role is not ConversationRole.ASSISTANT:
+        lease = self._lease
+        if lease is None:
+            return
+        if turn.role is ConversationRole.USER:
+            # The first final transcript of the bound activity may legitimately
+            # arrive after speech_created; only a different request revokes it.
+            if not self._current(lease):
+                self.invalidate()
+            return
+        if lease.scheduled or not self._current(lease):
+            return
+        handle = lease.invocation.speech_handle
+        if not turn.external_item_id or not any(
+            item.id == turn.external_item_id for item in handle.chat_items
+        ):
+            return
+        lease.scheduled = True
+        if turn.interrupted:
             return
         task = asyncio.create_task(
-            self._recover_turn(turn),
+            self._recover_turn(turn, lease),
             name=f"jarvis-silent-audio-recovery-{turn.turn_id[:8]}",
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def close(self) -> None:
-        self._closed = True
-        for task in tuple(self._tasks):
-            task.cancel()
-
-    async def _wait_for_next_quality(self) -> PlaybackQualitySnapshot | None:
-        deadline = asyncio.get_running_loop().time() + _QUALITY_WAIT_SECONDS
-        while not self._closed:
-            output = self._output_getter()
-            quality = output.last_completed_quality if output is not None else None
-            if quality is not None and quality.sequence > self._last_consumed_sequence:
-                return quality
-            if asyncio.get_running_loop().time() >= deadline:
-                return None
+    async def _quality_for_lease(
+        self, lease: _RecoveryLease
+    ) -> tuple[PlaybackQualitySnapshot | None, bool]:
+        """Return exact segment evidence, or an explicitly unplayed response."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _QUALITY_WAIT_SECONDS
+        no_audio_deadline = loop.time() + _NO_AUDIO_GRACE_SECONDS
+        expected = lease.baseline_sequence + 1
+        while self._current(lease):
+            started = lease.output.started_segment_sequence
+            quality = lease.output.last_completed_quality
+            if started > expected:
+                return None, False
+            if started == expected and quality is not None:
+                if quality.sequence == expected:
+                    return quality, False
+                if quality.sequence > expected:
+                    return None, False
+            if started == lease.baseline_sequence and loop.time() >= no_audio_deadline:
+                return None, True
+            if loop.time() >= deadline:
+                return None, False
             await asyncio.sleep(_QUALITY_POLL_SECONDS)
-        return None
+        return None, False
 
-    async def _segment_started(self) -> bool | None:
-        """True if a playback segment started since the previous turn, False if
-        none did within the grace period, None if the output cannot tell."""
-        deadline = asyncio.get_running_loop().time() + _NO_AUDIO_GRACE_SECONDS
-        while not self._closed:
-            output = self._output_getter()
-            started = getattr(output, "started_segment_sequence", None)
-            if not isinstance(started, int):
-                return None
-            if started > self._last_started_seen:
-                self._last_started_seen = started
-                return True
-            if asyncio.get_running_loop().time() >= deadline:
-                return False
-            await asyncio.sleep(_QUALITY_POLL_SECONDS)
-        return None
+    async def _recover_turn(
+        self, turn: ConversationTurn, lease: _RecoveryLease
+    ) -> None:
+        quality, unplayed = await self._quality_for_lease(lease)
+        if not self._current(lease):
+            return
+        if unplayed:
+            if self._allow_unplayed is None:
+                return
+            try:
+                if self._allow_unplayed(turn) is not True:
+                    return
+            except Exception:
+                LOGGER.exception("Unplayed-turn gate check failed")
+                return
+        elif quality is None or not needs_scripted_recovery(quality):
+            return
 
-    async def _replay_unplayed(self, turn: ConversationTurn) -> None:
-        # Scripted TTS speaks only the reply, never the model's narration.
         text = strip_self_narration(turn.text).strip()
-        output = self._output_getter()
-        if not text or output is None:
+        if not text or non_user_facing_reason(text) is not None:
             return
-        unsafe = non_user_facing_reason(text)
-        if unsafe is not None:
-            # A transcript alone is no evidence it is a reply (e.g. an echoed
-            # instruction or a reasoning trace): never spoken.
-            LOGGER.warning(
-                "Unplayed assistant turn %s is not a user-facing reply (%s); "
-                "not replayed",
-                turn.turn_id,
-                unsafe,
-            )
+        if not self._current(lease):
             return
-        try:
-            allowed = self._allow_unplayed(turn) is True
-        except Exception:  # an unknown gate state never speaks
-            LOGGER.exception("Unplayed-turn gate check failed")
-            allowed = False
-        if not allowed:
-            LOGGER.info(
-                "Assistant turn %s produced no audio and the response gate "
-                "withheld it; not replayed",
-                turn.turn_id,
-            )
-            return
-        LOGGER.warning(
-            "Realtime assistant turn produced no audio | turn_id=%s | "
-            "replay=scripted_tts",
-            turn.turn_id,
-        )
-        spoken = False
+
+        proxy = _LeasedOutput(lease.output, lambda: self._current(lease))
+        self._active_replay = (lease, proxy)
         speech = None
+        spoken = False
         try:
             speech = self._speech_factory(self._config)
-            await speech.speak(output, text)
-            spoken = True
+            if not self._current(lease):
+                return
+            LOGGER.warning("Recovering silent assistant turn | turn_id=%s", turn.turn_id)
+            await speech.speak(proxy, text)
+            spoken = self._current(lease)
         except asyncio.CancelledError:
             raise
         except Exception:
-            LOGGER.exception(
-                "Scripted TTS replay failed for unplayed assistant turn %s",
-                turn.turn_id,
-            )
+            # A new realtime generation would have no lease from this response.
+            # Never retry through that older unguarded fallback.
+            LOGGER.exception("Scripted TTS recovery failed | turn_id=%s", turn.turn_id)
         finally:
-            if speech is not None:
-                await speech.aclose()
-        if not spoken and self._fallback is not None:
-            self._fallback(text)
-        started = getattr(self._output_getter(), "started_segment_sequence", None)
-        if isinstance(started, int):
-            self._last_started_seen = max(self._last_started_seen, started)
-        recovered = output.last_completed_quality
-        if recovered is not None:
-            self._last_consumed_sequence = max(
-                self._last_consumed_sequence, recovered.sequence
-            )
-        if self._replayed is not None:
-            self._replayed(turn)
-
-    async def _recover_turn(self, turn: ConversationTurn) -> None:
-        async with self._lock:
-            if (
-                self._allow_unplayed is not None
-                and not turn.interrupted
-                and await self._segment_started() is False
-            ):
-                await self._replay_unplayed(turn)
-                return
-            quality = await self._wait_for_next_quality()
-            if quality is None:
-                LOGGER.warning(
-                    "Silent-audio recovery could not correlate assistant turn %s "
-                    "with completed playback quality",
-                    turn.turn_id,
-                )
-                return
-
-            self._last_consumed_sequence = quality.sequence
-            if turn.interrupted or not needs_scripted_recovery(quality):
-                return
-
-            output = self._output_getter()
-            text = strip_self_narration(turn.text).strip()
-            if output is None or not text:
-                return
-            unsafe = non_user_facing_reason(text)
-            if unsafe is not None:
-                LOGGER.warning(
-                    "Near-silent assistant turn %s is not a user-facing reply (%s); "
-                    "not replayed",
-                    turn.turn_id,
-                    unsafe,
-                )
-                return
-
-            LOGGER.warning(
-                "Near-silent realtime assistant audio detected | turn_id=%s | "
-                "segment=%s | rms_dbfs=%.1f | peak=%s | replay=scripted_tts",
-                turn.turn_id,
-                quality.sequence,
-                quality.rms_dbfs,
-                quality.peak_abs,
-            )
-
-            speech = self._speech_factory(self._config)
             try:
-                await speech.speak(output, text)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                LOGGER.exception(
-                    "Scripted TTS recovery failed for near-silent assistant turn %s",
-                    turn.turn_id,
-                )
+                if speech is not None:
+                    await speech.aclose()
             finally:
-                await speech.aclose()
+                if (
+                    self._active_replay is not None
+                    and self._active_replay[0] is lease
+                ):
+                    self._active_replay = None
 
-            recovered = output.last_completed_quality
+        if unplayed and spoken and self._current(lease) and self._replayed is not None:
+            recovered = lease.output.last_completed_quality
             if (
                 recovered is not None
-                and recovered.sequence > self._last_consumed_sequence
+                and recovered.sequence > lease.baseline_sequence
+                and not recovered.interrupted
+                and not needs_scripted_recovery(recovered)
             ):
-                self._last_consumed_sequence = recovered.sequence
+                self._replayed(turn)

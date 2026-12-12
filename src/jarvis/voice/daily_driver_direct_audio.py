@@ -40,16 +40,22 @@ class DailyDriverDirectOutput(LocalAudioOutput):
         self.last_completed_quality: PlaybackQualitySnapshot | None = None
         self._quality: deque[_Quality] = deque()
 
-    async def capture_frame(self, frame):
+    @property
+    def playback_generation(self) -> int:
+        return self._generation
+
+    async def capture_frame(self, frame, *, lease_current=None):
         if frame.num_channels != 1:
             raise ValueError("direct output requires mono audio")
         generation = self._generation
         async with self._capture_lock:
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
             if self._closed or generation != self._generation:
                 return
-            await self._capture_current(frame, generation)
+            await self._capture_current(frame, generation, lease_current)
 
-    async def _capture_current(self, frame, generation):
+    async def _capture_current(self, frame, generation, lease_current=None):
         # Based on the Release 5 LabVoiceOutput bounded writer. Native model
         # audio is chunked to 10 ms before the existing forward resampler.
         size = max(1, round(frame.sample_rate * 0.01))
@@ -57,6 +63,8 @@ class DailyDriverDirectOutput(LocalAudioOutput):
         for start in range(0, frame.samples_per_channel, size):
             count = min(size, frame.samples_per_channel - start)
             while True:
+                if lease_current is not None and not lease_current():
+                    raise asyncio.CancelledError
                 if self._closed or generation != self._generation:
                     return
                 self._drained.clear()
@@ -82,6 +90,8 @@ class DailyDriverDirectOutput(LocalAudioOutput):
             quality.peak = max(quality.peak, peak)
             quality.squares += squares
             quality.samples += samples
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
             await super().capture_frame(chunk)
 
     def _playback_callback(self, outdata, frame_count, time_info, status):

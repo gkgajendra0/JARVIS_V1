@@ -16,6 +16,7 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -104,6 +105,10 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._last_completed_quality: PlaybackQualitySnapshot | None = None
         self._closed = False
         self._capture_lock = asyncio.Lock()
+
+    @property
+    def playback_generation(self) -> int:
+        return self._generation
 
     @property
     def started_segment_sequence(self) -> int:
@@ -218,15 +223,25 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         assert self._resampler is not None
         return self._resampler.push(frame)
 
-    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+    async def capture_frame(
+        self,
+        frame: rtc.AudioFrame,
+        *,
+        lease_current: Callable[[], bool] | None = None,
+    ) -> None:
         generation = self._generation
         async with self._capture_lock:
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
             if generation != self._generation:
                 return
-            await self._capture_current_frame(frame, generation)
+            await self._capture_current_frame(frame, generation, lease_current)
 
     async def _capture_current_frame(
-        self, frame: rtc.AudioFrame, generation: int
+        self,
+        frame: rtc.AudioFrame,
+        generation: int,
+        lease_current: Callable[[], bool] | None = None,
     ) -> None:
         if self._closed:
             return
@@ -234,6 +249,8 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         if source is None:
             raise RuntimeError("MediaDevices audio output is not started")
         for canonical in self._frames_at_canonical_rate(frame):
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
             if self._closed or generation != self._generation:
                 return
             await super().capture_frame(canonical)
@@ -252,7 +269,11 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_energy_samples += sample_count
 
             try:
+                if lease_current is not None and not lease_current():
+                    raise asyncio.CancelledError
                 await source.capture_frame(canonical)
+                if lease_current is not None and not lease_current():
+                    raise asyncio.CancelledError
             except (Exception, asyncio.CancelledError):
                 # Native submission may have partially queued PCM. Settle the SDK
                 # segment once and invalidate its tail, unless interruption already

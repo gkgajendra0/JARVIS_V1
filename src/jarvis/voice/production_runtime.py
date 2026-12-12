@@ -669,12 +669,15 @@ def build_production_voice_runtime(
         )
         silent_audio_recovery = SilentRealtimeAudioRecovery(
             session_config,
+            conversation=bridge.conversation,
             output_getter=media_output,
         )
+        session.on("speech_created", silent_audio_recovery.observe_speech)
+        session.on("user_state_changed", silent_audio_recovery.observe_user_state)
         bridge.add_accepted_turn_observer(silent_audio_recovery.observe_turn)
         bridge.add_close_observer(silent_audio_recovery.close)
         # Project voice memory (opt-in) binds its response gate to this; with
-        # the flag off nothing binds and recovery behaves exactly as before.
+        # the flag off only exactly correlated near-silent PCM is recoverable.
         bridge.silent_audio_recovery = silent_audio_recovery
         if candidate_extractor is not None:
             candidate_runtime = MemoryCandidateSessionRuntime(
