@@ -49,6 +49,7 @@ FastHandsMode = Literal[
     "restore_window",
     "move_window_to_next_monitor",
     "open_app",
+    "open_chrome_tab",
     "close_app",
     "list_displays",
     "get_display_brightness",
@@ -108,6 +109,8 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         operation takes no parameters. For ``set_master_volume``, the field is
         ``percent``, for example `{"percent": 30}`.
 
+        Use ``open_chrome_tab`` with {} only for one blank tab in foreground
+        Chrome; never for browsing websites or tabs in another application.
         Choose ``planner`` with ``parameters_json='{}'`` for every multi-step request,
         any task inside application content/UI, browser work, file/document writes,
         visual Computer Use, installs/uninstalls, power/session changes, Bluetooth

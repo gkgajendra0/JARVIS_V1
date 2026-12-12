@@ -16,6 +16,7 @@ from jarvis.capabilities.authority_bridge import (
     CapabilityAuthorityBroker,
     CapabilityAuthorizationError,
 )
+from jarvis.capabilities.browser_chrome_tab import ChromeTabExecutor
 from jarvis.capabilities.browser_playwright import BrowserPlanExecutor
 from jarvis.capabilities.development_git import (
     DevelopmentGitError,
@@ -596,6 +597,7 @@ def build_default_capability_runtime(
             )
         )
     executors.append(BrowserPlanExecutor(write_roots=write_roots))
+    executors.append(ChromeTabExecutor())
 
     try:
         executors.append(DevelopmentGitExecutor())

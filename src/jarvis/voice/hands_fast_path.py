@@ -50,6 +50,7 @@ FAST_PATH_OPERATIONS = frozenset(
         "restore_window",
         "move_window_to_next_monitor",
         "open_app",
+        "open_chrome_tab",
         "close_app",
         "file_info",
         "list_directory",

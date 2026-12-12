@@ -200,6 +200,7 @@ _TERMINAL_OPERATIONS_BY_GROUP: dict[str, frozenset[str]] = {
         {"get_clipboard_text", "set_clipboard_text", "clear_clipboard"}
     ),
     "app_lifecycle": frozenset({"open_app", "close_app"}),
+    "browser": frozenset({"open_chrome_tab"}),
     "windows": frozenset(
         {
             "list_windows",

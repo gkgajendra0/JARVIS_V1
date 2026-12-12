@@ -10,6 +10,7 @@ import time
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import StopResponse, ToolError
 
+from jarvis.capabilities.browser_chrome_tab import is_chrome_tab_goal
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.conversation import (
     ConversationRole,
@@ -251,7 +252,7 @@ class HandsGoalAgentTools:
             LOGGER.info("Hands voice lease ignored before claim: %s", exc)
             return self._superseded_result(str(exc))
 
-        activity_epoch = turn.user_activity_epoch
+        activity_epoch = turn.user_activity_epoch or 0
 
         def is_current() -> bool:
             if (
@@ -259,9 +260,7 @@ class HandsGoalAgentTools:
                 or self._conversation.user_utterance_generation != generation
             ):
                 return False
-            return activity_epoch is None or (
-                self._conversation.user_activity_epoch == activity_epoch
-            )
+            return self._conversation.user_activity_epoch == activity_epoch
 
         async with self._execution_lock:
             if not is_current():
@@ -281,6 +280,9 @@ class HandsGoalAgentTools:
 
             orchestrator = self._build_orchestrator(is_current)
             recent_user_turns = self._recent_user_turns(turn)
+            if is_chrome_tab_goal(turn.text):
+                operation_hint = "open_chrome_tab"
+                parameters_json = "{}"
 
             if operation_hint and isinstance(orchestrator, VoiceHandsOrchestrator):
                 try:
