@@ -40,6 +40,9 @@ class CapabilityStatus(str, Enum):
     INVALID = "invalid"
     UNAVAILABLE = "unavailable"
     FAILED = "failed"
+    # The executor was invoked and raised: the side effect may or may not have
+    # happened. Never retried automatically; reported as unknown, not failed.
+    OUTCOME_UNKNOWN = "outcome_unknown"
 
 
 def _clean(value: str, *, field: str, max_length: int = 300) -> str:
@@ -208,3 +211,15 @@ class CapabilityResult:
     @property
     def ok(self) -> bool:
         return self.status in {CapabilityStatus.SUCCEEDED, CapabilityStatus.PARTIAL}
+
+
+class CapabilityOutcomeUnknown(RuntimeError):
+    """An executor raised after invocation; its side effect is unknown.
+
+    Carries the audited ``OUTCOME_UNKNOWN`` result. Raised from the original
+    executor error so callers fail stop; nothing may retry the action.
+    """
+
+    def __init__(self, result: CapabilityResult) -> None:
+        super().__init__(result.reason or "capability action outcome is unknown")
+        self.result = result

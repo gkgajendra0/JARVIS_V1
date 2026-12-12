@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -16,6 +17,7 @@ from jarvis.capabilities.authority_bridge import (
     CapabilityAuthorityBroker,
     CapabilityAuthorizationError,
 )
+from jarvis.capabilities.browser_chrome_tab import ChromeTabExecutor
 from jarvis.capabilities.browser_playwright import BrowserPlanExecutor
 from jarvis.capabilities.development_git import (
     DevelopmentGitError,
@@ -32,6 +34,7 @@ from jarvis.capabilities.local_writes import (
 )
 from jarvis.capabilities.models import (
     CapabilityCatalog,
+    CapabilityOutcomeUnknown,
     CapabilityRequest,
     CapabilityResult,
     CapabilityStatus,
@@ -58,6 +61,9 @@ from jarvis.hands.registry import HandsCapabilityRegistry
 from jarvis.machine_config import configured_text, load_machine_settings
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class AuthorityBroker(Protocol):
@@ -372,6 +378,7 @@ class CapabilityRuntime:
         operation: str,
         parameters: dict,
         origin: ActionOrigin = ActionOrigin.DIRECT_USER,
+        execution_current: Callable[[], bool] | None = None,
     ) -> CapabilityResult:
         capability_key = self.capability_for_operation(operation)
         if capability_key is None:
@@ -391,11 +398,21 @@ class CapabilityRuntime:
                 operation=operation,
                 parameters=parameters,
                 origin=origin,
-            )
+            ),
+            **({"execution_current": execution_current} if execution_current else {}),
         )
 
-    def execute(self, request: CapabilityRequest) -> CapabilityResult:
+    def execute(
+        self,
+        request: CapabilityRequest,
+        *,
+        execution_current: Callable[[], bool] | None = None,
+    ) -> CapabilityResult:
         started = time.monotonic()
+        if execution_current is not None and not execution_current():
+            return self._failure(
+                request, CapabilityStatus.DENIED, started, "voice request superseded"
+            )
         descriptor = self.catalog.by_key(request.capability_key)
         if descriptor is None:
             return self._failure(
@@ -445,6 +462,10 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
+        if execution_current is not None and not execution_current():
+            return self._failure(
+                request, CapabilityStatus.DENIED, started, "voice request superseded"
+            )
         try:
             authorized = self._authority.authorize(prepared)
             self._authority.consume(authorized)
@@ -455,7 +476,47 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
-        result = executor.execute(prepared)
+        # Owner verification can block. Recheck voice identity after consuming
+        # the one-use permit and audit a denied result rather than starting a
+        # stale mutation. Once the executor begins it owns atomic completion.
+        if execution_current is not None and not execution_current():
+            result = CapabilityResult(
+                status=CapabilityStatus.DENIED,
+                capability_key=request.capability_key,
+                operation=request.operation,
+                data={},
+                reason="voice request superseded before executor dispatch",
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+        else:
+            try:
+                result = executor.execute(prepared)
+            except Exception as exc:
+                # The permit is consumed and the executor was invoked, so the
+                # side effect may already have happened. Settle it as unknown
+                # (never "failed"), audit that, and fail stop: the typed error
+                # ends the goal, so nothing plans a retry of the action.
+                unknown = CapabilityResult(
+                    status=CapabilityStatus.OUTCOME_UNKNOWN,
+                    capability_key=request.capability_key,
+                    operation=request.operation,
+                    data={},
+                    reason=(
+                        f"capability executor raised {type(exc).__name__} after "
+                        "invocation; the action outcome is unknown"
+                    ),
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                )
+                try:
+                    self._authority.audit_result(
+                        session_id=request.session_id,
+                        authorized=authorized,
+                        result=unknown,
+                    )
+                except AuditError:
+                    LOGGER.exception("Could not audit an unknown capability outcome")
+                self._record_result(unknown)
+                raise CapabilityOutcomeUnknown(unknown) from exc
         try:
             self._authority.audit_result(
                 session_id=request.session_id,
@@ -596,6 +657,7 @@ def build_default_capability_runtime(
             )
         )
     executors.append(BrowserPlanExecutor(write_roots=write_roots))
+    executors.append(ChromeTabExecutor())
 
     try:
         executors.append(DevelopmentGitExecutor())

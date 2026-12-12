@@ -879,14 +879,14 @@ class CatalogAppLifecycleBackend:
     def open(self, app: InstalledApp) -> dict[str, Any]:
         ui = self._ui_factory()
         status = ui.status(app.ui_target, check=False)
-        launched = False
-        if int(status.payload.get("exit_code", 1)) != 0:
-            self._catalog.launch(app)
-            launched = True
+        if int(status.payload.get("exit_code", 1)) == 0:
+            # A successful live status already establishes the open-app postcondition.
+            return {"app": app.payload(), "launched": False, "running": True}
+        self._catalog.launch(app)
         ready = ui.wait_until_running(app.ui_target, timeout_seconds=10.0)
         return {
             "app": app.payload(),
-            "launched": launched,
+            "launched": True,
             "running": int(ready.payload.get("exit_code", 1)) == 0,
         }
 

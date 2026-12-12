@@ -329,6 +329,7 @@ _OPERATION_PARAMETER_MODELS: dict[str, type[BaseModel]] = {
     "create_pptx": PptxParams,
     "add_pptx_text_slide": PptxParams,
     "execute_browser_plan": BrowserPlanParams,
+    "open_chrome_tab": EmptyParams,
     "list_displays": EmptyParams,
     "get_display_brightness": DisplayReadParams,
     "set_display_brightness": DisplaySetParams,

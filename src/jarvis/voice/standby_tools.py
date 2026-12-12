@@ -41,7 +41,8 @@ class StandbyAgentTools:
             )
         return (
             "Standby transition accepted. Give exactly one brief, natural acknowledgement "
-            "in your established JARVIS voice and style, then say nothing else. Vary the "
+            "of at most three words in your established JARVIS voice and style, then "
+            "say nothing else. Do not resume the interrupted answer. Vary the "
             "wording naturally; do not mention tools, transitions, policies, or internal "
             "state."
         )

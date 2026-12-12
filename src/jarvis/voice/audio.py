@@ -269,8 +269,10 @@ class LocalAudioOutput(io.AudioOutput):
             return
         if frame.num_channels != 1:
             raise ValueError("local output requires mono audio")
-        await super().capture_frame(frame)
+        # Resample before the SDK counts a segment: a resampler failure must not
+        # leave a counted segment that no local segment will ever settle.
         target_frames = self._frames_at_target_rate(frame)
+        await super().capture_frame(frame)
         playback_started_at: float | None = None
         with self._lock:
             if self._current_start is None:

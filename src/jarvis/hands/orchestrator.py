@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from number_parser import parse as parse_numbers
 
 from jarvis.authority.types import ActionOrigin
+from jarvis.capabilities.browser_chrome_tab import is_chrome_tab_goal
 from jarvis.capabilities.models import CapabilityResult, CapabilityStatus
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.hands.app_catalog import AppCatalog, WindowsAppsFolderCatalog
@@ -217,7 +218,7 @@ _ROUTE_GROUP_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "browser",
         "Navigate/read/interact with websites through structured Playwright browser automation.",
-        ("execute_browser_plan",),
+        ("execute_browser_plan", "open_chrome_tab"),
     ),
     (
         "display",
@@ -722,6 +723,12 @@ class HandsOrchestrator:
             return self._normalize_file_action(action, context)
         if action.operation in _DOCUMENT_OPERATIONS:
             return self._normalize_document_action(action, context)
+        if action.operation == "open_chrome_tab":
+            if action.parameters or not is_chrome_tab_goal(context.latest_user_text):
+                raise HandsOrchestrationError(
+                    "Chrome tab requires an exact one-tab goal"
+                )
+            return NormalizedAction(action.operation, {})
         if action.operation == "execute_browser_plan":
             return self._normalize_browser_action(action, context)
         if action.operation == "set_display_brightness":

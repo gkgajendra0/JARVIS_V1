@@ -171,6 +171,7 @@ def build_production_voice_runtime(
     tool_allowlist=None,
     session_audio_tap=None,
     automatic_learning: bool = True,
+    direct_audio_comparison: bool = False,
 ) -> CanonicalActiveSpeakerRuntimeController:
     """Build the production single-microphone-owner voice/vision runtime.
 
@@ -188,6 +189,14 @@ def build_production_voice_runtime(
         )
 
         project_memory_factory = production_project_memory_factory(config)
+    if direct_audio_comparison and (
+        project_memory_factory is not None
+        or config.personal_context_mode != "off"
+        or config.personal_learning_mode != "off"
+    ):
+        raise ValueError(
+            "Direct audio comparison requires project and personal modes off"
+        )
     if project_memory_factory is not None and not config.memory_enabled:
         raise ValueError("project voice memory requires canonical memory")
     if config.wake_model_path is None:
@@ -217,6 +226,7 @@ def build_production_voice_runtime(
         output_device_name=config.audio_output_device,
         pre_roll_seconds=config.audio_pre_roll_seconds,
         ring_buffer_seconds=config.audio_ring_buffer_seconds,
+        **({"direct_output_comparison": True} if direct_audio_comparison else {}),
     )
 
     camera_source = (
@@ -607,9 +617,15 @@ def build_production_voice_runtime(
         local_status_speech is not None,
     )
 
-    def media_output() -> MediaDevicesAudioOutput | None:
+    def media_output():
+        from jarvis.voice.daily_driver_direct_audio import DailyDriverDirectOutput
+
         output = audio.output
-        return output if isinstance(output, MediaDevicesAudioOutput) else None
+        return (
+            output
+            if isinstance(output, (MediaDevicesAudioOutput, DailyDriverDirectOutput))
+            else None
+        )
 
     def production_session_factory(session_config: JarvisConfig):
         session, bridge = (
@@ -655,12 +671,15 @@ def build_production_voice_runtime(
         )
         silent_audio_recovery = SilentRealtimeAudioRecovery(
             session_config,
+            conversation=bridge.conversation,
             output_getter=media_output,
         )
+        session.on("speech_created", silent_audio_recovery.observe_speech)
+        session.on("user_state_changed", silent_audio_recovery.observe_user_state)
         bridge.add_accepted_turn_observer(silent_audio_recovery.observe_turn)
         bridge.add_close_observer(silent_audio_recovery.close)
         # Project voice memory (opt-in) binds its response gate to this; with
-        # the flag off nothing binds and recovery behaves exactly as before.
+        # the flag off only exactly correlated near-silent PCM is recoverable.
         bridge.silent_audio_recovery = silent_audio_recovery
         if candidate_extractor is not None:
             candidate_runtime = MemoryCandidateSessionRuntime(
@@ -873,6 +892,8 @@ async def _run_from_configuration(
     personal_learning_mode: str | None = None,
     reenable_categories: tuple[str, ...] = (),
     gemini_live_diagnostic_plan=None,
+    *,
+    direct_audio_comparison: bool = False,
 ) -> None:
     migration_needs_preflight_validation = False
     while True:
@@ -923,6 +944,11 @@ async def _run_from_configuration(
                         if gemini_live_diagnostic_plan is not None
                         else {}
                     ),
+                    **(
+                        {"direct_audio_comparison": True}
+                        if direct_audio_comparison
+                        else {}
+                    ),
                     provider_lifecycle_trigger=lifecycle_trigger,
                     provider_migration_rollback_trigger=rollback_trigger,
                 )
@@ -937,6 +963,11 @@ async def _run_from_configuration(
                         else {}
                     ),
                     self_awareness=self_awareness,
+                    **(
+                        {"direct_audio_comparison": True}
+                        if direct_audio_comparison
+                        else {}
+                    ),
                     provider_lifecycle_trigger=lifecycle_trigger,
                     provider_migration_rollback_trigger=rollback_trigger,
                 )
@@ -1035,7 +1066,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Bounded whole-app fault plan; requires separate exact financial approval",
     )
+    parser.add_argument(
+        "--daily-driver-direct-audio",
+        action="store_true",
+        help="Opt-in single-queue native PCM comparison; not qualified for daily use",
+    )
     args = parser.parse_args(argv)
+    if args.daily_driver_direct_audio and (
+        args.personal_context != "off"
+        or args.personal_learning != "off"
+        or args.gemini_live_diagnostic_plan is not None
+        or args.reenable_learning_category
+    ):
+        parser.error(
+            "direct audio comparison requires both personal modes off and no other diagnostic"
+        )
     if args.gemini_live_diagnostic_plan is not None:
         from jarvis.voice.gemini_live_diagnostics import load_live_diagnostic_plan
 
@@ -1056,7 +1101,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.personal_learning == "apply" and args.personal_context == "off":
         parser.error("--personal-learning apply requires --personal-context apply")
     try:
-        if args.reenable_learning_category:
+        if args.daily_driver_direct_audio:
+            asyncio.run(
+                _run_from_configuration(
+                    args.personal_context,
+                    args.personal_learning,
+                    direct_audio_comparison=True,
+                )
+            )
+        elif args.reenable_learning_category:
             asyncio.run(
                 _run_from_configuration(
                     args.personal_context,

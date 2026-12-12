@@ -10,6 +10,7 @@ from jarvis.computer.structured_windows import (
     AllowlistedWindowsLauncher,
     StructuredWindowsError,
     WinAppCliBackend,
+    resolve_winapp_executable,
 )
 
 
@@ -175,3 +176,20 @@ def test_launcher_allows_only_explicit_app_map(
 
     with pytest.raises(StructuredWindowsError, match="not allow-listed"):
         launcher.launch("powershell")
+
+
+def test_managed_winapp_discovered_without_path(monkeypatch, tmp_path) -> None:
+    executable = tmp_path / "tools" / "winapp" / "winapp.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr(
+        "jarvis.computer.structured_windows.default_machine_config_path",
+        lambda: tmp_path / "machine.json",
+    )
+
+    assert resolve_winapp_executable() == str(executable.resolve())
+    assert WinAppCliBackend().executable == str(executable.resolve())
+    executable.unlink()
+    assert resolve_winapp_executable() is None

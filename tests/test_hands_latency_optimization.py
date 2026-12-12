@@ -226,3 +226,35 @@ async def test_openai_hands_planning_pins_low_reasoning_effort() -> None:
     assert parsed.value == 1
     assert responses.kwargs is not None
     assert responses.kwargs["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "Set brightness to 30 percent.",
+        "Set volume to 30 percent and open Calculator.",
+        "Do not set volume to 30 percent.",
+    ],
+)
+async def test_fast_volume_requires_the_entire_volume_goal(goal) -> None:
+    orchestrator = _orchestrator()
+    runtime = RecordingRuntime(
+        CapabilityResult(
+            status=CapabilityStatus.SUCCEEDED,
+            capability_key="system:audio",
+            operation="set_master_volume",
+            data={"verification_passed": True},
+        )
+    )
+    orchestrator._runtime = runtime  # type: ignore[assignment]
+    result = await execute_fast_hint(
+        orchestrator,
+        session_id="session-1",
+        goal=goal,
+        recent_user_turns=(),
+        operation_hint="set_master_volume",
+        parameters={"percent": 30},
+    )
+    assert result is None
+    assert runtime.calls == []

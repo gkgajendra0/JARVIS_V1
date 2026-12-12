@@ -328,7 +328,6 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     bind_unplayed(
                         allow=project_turns.allow_unplayed_reply,
                         replayed=project_turns.observe_replayed,
-                        fallback=project_turns.speak_text,
                     )
                 session.on("speech_created", project_turns.observe_speech)
                 # Gemini paid fallback / free recovery / fresh-session recovery
