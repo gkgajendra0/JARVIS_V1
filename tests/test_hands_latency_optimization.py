@@ -227,6 +227,7 @@ async def test_openai_hands_planning_pins_low_reasoning_effort() -> None:
     assert responses.kwargs is not None
     assert responses.kwargs["reasoning"] == {"effort": "low"}
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "goal",

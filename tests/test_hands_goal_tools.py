@@ -245,3 +245,39 @@ async def test_superseded_completed_hands_result_not_reported_as_current() -> No
     result = await tools.execute_goal()
     assert result["status"] == "superseded"
     assert result["ok"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools_type", [HandsGoalAgentTools, LatencyOptimizedHandsGoalAgentTools]
+)
+async def test_public_tool_does_not_claim_newer_request_from_old_handle(tools_type):
+    from types import SimpleNamespace
+
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.begin_user_activity()
+    conversation.accept_turn(ConversationRole.USER, "Set volume to 30")
+    old = SimpleNamespace(id="old", interrupted=False)
+    conversation.bind_response_request(old.id)
+    conversation.begin_user_activity()
+    latest = conversation.accept_turn(ConversationRole.USER, "Set brightness to 30")
+    new = SimpleNamespace(id="new", interrupted=False)
+    conversation.bind_response_request(new.id)
+    fake = FakeOrchestrator()
+    tools = tools_type(runtime(), conversation, orchestrator=fake)
+    stale = await tools.tools[0](
+        SimpleNamespace(speech_handle=old),
+        operation_hint="set_master_volume",
+        parameters_json='{"percent":30}',
+    )
+    assert stale["status"] == "superseded"
+    assert fake.calls == []
+    current = await tools.tools[0](
+        SimpleNamespace(speech_handle=new),
+        operation_hint="set_display_brightness",
+        parameters_json='{"percent":30}',
+    )
+    assert current["ok"]
+    assert current["canonical_user_turn_id"] == latest.turn_id
+    assert [call["goal"] for call in fake.calls] == ["Set brightness to 30"]

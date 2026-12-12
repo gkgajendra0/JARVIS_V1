@@ -408,9 +408,9 @@ class HandsGoalAgentTools:
         Never split a multi-step goal into repeated calls for the same USER utterance.
 
         A realtime provider may call this before its final transcript is emitted. JARVIS
-        binds the call to its originating response's USER activity epoch, waits for the canonical
-        accepted USER turn for that activity, and then leases execution to that canonical
-        turn. Raw VAD activity never becomes command identity. A newer USER activity or
+        binds the call to its originating response's USER activity epoch, waits for the
+        canonical accepted USER turn for that activity, and then leases execution to
+        that canonical turn. Raw VAD activity never becomes command identity. A newer USER activity or
         canonical USER turn supersedes stale planning before another action may start. An
         atomic local action that already started is allowed to finish safely. If status is
         ``superseded``, do not report the older goal as a failure; continue with the newer

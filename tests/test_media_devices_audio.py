@@ -112,6 +112,7 @@ async def test_interruption_during_first_capture_discards_old_generation() -> No
     assert output._current_segment_sequence == 2
     output.clear_buffer()
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error", [RuntimeError("native failure"), asyncio.CancelledError()]

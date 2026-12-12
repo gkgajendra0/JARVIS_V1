@@ -24,7 +24,6 @@ from jarvis.knowledge.research import (
     CurrentResearchService,
     ResearchMode,
 )
-
 from jarvis.voice.request_binding import VoiceInvocation, bind_invocation
 
 LOGGER = logging.getLogger(__name__)
@@ -149,8 +148,10 @@ _DISCLOSURE_RESTRICTIONS = (
     "keep private",
     "keep confidential",
     "not for search",
-    "private",
-    "confidential",
+    "this is private",
+    "this is confidential",
+    "not to be shared",
+    "without sharing",
     "share mat karo",
     "include mat karo",
 )
@@ -190,6 +191,19 @@ def _research_warrant_reason(user_text: str) -> str | None:
     return None
 
 
+def _explicit_query_confirmed(user_text: str, query: str) -> bool:
+    # Preserve interior punctuation (including search operators). A normalized
+    # bag of words is not evidence that the USER authorized the actual query.
+    answer = " ".join(user_text.casefold().split()).rstrip(".!?")
+    target = " ".join(query.casefold().split()).rstrip(".!?")
+    return answer in {
+        f"search for {target}",
+        f"search {target}",
+        f"research {target}",
+        f"look up {target}",
+    }
+
+
 def _observe_discarded_research(task: asyncio.Task) -> None:
     if not task.cancelled():
         task.exception()
@@ -214,6 +228,7 @@ class ResearchAgentTools:
         self._result_observer = result_observer
         self._pending: _PendingResearch | None = None
         self._last_clarification_origin: str | None = None
+        self._confirmation_required_turn: str | None = None
 
     @property
     def tools(self) -> list:
@@ -303,12 +318,7 @@ class ResearchAgentTools:
             or _contains_marker(turn.text, _DISCLOSURE_RESTRICTIONS)
         ):
             return False
-        return _marker_text(turn.text) in {
-            f"search for {normalized}",
-            f"search {normalized}",
-            f"research {normalized}",
-            f"look up {normalized}",
-        }
+        return _explicit_query_confirmed(turn.text, query)
 
     async def research(
         self,
@@ -333,13 +343,28 @@ class ResearchAgentTools:
             for marker in _CANCEL_MARKERS
         ) or _contains_marker(
             turn.text,
-            ("don't search", "do not search", "don't research", "do not research",
-             "search mat karo", "research mat karo"),
+            (
+                "don't search",
+                "do not search",
+                "don't research",
+                "do not research",
+                "search mat karo",
+                "research mat karo",
+            ),
         )
         restricted = _contains_marker(turn.text, _DISCLOSURE_RESTRICTIONS)
         warrant_reason = (
             None if cancelled or restricted else _research_warrant_reason(turn.text)
         )
+        if self._pending is not None and turn.turn_id != self._pending.origin_turn_id:
+            self._confirmation_required_turn = turn.turn_id
+        if (
+            self._confirmation_required_turn == turn.turn_id
+            and not _explicit_query_confirmed(turn.text, query)
+        ):
+            # Omitting the continuation flag or retrying after rejection must
+            # not turn the clarification reply into new search authorization.
+            warrant_reason = None
         question = clarification_question.strip()
         if question:
             if (
@@ -403,17 +428,26 @@ class ResearchAgentTools:
             }
 
         epoch = self._conversation.user_activity_epoch
-        if invocation is not None and not invocation.is_current():
+
+        def is_current() -> bool:
+            return (
+                self._conversation.status is ConversationStatus.ACTIVE
+                and self._conversation.user_activity_epoch == epoch
+                and self._latest_user_turn().turn_id == turn.turn_id
+                and (invocation is None or invocation.is_current())
+            )
+
+        async def dispatch():
+            if not is_current():
+                raise ResearchToolGroundingError("web research request superseded")
+            return await self._service.research(query, mode=resolved_mode)
+
+        if not is_current():
             raise ResearchToolGroundingError("web research request superseded")
-        task = asyncio.create_task(self._service.research(query, mode=resolved_mode))
+        task = asyncio.create_task(dispatch())
         try:
             while True:
-                if (
-                    self._conversation.status is not ConversationStatus.ACTIVE
-                    or self._conversation.user_activity_epoch != epoch
-                    or self._latest_user_turn().turn_id != turn.turn_id
-                    or (invocation is not None and not invocation.is_current())
-                ):
+                if not is_current():
                     raise ResearchToolGroundingError("web research result superseded")
                 if task.done():
                     result = task.result()

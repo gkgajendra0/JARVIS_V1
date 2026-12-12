@@ -147,7 +147,11 @@ class ConversationSession:
         ):
             return
         latest = next(
-            (turn for turn in reversed(self._turns) if turn.role is ConversationRole.USER),
+            (
+                turn
+                for turn in reversed(self._turns)
+                if turn.role is ConversationRole.USER
+            ),
             None,
         )
         accepted = (

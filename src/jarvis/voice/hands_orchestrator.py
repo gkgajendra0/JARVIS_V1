@@ -25,6 +25,7 @@ from jarvis.hands.orchestrator import (
     HandsOrchestrationError,
     HandsOrchestrator,
 )
+from jarvis.voice.atomic_worker import run_atomic_worker
 
 LOGGER = logging.getLogger(__name__)
 
@@ -535,7 +536,7 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             )
 
             execute_started = time.perf_counter()
-            result = await asyncio.to_thread(
+            result = await run_atomic_worker(
                 self._runtime.execute_operation,
                 session_id=session_id,
                 operation=normalized.operation,

@@ -542,6 +542,7 @@ def test_transcript_visibility_logs_canonical_words_and_masks_credentials(
     assert bridge.conversation.turns[0].text == "I own a City"
     assert bridge.conversation.turns[-1].text == "Here is " + key
 
+
 def test_speech_created_binds_before_a_later_user_activity() -> None:
     from types import SimpleNamespace
 

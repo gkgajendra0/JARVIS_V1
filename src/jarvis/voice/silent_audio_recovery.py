@@ -216,6 +216,16 @@ class SilentRealtimeAudioRecovery:
     async def _recover_turn(
         self, turn: ConversationTurn, lease: _RecoveryLease
     ) -> None:
+        # The SDK adds every assistant item to this handle before yielding
+        # back to the event loop. A single segment cannot be assigned to one
+        # of several messages without message-level audio provenance.
+        assistant_items = [
+            item
+            for item in lease.invocation.speech_handle.chat_items
+            if getattr(item, "role", None) == "assistant"
+        ]
+        if len(assistant_items) != 1 or assistant_items[0].id != turn.external_item_id:
+            return
         quality, unplayed = await self._quality_for_lease(lease)
         if not self._current(lease):
             return
@@ -245,7 +255,9 @@ class SilentRealtimeAudioRecovery:
             speech = self._speech_factory(self._config)
             if not self._current(lease):
                 return
-            LOGGER.warning("Recovering silent assistant turn | turn_id=%s", turn.turn_id)
+            LOGGER.warning(
+                "Recovering silent assistant turn | turn_id=%s", turn.turn_id
+            )
             await speech.speak(proxy, text)
             spoken = self._current(lease)
         except asyncio.CancelledError:
@@ -259,10 +271,7 @@ class SilentRealtimeAudioRecovery:
                 if speech is not None:
                     await speech.aclose()
             finally:
-                if (
-                    self._active_replay is not None
-                    and self._active_replay[0] is lease
-                ):
+                if self._active_replay is not None and self._active_replay[0] is lease:
                     self._active_replay = None
 
         if unplayed and spoken and self._current(lease) and self._replayed is not None:

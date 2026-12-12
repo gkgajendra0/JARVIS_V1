@@ -25,7 +25,9 @@ class VoiceInvocation:
         )
 
 
-def bind_invocation(context, conversation: ConversationSession) -> VoiceInvocation | None:
+def bind_invocation(
+    context, conversation: ConversationSession
+) -> VoiceInvocation | None:
     """Unknown, interrupted or superseded handles grant no tool authority."""
     handle = getattr(context, "speech_handle", None)
     speech_id = getattr(handle, "id", None)

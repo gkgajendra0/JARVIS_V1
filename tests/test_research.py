@@ -407,3 +407,78 @@ async def test_research_clarification_is_one_turn_and_grounded(
     duplicate = await tools.research(query, continue_clarification=True)
     assert duplicate["ok"] is False
     assert len(provider.calls) == int(expected)
+
+
+@pytest.mark.asyncio
+async def test_public_research_rejects_stale_response_handle():
+    from types import SimpleNamespace
+
+    from livekit.agents.llm import ToolError
+
+    provider = _FakeProvider(
+        ProviderResearchEvidence(sources=(_source("example.com"),))
+    )
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.begin_user_activity()
+    conversation.accept_turn(ConversationRole.USER, "Research overseas jobs")
+    old = SimpleNamespace(id="old", interrupted=False)
+    conversation.bind_response_request(old.id)
+    conversation.begin_user_activity()
+    latest = conversation.accept_turn(ConversationRole.USER, "Latest Snowflake release")
+    new = SimpleNamespace(id="new", interrupted=False)
+    conversation.bind_response_request(new.id)
+    tools = ResearchAgentTools(CurrentResearchService(provider), conversation)
+    with pytest.raises(ToolError, match="superseded"):
+        await tools.tools[0](SimpleNamespace(speech_handle=old), "overseas jobs")
+    assert provider.calls == []
+    result = await tools.tools[0](
+        SimpleNamespace(speech_handle=new), "latest Snowflake release"
+    )
+    assert result["ok"]
+    assert result["canonical_user_turn_id"] == latest.turn_id
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_clarification_cannot_be_bypassed_by_omitting_flag():
+    provider = _FakeProvider(
+        ProviderResearchEvidence(sources=(_source("example.com"),))
+    )
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Research overseas jobs")
+    tools = ResearchAgentTools(CurrentResearchService(provider), conversation)
+    question = "What technologies do you use?"
+    await tools.research("overseas jobs", clarification_question=question)
+    conversation.accept_turn(ConversationRole.ASSISTANT, question)
+    conversation.accept_turn(ConversationRole.USER, "Explain Python today instead")
+    for flag in (False, True, False):
+        result = await tools.research(
+            "overseas jobs Python", continue_clarification=flag
+        )
+        assert not result["ok"]
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_expired_clarification_cannot_authorize_search():
+    from dataclasses import replace
+
+    provider = _FakeProvider(
+        ProviderResearchEvidence(sources=(_source("example.com"),))
+    )
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Research overseas jobs")
+    tools = ResearchAgentTools(CurrentResearchService(provider), conversation)
+    question = "What technologies do you use?"
+    await tools.research("overseas jobs", clarification_question=question)
+    tools._pending = replace(tools._pending, expires_at=0.0)
+    conversation.accept_turn(ConversationRole.ASSISTANT, question)
+    conversation.accept_turn(ConversationRole.USER, "Search for overseas jobs Snowflake")
+    result = await tools.research(
+        "overseas jobs Snowflake", continue_clarification=True
+    )
+    assert not result["ok"]
+    assert provider.calls == []

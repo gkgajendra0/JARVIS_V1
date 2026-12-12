@@ -75,6 +75,7 @@ def test_no_model_supplied_target():
     with pytest.raises(ValueError):
         ChromeTabExecutor(Backend()).prepare(request({"hwnd": 123}))
 
+
 def test_native_executor_is_disabled_until_qualified():
     executor = ChromeTabExecutor()
     assert not executor.descriptor.execution_enabled

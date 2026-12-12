@@ -370,6 +370,14 @@ class MediaDevicesAudioOutput(io.AudioOutput):
     def _finish_segment(self, segment: _PlaybackSegment) -> None:
         if segment.completed or segment.generation != self._generation or self._closed:
             return
+        if self._segments and self._segments[0] is not segment:
+            # Timer scheduling may wake a newer segment first. SDK completion
+            # counters carry no segment ID, so settle only the FIFO head.
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_later(
+                    _PLAYBACK_SETTLE_SECONDS, self._finish_segment, segment
+                )
+            return
         segment.completed = True
         if segment in self._segments:
             self._segments.remove(segment)

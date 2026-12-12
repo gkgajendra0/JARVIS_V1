@@ -112,7 +112,7 @@ def setup_recovery(speech):
 def accept_reply(conversation, output, recovery, handle, evidence, *, interrupted=False):
     output.started_segment_sequence = evidence.sequence
     output.last_completed_quality = evidence
-    handle.chat_items.append(SimpleNamespace(id="assistant-message"))
+    handle.chat_items.append(SimpleNamespace(id="assistant-message", role="assistant"))
     turn = conversation.accept_turn(
         ConversationRole.ASSISTANT,
         "Yes.",
@@ -227,3 +227,19 @@ async def test_unrelated_assistant_item_cannot_consume_quality() -> None:
     )
     await settle(recovery)
     assert not speech.spoken
+
+
+@pytest.mark.asyncio
+async def test_multiple_assistant_messages_make_quality_ambiguous():
+    speech = FakeSpeech()
+    conversation, output, recovery, handle = setup_recovery(speech)
+    accept_reply(
+        conversation,
+        output,
+        recovery,
+        handle,
+        quality(2, rms_dbfs=-66.2, peak_abs=112),
+    )
+    handle.chat_items.append(SimpleNamespace(id="second", role="assistant"))
+    await settle(recovery)
+    assert speech.spoken == []

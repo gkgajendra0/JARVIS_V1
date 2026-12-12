@@ -19,6 +19,7 @@ from typing import Any
 from jarvis.authority.types import ActionOrigin
 from jarvis.hands.contracts import PlannedAction, parameter_model_for
 from jarvis.hands.orchestrator import GroundingContext, HandsOrchestrationError
+from jarvis.voice.atomic_worker import run_atomic_worker
 from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
 
 LOGGER = logging.getLogger(__name__)
@@ -223,7 +224,7 @@ async def execute_fast_hint(
 
     normalize_ms = (time.perf_counter() - normalize_started) * 1000
     started = time.perf_counter()
-    result = await asyncio.to_thread(
+    result = await run_atomic_worker(
         orchestrator._runtime.execute_operation,
         session_id=session_id,
         operation=normalized.operation,

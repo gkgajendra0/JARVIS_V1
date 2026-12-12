@@ -223,6 +223,7 @@ async def test_slow_planner_is_cancelled_on_deadline_or_new_activity(
         await asyncio.wait_for(task, timeout=1)
     await asyncio.wait_for(cancelled.wait(), timeout=1)
 
+
 @pytest.mark.asyncio
 async def test_completed_plan_observed_after_deadline_is_rejected(monkeypatch) -> None:
     original_wait = asyncio.wait
@@ -240,3 +241,61 @@ async def test_completed_plan_observed_after_deadline_is_rejected(monkeypatch) -
         await wrapped.route(
             goal="Open an app", recent_user_turns=(), route_groups=_route_groups()
         )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_resistant_planner_result_is_discarded():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    class ResistantPlanner(RecordingPlanner):
+        async def route(self, **kwargs):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release.wait()
+                finished.set()
+                return ("app_ui",)
+
+    wrapped = LeaseAwareHandsPlanner(
+        ResistantPlanner(), lambda: True, call_timeout_seconds=0.02
+    )
+    task = asyncio.create_task(
+        wrapped.route(goal="Open app", recent_user_turns=(), route_groups=_route_groups())
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+    with pytest.raises(HandsPlanningError, match="timed out"):
+        await asyncio.wait_for(task, timeout=1)
+    release.set()
+    await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_atomic_worker_cancellation_waits_for_native_settlement():
+    import threading
+
+    from jarvis.voice.atomic_worker import run_atomic_worker
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def worker():
+        entered.set()
+        if not release.wait(timeout=2):
+            raise RuntimeError("worker not released")
+
+    task = asyncio.create_task(run_atomic_worker(worker))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
