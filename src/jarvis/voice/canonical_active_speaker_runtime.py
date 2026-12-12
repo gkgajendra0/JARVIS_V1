@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Callable
 from time import monotonic
 from typing import Any
@@ -1213,6 +1214,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         memory_runtime = self._memory_runtime
         capability_runtime = self._capability_runtime
         delivery_task: asyncio.Task[None] | None = None
+        authority_prewarm_task: asyncio.Task[None] | None = None
         if memory_runtime is not None:
             await memory_runtime.start()
             LOGGER.info(
@@ -1258,6 +1260,16 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 name="jarvis-work-delivery",
             )
         try:
+            if (
+                capability_runtime is not None
+                and os.getenv("JARVIS_LAB_PARALLEL_AUTHORITY_PREWARM") == "1"
+            ):
+                # Let the existing voice startup overlap infrastructure setup.
+                # The broker still serializes initialization and authorization.
+                authority_prewarm_task = asyncio.create_task(
+                    asyncio.to_thread(capability_runtime.prewarm_authority),
+                    name="jarvis-authority-prewarm",
+                )
             if self._project_memory is not None:
                 # Inside try: a denied Hello still releases memory below.
                 try:
@@ -1292,6 +1304,17 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 self._work_runtime.close()
             if self._personal_learning is not None:
                 await self._personal_learning.close()
+            if authority_prewarm_task is not None:
+                # Do not cancel to_thread: its worker may still own the broker.
+                # Join before closing so it cannot recreate resources after close.
+                outcome = await asyncio.gather(
+                    authority_prewarm_task, return_exceptions=True
+                )
+                if isinstance(outcome[0], BaseException):
+                    LOGGER.warning(
+                        "Capability authority prewarm failed | error_type=%s",
+                        type(outcome[0]).__name__,
+                    )
             if capability_runtime is not None:
                 capability_runtime.close()
             if self._research_service is not None:
