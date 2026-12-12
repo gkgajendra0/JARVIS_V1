@@ -103,6 +103,7 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._segments: list[_PlaybackSegment] = []
         self._last_completed_quality: PlaybackQualitySnapshot | None = None
         self._closed = False
+        self._capture_lock = asyncio.Lock()
 
     @property
     def started_segment_sequence(self) -> int:
@@ -218,15 +219,26 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         return self._resampler.push(frame)
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        generation = self._generation
+        async with self._capture_lock:
+            if generation != self._generation:
+                return
+            await self._capture_current_frame(frame, generation)
+
+    async def _capture_current_frame(
+        self, frame: rtc.AudioFrame, generation: int
+    ) -> None:
         if self._closed:
             return
         source = self._source
         if source is None:
             raise RuntimeError("MediaDevices audio output is not started")
-        await super().capture_frame(frame)
         for canonical in self._frames_at_canonical_rate(frame):
+            if self._closed or generation != self._generation:
+                return
+            await super().capture_frame(canonical)
             playback_started_at: float | None = None
-            if self._current_samples == 0:
+            if self._current_segment_sequence == 0:
                 self._current_started_at_wall = time.time()
                 self._current_started_at_monotonic = time.monotonic()
                 self._current_segment_sequence = self._next_segment_sequence
@@ -240,6 +252,14 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_energy_samples += sample_count
 
             await source.capture_frame(canonical)
+            if generation != self._generation:
+                # New captures cannot enter while this submission owns the lock.
+                # Clear the stale source tail without clearing newer audio.
+                if not self._closed:
+                    source.clear_queue()
+                return
+            if self._closed:
+                return
             self._current_samples += canonical.samples_per_channel
             player_buffered, player_active, player_stopped = (
                 self._observe_player_state()
@@ -378,7 +398,8 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         if source is not None:
             source.clear_queue()
 
-        had_current = self._current_samples > 0
+        # A first source submission can be in flight with zero accepted samples.
+        had_current = self._current_segment_sequence != 0
         current_sequence = self._current_segment_sequence
         current_samples = self._current_samples
         current_peak_abs = self._current_peak_abs
@@ -393,6 +414,8 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             current_position = min(duration, elapsed)
 
         self._generation += 1
+        self._resampler = None
+        self._resampler_input_rate = None
         self._segments.clear()
         self._current_samples = 0
         self._current_started_at_wall = 0.0

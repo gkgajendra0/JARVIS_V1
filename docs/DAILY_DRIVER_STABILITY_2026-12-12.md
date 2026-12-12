@@ -23,3 +23,12 @@ WinApp 0.7.1 PATH workaround verified 22 schema operations. Notepad open/close a
 5. Batch qualification after integration: exact-head pinned Ruff, full offline pytest, independent review, real OPA CI, Windows native playback and actual Hands/research behavior with matched timing. No merge, deploy, unattended startup or paid calls without owner authorization. Do not reopen paused memory.
 
 No local execution, tests, inference or explicit CI requests performed here. Automatic CI triggers may run; no result claimed.
+
+
+## Second implementation batch
+
+- Existing MediaDevices output now serializes frame submission, fences old generation completion after queue clear, completes an interrupted first in-flight segment and resets forward resampler state. This fixes a source-queue/accounting race, not proven downstream or physical speaker silence. Preserve AEC and native audio. No private SDK player-buffer mutation.
+- Closed sessions invalidate Hands leases; superseded fast/planned results cannot be reported as current. Planning failures get truthful bounded failure guidance. The production latency tool now specifies percent. Additional normalization timing distinguishes grounding from governed execution.
+- An already-running application returns the successful live status directly rather than polling again. Cold launch still resolves and verifies through the existing authority.
+- Research tool instructions agree with the conservative explicit reconfirmation policy. Automatic clarification continuity and browser-specific native actions remain open.
+- Added regression cases; no actual Windows/SDK execution or CI result claimed. Do not install this branch before consolidated review and qualification. Physical audible interruption and language consistency remain unqualified.

@@ -277,8 +277,9 @@ class ResearchAgentTools:
 
         Ordinary stable definitions and explanations should be answered directly. If
         this tool returns `status=research_not_warranted`, no network search ran: answer
-        from stable model knowledge and do not describe that result as a research
-        outage. For other `ok=false` results, say fresh verification was insufficient
+        stable questions directly. If the current turn answered a clarification for an
+        earlier explicit research request, ask for renewed search authorization rather
+        than present generic advice as research. Do not call this a research outage. For other `ok=false` results, say fresh verification was insufficient
         or unavailable. Never invent sources beyond the tool result.
         """
         del context

@@ -11,7 +11,12 @@ from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import StopResponse, ToolError
 
 from jarvis.capabilities.runtime import CapabilityRuntime
-from jarvis.conversation import ConversationRole, ConversationSession, ConversationTurn
+from jarvis.conversation import (
+    ConversationRole,
+    ConversationSession,
+    ConversationStatus,
+    ConversationTurn,
+)
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError
 from jarvis.voice.generic_grounded_hands import GenericGroundedVoiceHandsOrchestrator
@@ -249,7 +254,10 @@ class HandsGoalAgentTools:
         activity_epoch = turn.user_activity_epoch
 
         def is_current() -> bool:
-            if self._conversation.user_utterance_generation != generation:
+            if (
+                self._conversation.status is not ConversationStatus.ACTIVE
+                or self._conversation.user_utterance_generation != generation
+            ):
                 return False
             return activity_epoch is None or (
                 self._conversation.user_activity_epoch == activity_epoch
@@ -283,15 +291,22 @@ class HandsGoalAgentTools:
                         exc,
                     )
                 else:
-                    fast_result = await execute_fast_hint(
-                        orchestrator,
-                        session_id=self._conversation.session_id,
-                        goal=turn.text,
-                        recent_user_turns=recent_user_turns,
-                        operation_hint=operation_hint,
-                        parameters=fast_parameters,
-                    )
+                    try:
+                        fast_result = await execute_fast_hint(
+                            orchestrator,
+                            session_id=self._conversation.session_id,
+                            goal=turn.text,
+                            recent_user_turns=recent_user_turns,
+                            operation_hint=operation_hint,
+                            parameters=fast_parameters,
+                        )
+                    except HandsGoalSuperseded as exc:
+                        fast_result = self._superseded_result(str(exc))
                     if fast_result is not None:
+                        if not is_current():
+                            fast_result = self._superseded_result(
+                                "a newer activity or closed session replaced this computer goal"
+                            )
                         fast_result["canonical_user_turn_id"] = turn.turn_id
                         LOGGER.info(
                             "Hands voice goal latency | path=fast_hint | total_ms=%.1f",
@@ -317,7 +332,21 @@ class HandsGoalAgentTools:
                 result["goal"] = turn.text
                 result["canonical_user_turn_id"] = turn.turn_id
                 return result
+            except HandsPlanningError:
+                LOGGER.warning("Hands planning failed or exceeded its deadline")
+                result = {
+                    "ok": False,
+                    "status": "failed",
+                    "reason": (
+                        "Computer planning was unavailable or timed out. "
+                        "Do not assume the requested action completed."
+                    ),
+                }
 
+        if not is_current():
+            result = self._superseded_result(
+                "a newer activity or closed session replaced this computer goal"
+            )
         result["canonical_user_turn_id"] = turn.turn_id
         LOGGER.info(
             "Hands voice goal latency | path=planner | total_ms=%.1f",

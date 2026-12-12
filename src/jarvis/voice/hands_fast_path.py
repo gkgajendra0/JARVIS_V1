@@ -136,6 +136,7 @@ async def execute_fast_hint(
     if not latest:
         return None
 
+    normalize_started = time.perf_counter()
     try:
         parameter_model = parameter_model_for(operation)
         canonical_parameters = canonicalize_fast_parameters(operation, parameters)
@@ -158,6 +159,7 @@ async def execute_fast_hint(
         )
         return None
 
+    normalize_ms = (time.perf_counter() - normalize_started) * 1000
     started = time.perf_counter()
     result = await asyncio.to_thread(
         orchestrator._runtime.execute_operation,
@@ -175,11 +177,12 @@ async def execute_fast_hint(
     verified = bool(observation["verified"])
     LOGGER.info(
         "Hands fast path | operation=%s | status=%s | ok=%s | verified=%s | "
-        "execution_ms=%.1f | reason=%s",
+        "normalization_ms=%.1f | execution_ms=%.1f | reason=%s",
         normalized.operation,
         result.status.value,
         result.ok,
         verified,
+        normalize_ms,
         elapsed_ms,
         # Content-free cause, e.g. "Microsoft winapp CLI is not installed".
         (str(result.reason)[:160] if result.reason else "-"),

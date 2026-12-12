@@ -105,7 +105,8 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         ``pause_media``, ``open_app``, ``focus_window`` or ``set_display_brightness``.
         For those fast operations, ``parameters_json`` must be one JSON object containing
         only values explicitly stated in the current USER utterance; use ``{}`` when the
-        operation takes no parameters.
+        operation takes no parameters. For ``set_master_volume``, the field is
+        ``percent``, for example `{"percent": 30}`.
 
         Choose ``planner`` with ``parameters_json='{}'`` for every multi-step request,
         any task inside application content/UI, browser work, file/document writes,

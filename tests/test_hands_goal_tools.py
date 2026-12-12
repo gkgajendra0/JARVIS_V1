@@ -226,3 +226,22 @@ async def test_concurrent_missing_transcript_calls_clarify_only_once():
         == 1
     )
     assert fake.calls == []
+
+
+@pytest.mark.asyncio
+async def test_superseded_completed_hands_result_not_reported_as_current() -> None:
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Open Notepad")
+
+    class SupersededOrchestrator(FakeOrchestrator):
+        async def execute_goal(self, **kwargs):
+            conversation.begin_user_activity()
+            return await super().execute_goal(**kwargs)
+
+    tools = HandsGoalAgentTools(
+        runtime(), conversation, orchestrator=SupersededOrchestrator()
+    )
+    result = await tools.execute_goal()
+    assert result["status"] == "superseded"
+    assert result["ok"] is False
