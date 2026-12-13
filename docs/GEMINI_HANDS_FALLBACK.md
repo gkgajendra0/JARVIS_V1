@@ -46,3 +46,14 @@ guaranteeing availability or eliminating time spent on the initial free request.
   in full until settled.
 
 See `docs/PAID_PLANNER_2026-12-13.md`.
+
+## 13 Dec 2026, second pass (isolated lab qualification)
+
+* Hands one-shot paid triggers now include any free 5xx, lost connection, bounded
+  timeout and invalid structured response (no free cooldown recorded). A free
+  target already in an active non-quota cooldown also admits paid for Hands, so
+  Hands is never left without a usable target. 4xx rejections never reach paid.
+* An answered-but-invalid paid response settles its observed usage.
+* Routed Hands clients use pooled keep-alive connections per event loop.
+* The practical-acceptance lab enables paid only through the explicit, isolated
+  `-PaidHandsQualification` switch. See `docs/PAID_HANDS_LAB_2026-12-13.md`.

@@ -173,6 +173,8 @@ async def run_probe(probe: Probe, call, *, deadline_s: float) -> Probe:
         if isinstance(status, int):
             record["status"] = status
         record["error"] = redact(exc)[:240]
+        if "usage" not in record and getattr(exc, "usage", None):
+            record["usage"] = dict(exc.usage)  # answered but unusable: still billed
         if info is not None:
             record["quota_scope"] = info.scope
             record["quota_ids"] = list(info.quota_ids)
@@ -291,6 +293,12 @@ def _level(name: str) -> str | None:
     return None if name == "default" else name
 
 
+def _note_usage(usage) -> None:
+    record = _PROBE.get()
+    if record is not None and usage:
+        record["usage"] = dict(usage)
+
+
 def route_call(adapter, request: dict, thinking: str, route_group_indices: list[int]):
     async def call():
         adapter.route_thinking_level = _level(thinking)
@@ -299,6 +307,7 @@ def route_call(adapter, request: dict, thinking: str, route_group_indices: list[
             input_payload=request["input_payload"],
             response_model=request["response_model"],
         )
+        _note_usage(telemetry.usage)
         indices = list(getattr(telemetry.parsed, "group_indices", []) or [])
         return {
             "parse": "valid",
@@ -319,6 +328,9 @@ def plan_call(adapter, request: dict, thinking: str):
             input_payload=request["input_payload"],
             response_model=request["response_model"],
         )
+        # Record billed usage BEFORE semantic validation: a response that fails it
+        # (PlannerResponseError) was still answered and charged.
+        _note_usage(telemetry.usage)
         decision = materialize_planner_response(telemetry.parsed)
         action = getattr(decision, "action", None)
         correct = (

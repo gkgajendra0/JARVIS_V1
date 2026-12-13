@@ -307,6 +307,15 @@ def _gemini_usage(response: Any) -> tuple[dict[str, int], bool]:
     return result, True
 
 
+def _with_usage(error: Exception, usage: dict[str, int], observed: bool) -> Exception:
+    """An answered-but-unusable response was still billed: keep its token usage
+    (counts only, no content) so paid accounting settles the real cost."""
+
+    error.usage = dict(usage)  # type: ignore[attr-defined]
+    error.usage_observed = bool(observed)  # type: ignore[attr-defined]
+    return error
+
+
 class StructuredOutputClient(Protocol):
     provider_name: str
     model_name: str
@@ -806,14 +815,20 @@ class GeminiStructuredOutputClient:
         perf_timing.record("provider_call", elapsed_ms)
         output_text = getattr(response, "output_text", None)
         if not isinstance(output_text, str) or not output_text.strip():
-            raise StructuredOutputError(
-                "Gemini returned no structured Hands planner output"
+            raise _with_usage(
+                StructuredOutputError(
+                    "Gemini returned no structured Hands planner output"
+                ),
+                usage,
+                usage_seen,
             )
         try:
             parsed = response_model.model_validate_json(output_text)
         except ValidationError as exc:
-            raise StructuredOutputError(
-                "Gemini returned invalid Hands planner output"
+            raise _with_usage(
+                StructuredOutputError("Gemini returned invalid Hands planner output"),
+                usage,
+                usage_seen,
             ) from exc
         usage, usage_observed = _gemini_usage(response)
         return StructuredOutputTelemetry(
@@ -838,6 +853,7 @@ class RoutedStructuredOutputClient:
         max_output_tokens=4096,
         free_output_tokens=None,
         chatgpt_plan_model=None,
+        pooled_connection=False,
     ):
         if type(max_output_tokens) is not int or max_output_tokens <= 0:
             raise ValueError(
@@ -851,9 +867,50 @@ class RoutedStructuredOutputClient:
         self.model_name = chatgpt_plan_model or model
         self.max_output_tokens = max_output_tokens
         self.free_output_tokens = free_output_tokens
+        self.pooled_connection = bool(pooled_connection)
         self.router = routing_runtime.router_for(
             role, model, chatgpt_plan_model=chatgpt_plan_model
         )
+
+    def _gemini_targets(self):
+        return tuple(
+            t for t in self.router.target_registry.all() if t.provider_id == "gemini"
+        )
+
+    async def warm_connection(self, *, min_interval_seconds: float = 30.0) -> bool:
+        """Warm the pooled connection of each routed Gemini client (free and, when
+        configured, paid): an unauthenticated HEAD, never a model call or quota."""
+
+        if not self.pooled_connection:
+            return False
+        from jarvis.model_routing.invoker import ROUTED_POOLED_CONNECTION
+
+        token = ROUTED_POOLED_CONNECTION.set(True)
+        warmed = False
+        try:
+            for target in self._gemini_targets():
+                try:
+                    adapter = self.router.adapter_registry.require(target.adapter_id)
+                    client = adapter._client_for(
+                        target, max_output_tokens=self.max_output_tokens
+                    )
+                    warm = getattr(client, "warm_connection", None)
+                    if callable(warm):
+                        warmed = (
+                            bool(await warm(min_interval_seconds=min_interval_seconds))
+                            or warmed
+                        )
+                except Exception as exc:  # noqa: BLE001 - warm-up is best effort
+                    LOGGER.info(
+                        "Routed planner warm skipped | slot=%s | %s",
+                        "paid"
+                        if target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
+                        else "free",
+                        type(exc).__name__,
+                    )
+        finally:
+            ROUTED_POOLED_CONNECTION.reset(token)
+        return warmed
 
     async def parse(self, **kwargs):
         return (await self.parse_with_telemetry(**kwargs)).parsed
@@ -930,6 +987,33 @@ class RoutedStructuredOutputClient:
             scope_kind=scope_kind,
             scope_id=scope_id,
         )
+        from jarvis.model_routing.invoker import ROUTED_POOLED_CONNECTION
+
+        token = ROUTED_POOLED_CONNECTION.set(self.pooled_connection)
+        try:
+            return await self._invoke(
+                request=request,
+                system_prompt=system_prompt,
+                input_payload=input_payload,
+                response_model=response_model,
+                exposure=exposure,
+                before_dispatch=before_dispatch,
+                scope_kind=scope_kind,
+            )
+        finally:
+            ROUTED_POOLED_CONNECTION.reset(token)
+
+    async def _invoke(
+        self,
+        *,
+        request,
+        system_prompt,
+        input_payload,
+        response_model,
+        exposure,
+        before_dispatch,
+        scope_kind,
+    ):
         return await self.runtime.invoker.invoke_scoped_structured(
             router=self.router,
             request=request,

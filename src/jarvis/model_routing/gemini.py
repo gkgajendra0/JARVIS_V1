@@ -213,7 +213,9 @@ def build_gemini_role_targets(
 
 
 def gemini_paid_fallback_allowed(failure, *, source_target: ModelTarget) -> bool:
-    """Admit Free quota pressure, plus explicit HTTP 503 for Hands planning."""
+    """Admit Free quota pressure; for Hands planning also one-shot non-quota
+    failures of the free attempt (5xx, bounded timeout, lost connection,
+    invalid structured response)."""
     from jarvis.provider_resilience import ProviderFailure, ProviderFailureKind
 
     return (
@@ -236,23 +238,49 @@ def gemini_paid_fallback_allowed(failure, *, source_target: ModelTarget) -> bool
                 and "hands_planning" in source_target.capabilities
             )
             or (
-                # Hands only: a free attempt that exceeded its bounded deadline
-                # (or a provider 408/504) admits one paid attempt for that
-                # invocation. Like a 503 it is not quota pressure, so it never
-                # creates a persistent free cooldown.
-                failure.status_code in {None, 408, 504}
-                and failure.kind is ProviderFailureKind.TIMEOUT
-                and "hands_planning" in source_target.capabilities
+                # Hands only: the free attempt produced no usable answer for this
+                # invocation - its bounded deadline expired (or 408/504), a 5xx,
+                # a lost connection, or a structurally invalid response. One paid
+                # attempt for that invocation; like a 503 this is not quota
+                # pressure and never creates a persistent free cooldown (a free
+                # non-quota cooldown would otherwise leave Hands with neither
+                # target: paid requires evidence, free is excluded).
+                "hands_planning" in source_target.capabilities
+                and (
+                    (
+                        failure.kind is ProviderFailureKind.TIMEOUT
+                        and failure.status_code in {None, 408, 504}
+                    )
+                    or (
+                        failure.kind
+                        in {
+                            ProviderFailureKind.SERVICE_UNAVAILABLE,
+                            ProviderFailureKind.PROVIDER_SERVER_ERROR,
+                        }
+                        and isinstance(failure.status_code, int)
+                        and 500 <= failure.status_code <= 599
+                    )
+                    or (
+                        failure.kind
+                        in {
+                            ProviderFailureKind.CONNECTION_LOST,
+                            ProviderFailureKind.RESPONSE_CONTRACT_INVALID,
+                        }
+                    )
+                )
             )
         )
     )
 
 
 def gemini_one_shot_fallback(failure) -> bool:
-    """503/timeout admit one paid attempt without recording free pressure."""
+    """Non-quota failures admit one paid attempt without recording free pressure."""
     from jarvis.provider_resilience import ProviderFailureKind
 
     return failure.kind in {
         ProviderFailureKind.SERVICE_UNAVAILABLE,
         ProviderFailureKind.TIMEOUT,
+        ProviderFailureKind.PROVIDER_SERVER_ERROR,
+        ProviderFailureKind.CONNECTION_LOST,
+        ProviderFailureKind.RESPONSE_CONTRACT_INVALID,
     }

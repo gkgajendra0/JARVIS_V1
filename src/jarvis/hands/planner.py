@@ -351,6 +351,7 @@ def build_hands_planner(
                 model=model_name,
                 max_output_tokens=paid_output_tokens,
                 chatgpt_plan_model=chatgpt_plan_model if chatgpt_plan_enabled else None,
+                pooled_connection=pooled_connection,
             )
         )
     if chatgpt_plan_enabled:

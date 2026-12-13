@@ -8,8 +8,11 @@ import inspect
 import json
 import logging
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from pydantic import BaseModel
@@ -89,8 +92,46 @@ class ScopedModelInvocationContext:
 # Recorded free-attempt outcomes that admit exactly one paid Hands attempt in the
 # same invocation (no persistent pressure).
 HANDS_ONE_SHOT_FAILURE_CLASSES = frozenset(
-    {"service_unavailable_http_503", "hands_free_attempt_timeout"}
+    {
+        "service_unavailable_http_503",
+        "hands_free_attempt_timeout",
+        "hands_free_service_unavailable",
+        "hands_free_provider_server_error",
+        "hands_free_connection_lost",
+        "hands_free_response_contract_invalid",
+    }
 )
+
+
+_HANDS_UNUSABLE_FREE_KINDS = frozenset(
+    {
+        "service_unavailable",
+        "provider_server_error",
+        "connection_lost",
+        "response_contract_invalid",
+        "timeout",
+    }
+)
+
+
+def _hands_free_unusable(target, pressure, now: float) -> bool:
+    """Hands only: the paired free target is in an active non-quota cooldown.
+
+    The router then excludes free; without this, Hands would have no usable
+    target at all (paid demanded quota evidence). The paid attempt stays bounded
+    by the same reservation, caps and once-only invocation rules.
+    """
+
+    from jarvis.model_routing.eligibility import TargetHealthEligibility
+
+    return (
+        "hands_planning" in target.capabilities
+        and pressure is not None
+        and pressure.state is TargetHealthEligibility.COOLDOWN
+        and pressure.last_failure_kind in _HANDS_UNUSABLE_FREE_KINDS
+        and pressure.cooldown_until_epoch is not None
+        and now < pressure.cooldown_until_epoch
+    )
 
 
 class FreeAttemptDeadlineExceeded(RuntimeError):
@@ -110,14 +151,39 @@ class RoutedInferenceFailure(RuntimeError):
 StructuredClientFactory = Callable[[str, str], StructuredOutputClient]
 
 
+# Set by the Hands routed client running on the long-lived voice event loop: the
+# routed free/paid planner clients then use the same pooled keep-alive TLS
+# connection as the direct planner (the paid benchmark measured pooled clients;
+# SDK-managed clients drop idle connections after ~5 s, so each voice command
+# minutes apart paid a new TCP+TLS handshake). Keyed by event loop: a pooled
+# connection is never reused across loops.
+ROUTED_POOLED_CONNECTION: ContextVar[bool] = ContextVar(
+    "jarvis_routed_pooled_connection", default=False
+)
+
+
+def _loop_token(loop) -> str:
+    """Stable identity of one event loop (``id()`` can be reused after a loop is
+    garbage-collected; a pooled connection must never outlive its loop)."""
+
+    token = getattr(loop, "_jarvis_pool_token", None)
+    if token is None:
+        token = uuid.uuid4().hex
+        loop._jarvis_pool_token = token
+    return token
+
+
 def _default_client_factory(
     provider: str,
     model: str,
     *,
     credential_ref: str | None = None,
     max_output_tokens: int | None = None,
+    pooled_connection: bool = False,
 ) -> StructuredOutputClient:
     options = {}
+    if pooled_connection:
+        options["pooled_connection"] = True
     if credential_ref is not None:
         options["credential_ref"] = credential_ref
     if max_output_tokens is not None:
@@ -180,6 +246,7 @@ class StructuredOutputModelAdapter:
                 else resolve_target_api_key(target)
             )
             generation = hashlib.sha256(key.encode()).digest()
+        pooled = default and ROUTED_POOLED_CONNECTION.get()
         cache_key = (
             target.target_id,
             target.model_id,
@@ -188,6 +255,11 @@ class StructuredOutputModelAdapter:
             generation,
             max_output_tokens,
         )
+        if pooled:
+            try:
+                cache_key += ("pooled", _loop_token(asyncio.get_running_loop()))
+            except RuntimeError:
+                pooled = False
         client = self._clients.get(cache_key)
         if client is None:
             if self._target_client_factory is not None:
@@ -200,6 +272,7 @@ class StructuredOutputModelAdapter:
                     target.model_id,
                     credential_ref=target.credential_ref,
                     max_output_tokens=max_output_tokens,
+                    **({"pooled_connection": True} if pooled else {}),
                 )
             else:
                 if (
@@ -373,7 +446,10 @@ class ModelInvoker:
             )
         if not hands_503_admitted and (
             pressure is None
-            or pressure.last_failure_kind not in {"quota_exhausted", "rate_limited"}
+            or (
+                pressure.last_failure_kind not in {"quota_exhausted", "rate_limited"}
+                and not _hands_free_unusable(target, pressure, float(self._clock()))
+            )
         ):
             raise PaidBudgetDenied(
                 "No eligible Free pressure authorizes Paid admission"
@@ -441,12 +517,26 @@ class ModelInvoker:
                 request_context=request_context,
                 max_output_tokens=bound,
             )
-        except BaseException:
+        except BaseException as exc:
+            # An answered but unusable response (HTTP 200, invalid structure) is
+            # billed: settle its observed usage. Without complete usage the
+            # reservation stays fully counted and the budget needs reconciliation.
+            usage, complete = _paid_structured_usage(
+                SimpleNamespace(
+                    usage={
+                        k: v
+                        for k, v in dict(getattr(exc, "usage", None) or {}).items()
+                        if type(v) is int and v >= 0
+                    },
+                    usage_observed=getattr(exc, "usage_observed", False) is True,
+                )
+            )
             self.paid_budget.settle(
                 reservation_id=reservation.reservation_id,
-                usage={},
-                usage_complete=False,
-                event_id=request_context.attempt_id + ":unavailable",
+                usage=usage if complete else {},
+                usage_complete=complete,
+                event_id=request_context.attempt_id
+                + (":invalid_response" if complete else ":unavailable"),
             )
             raise
         usage, complete = _paid_structured_usage(result)
@@ -554,9 +644,12 @@ class ModelInvoker:
                 else:
                     eligible = (
                         pressure is not None
-                        and pressure.last_failure_kind
-                        in {"quota_exhausted", "rate_limited"}
                         and pressure.state is TargetHealthEligibility.COOLDOWN
+                        and (
+                            pressure.last_failure_kind
+                            in {"quota_exhausted", "rate_limited"}
+                            or _hands_free_unusable(target, pressure, now)
+                        )
                     )
                 if not eligible:
                     raise PaidBudgetDenied(
@@ -710,11 +803,15 @@ class ModelInvoker:
                 failure_class = "service_unavailable_http_503"
             elif (
                 failure is not None
-                and failure.kind is ProviderFailureKind.TIMEOUT
                 and request.scope_kind == "hands"
+                and gemini_one_shot_fallback(failure)
                 and gemini_paid_fallback_allowed(failure, source_target=target)
             ):
-                failure_class = "hands_free_attempt_timeout"
+                failure_class = (
+                    "hands_free_attempt_timeout"
+                    if failure.kind is ProviderFailureKind.TIMEOUT
+                    else f"hands_free_{failure.kind.value}"
+                )
             store.record_scoped_attempt(
                 ScopedRoutingAttempt(
                     scope_kind=request.scope_kind,

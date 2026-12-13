@@ -2,7 +2,8 @@
 
 Run only through ``Start-JarvisPracticalAcceptance.ps1``: frozen commit in a detached
 worktree, the existing Python environment, a separate lab profile with its own
-memory and audit storage, Free-only Gemini (paid fallback must be disabled), research
+memory and audit storage, Free-only Gemini (paid fallback must be disabled unless
+the owner passes the explicit, isolated paid-Hands switch - paid_hands_lab.py), research
 withheld (only ``use_computer`` and ``enter_standby`` are exposed), personal learning
 and background work off. Production configuration, memory and the installed runtime
 are never modified.
@@ -53,6 +54,13 @@ def main() -> None:
     parser.add_argument("--paid-dry-run", action="store_true")
     parser.add_argument("--paid-repeat", type=int, default=2)
     parser.add_argument("--inr-per-usd", type=float, default=None)
+    # Owner-authorized, isolated paid Hands qualification (paid_hands_lab.py).
+    parser.add_argument("--paid-hands", action="store_true")
+    parser.add_argument("--paid-pricing", type=Path, default=None)
+    parser.add_argument("--paid-daily-cap-inr", type=float, default=50.0)
+    parser.add_argument("--paid-monthly-cap-inr", type=float, default=200.0)
+    parser.add_argument("--paid-ceiling-inr", type=float, default=200.0)
+    parser.add_argument("--paid-hands-qualification", type=Path, default=None)
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -121,6 +129,39 @@ def main() -> None:
             raise SystemExit(planner_diagnostic.main(paid_args))
         if config.gemini_fallback.enabled:
             raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
+        paid_lab = None
+        if args.paid_hands or args.paid_hands_qualification is not None:
+            # The only path to paid in this lab: explicit owner switch, Hands scope,
+            # lab-only budget and store, reviewed pricing. Production untouched.
+            import json
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import paid_hands_lab
+
+            config, paid_lab = paid_hands_lab.isolated_paid_hands_config(
+                config,
+                lab_root=profile.parent,
+                commit=args.commit,
+                pricing=args.paid_pricing,
+                daily_cap_inr=args.paid_daily_cap_inr,
+                monthly_cap_inr=args.paid_monthly_cap_inr,
+                ceiling_inr=args.paid_ceiling_inr,
+            )
+            print("PAID HANDS QUALIFICATION (lab only):")
+            print(json.dumps(paid_lab, indent=2))
+        if args.paid_hands_qualification is not None:
+            import paid_hands_qualification
+
+            log_path = profile.parent / f"acceptance-{args.run_label}.jsonl"
+            configure_logging(config.log_level, jsonl_path=log_path)
+            raise SystemExit(
+                paid_hands_qualification.main(
+                    ["--out-dir", str(args.paid_hands_qualification)],
+                    config=config,
+                    lab_summary=paid_lab,
+                )
+            )
         if args.planner_diagnostic is not None:
             import sys
 
@@ -182,7 +223,12 @@ def main() -> None:
         print("Isolated profile:", profile)
         print("Isolated memory:", database)
         print("Log:", log_path)
-        print("Gemini paid fallback:", config.gemini_fallback.enabled)
+        print(
+            "Gemini paid fallback:",
+            "HANDS ONLY (owner-authorized lab qualification)"
+            if paid_lab is not None
+            else False,
+        )
         print("Research tool: withheld; allowed tools:", ", ".join(sorted(LAB_TOOLS)))
         print("Direct audio comparison:", args.direct_audio)
         print(
@@ -208,7 +254,16 @@ def main() -> None:
         ):
             print(f"{name}:", os.environ.get(name, "(default)"))
         print("Press Ctrl+C to stop.")
-        asyncio.run(run(config))
+        try:
+            asyncio.run(run(config))
+        finally:
+            if paid_lab is not None:
+                import paid_hands_lab
+
+                ledger = profile.parent / f"paid-hands-ledger-{args.run_label}.json"
+                summary = paid_hands_lab.write_ledger(config, ledger)
+                print("Paid Hands ledger:", ledger)
+                print(json.dumps(summary, indent=2, default=str))
 
 
 if __name__ == "__main__":

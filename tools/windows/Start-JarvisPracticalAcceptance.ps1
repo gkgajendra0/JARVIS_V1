@@ -49,6 +49,18 @@ param(
     [ValidateRange(1, 3)][int]$PaidRepeat = 2,
     # Owner-reviewed INR per USD for the pricing candidate file (optional).
     [ValidateRange(0.0, 200.0)][double]$InrPerUsd = 0,
+    # OWNER-AUTHORIZED isolated paid Hands qualification (this lab only): paid
+    # fallback for Hands planning only (Gemini Live stays free-only), lab budget
+    # with daily/monthly caps, reviewed pricing. Step 1 runs the scripted
+    # production-routing qualification (no execution); step 2 the voice acceptance
+    # with Authority/OPA unchanged; step 3 the consolidated report.
+    [switch]$PaidHandsQualification,
+    [ValidateRange(1.0, 1000.0)][double]$PaidDailyCapInr = 50,
+    [ValidateRange(1.0, 1000.0)][double]$PaidMonthlyCapInr = 200,
+    [ValidateRange(1.0, 1000.0)][double]$PaidCeilingInr = 200,
+    [string]$PaidPricingFile = "",
+    # Scripted qualification only (skip the voice step).
+    [switch]$SkipVoice,
     [string]$BenchmarkLevels = "default,minimal,low",
     # Record the fictional ASR prompt set into this directory.
     [string]$RecordAsrPrompts = "",
@@ -117,6 +129,30 @@ try {
         if (Test-Path $rec) { Write-Host "Recommendation (lab only):"; Get-Content $rec } else { Write-Host "No configuration met the production deadlines; no recommendation written." }
         return
     }
+    $paidLabArgs = @()
+    if ($PaidHandsQualification) {
+        if (-not [Environment]::GetEnvironmentVariable("JARVIS_GEMINI_PAID_API_KEY", "Process") -and -not [Environment]::GetEnvironmentVariable("JARVIS_GEMINI_PAID_API_KEY", "User")) {
+            throw "JARVIS_GEMINI_PAID_API_KEY is not set; nothing enabled or sent."
+        }
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $paidLabArgs = @("--paid-daily-cap-inr", $PaidDailyCapInr.ToString($inv), "--paid-monthly-cap-inr", $PaidMonthlyCapInr.ToString($inv), "--paid-ceiling-inr", $PaidCeilingInr.ToString($inv))
+        if ($PaidPricingFile) { $paidLabArgs += @("--paid-pricing", [IO.Path]::GetFullPath($PaidPricingFile)) }
+        $env:JARVIS_COMTYPES_GEN_DIR = Join-Path $profile "comtypes-gen"
+        Write-Host "STEP 1/3: scripted paid-Hands qualification through the production routing path (no execution)."
+        Write-Host ("Spending bounded by lab caps: daily Rs {0}, monthly Rs {1}, lifetime Rs {2}." -f $PaidDailyCapInr, $PaidMonthlyCapInr, $PaidCeilingInr)
+        Push-Location $source
+        try {
+            & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_lab.py") --source $source --profile $profile --commit $Commit --run-label ("paid-hands-scripted-" + (Get-Date -Format "yyyyMMdd-HHmmss")) --paid-hands-qualification $resolvedLab @paidLabArgs
+            if ($LASTEXITCODE -ne 0) { throw "Scripted paid-Hands qualification failed; files retained." }
+        } finally { Pop-Location }
+        $scripted = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-qualification-*.md" | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($scripted) { Write-Host "Scripted report: $($scripted.FullName)" }
+        if ($SkipVoice) { if ($scripted) { Start-Process $scripted.FullName }; return }
+        Write-Host ""
+        Write-Host "STEP 2/3: voice acceptance with paid Hands (Live stays free-only). Speak the checklist in docs\PAID_HANDS_LAB_2026-12-13.md, then Ctrl+C."
+        $NoPlannerRecommendation = $true
+        $RunLabel = "paid-hands-voice"
+    }
     if ($PaidPlannerBenchmark) {
         $paidArgs = @("-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"), "--source", $source, "--profile", $profile, "--commit", $Commit, "--run-label", "paid-planner-benchmark", "--paid-planner-benchmark", $resolvedLab, "--paid-repeat", "$PaidRepeat")
         if ($PaidMaxUsd -gt 0) { $paidArgs += @("--paid-max-usd", $PaidMaxUsd.ToString([Globalization.CultureInfo]::InvariantCulture)) }
@@ -164,6 +200,7 @@ try {
         "--run-label", ("{0}-{1}" -f $RunLabel, $stamp)
     )
     if ($DirectAudio) { $arguments += "--direct-audio" }
+    if ($PaidHandsQualification) { $arguments += @("--paid-hands") + $paidLabArgs }
     $recommendation = Join-Path $resolvedLab "planner-recommendation.json"
     if ((Test-Path $recommendation) -and -not $NoPlannerRecommendation) {
         $arguments += @("--planner-recommendation", $recommendation)
@@ -171,6 +208,22 @@ try {
     Push-Location $source
     try { & $python @arguments; if ($LASTEXITCODE -ne 0) { throw "Lab run failed; its files are retained." } }
     finally { Pop-Location }
+    if ($PaidHandsQualification) {
+        Write-Host "STEP 3/3: consolidated report."
+        $logs = @(Get-ChildItem -Path $resolvedLab -Recurse -Filter "acceptance-paid-hands-voice-*.jsonl" | ForEach-Object FullName)
+        $out = Join-Path $resolvedLab ("paid-hands-acceptance-report-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".md")
+        if ($logs.Count -gt 0) { & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_report.py") @logs --out $out }
+        $ledger = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-ledger-*.json" | Sort-Object LastWriteTime | Select-Object -Last 1
+        $scripted = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-qualification-*.md" | Sort-Object LastWriteTime | Select-Object -Last 1
+        if (Test-Path $out) {
+            Add-Content -Path $out -Value "`n## Scripted production-routing qualification`n"
+            if ($scripted) { Add-Content -Path $out -Value (Get-Content $scripted.FullName -Raw) }
+            Add-Content -Path $out -Value "`n## Paid Hands ledger after the voice run`n`n``````json"
+            if ($ledger) { Add-Content -Path $out -Value (Get-Content $ledger.FullName -Raw) }
+            Add-Content -Path $out -Value "``````"
+            Write-Host "Consolidated report: $out"; Start-Process $out
+        }
+    }
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], "Process") }
     $after = (& $git -C $RepoRoot rev-parse HEAD).Trim()

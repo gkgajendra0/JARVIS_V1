@@ -175,6 +175,70 @@ def actual_cost_usd(usage: dict | None, model: str, today, bound: float) -> floa
     return (incoming * inp + generated * out) / 1_000_000
 
 
+def request_cost_usd(record: dict, model: str, today, bound: float) -> float:
+    """Conservative per-request cost.
+
+    * usage reported (including answered-but-invalid responses) -> priced usage;
+    * HTTP 2xx without usage, or sent without any answer -> the full bound
+      (13 Dec: three HTTP 200 PlannerResponseError results had been counted as $0);
+    * HTTP error status (4xx/5xx: not billed) or never sent -> $0.
+    """
+
+    if record.get("usage"):
+        return actual_cost_usd(record["usage"], model, today, bound)
+    status = record.get("status")
+    if record.get("outcome") == "ok":
+        return bound
+    if isinstance(status, int):
+        return bound if 200 <= status < 300 else 0.0
+    return bound if "sent_ms" in record else 0.0
+
+
+def reaccount(path: Path) -> dict[str, Any]:
+    """Re-price an existing benchmark JSON conservatively; sends nothing."""
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    meta = data.get("captured", {})
+    sizes = {
+        "route": int(meta["route_input_bound_bytes"]),
+        "plan": int(meta["plan_input_bound_bytes"]),
+    }
+    cap = int(
+        str(data.get("environment", {}).get("output cap per request", "2048")).split()[
+            0
+        ]
+    )
+    stamp = data.get("environment", {}).get("benchmark date")
+    today = dt.date.fromisoformat(stamp) if stamp else dt.date(2026, 12, 13)
+    before = after = 0.0
+    changed = []
+    for pair in data.get("pairs", []):
+        model = pair["config"].split(" / ")[0]
+        inp, out = price(model, today)
+        for kind in ("route", "plan"):
+            record = pair.get(kind) or {}
+            if not record:
+                continue
+            bound = (sizes[kind] * inp + cap * out) / 1_000_000
+            old = float(record.get("cost_usd", 0.0))
+            new = request_cost_usd(record, model, today, bound)
+            before += old
+            after += new
+            if abs(new - old) > 1e-12:
+                changed.append(
+                    {
+                        "config": pair["config"],
+                        "run": pair.get("run"),
+                        "call": kind,
+                        "outcome": record.get("outcome"),
+                        "status": record.get("status"),
+                        "reported_usd": old,
+                        "conservative_usd": new,
+                    }
+                )
+    return {"reported_usd": before, "conservative_usd": after, "changed": changed}
+
+
 def build_paid_adapter(model: str, transport: str, cap: int):
     from jarvis.hands.provider_adapters import build_structured_output_client
 
@@ -409,6 +473,7 @@ async def run(args) -> int:
         "price source": PRICE_SOURCE,
         "output cap per request": f"{args.max_output_tokens} tokens",
         "pacing": f"{args.interval:.1f} s between requests",
+        "benchmark date": today.isoformat(),
     }
     route_request, plan_request, meta = await diag.capture_real_requests(args.goal)
     route_bytes, plan_bytes = request_bytes(route_request), request_bytes(plan_request)
@@ -496,14 +561,7 @@ async def run(args) -> int:
             probe = diag.Probe(kind, kind, c.model, c.transport, c.thinking, "pooled")
             await diag.run_probe(probe, call, deadline_s=args.observe)
             record = probe.record
-            if record.get("outcome") == "ok":
-                cost = actual_cost_usd(record.get("usage"), c.model, today, bound)
-            elif record.get("status"):
-                cost = 0.0  # the provider answered with an error status
-            elif "sent_ms" in record:
-                cost = bound  # sent, no answer: count the full bound
-            else:
-                cost = 0.0  # never left this PC
+            cost = request_cost_usd(record, c.model, today, bound)
             record["cost_usd"] = cost
             observed_max[c.model] = max(observed_max.get(c.model, 0.0), cost)
             spent += record["cost_usd"]
@@ -596,6 +654,13 @@ async def run(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--reaccount"]:
+        if len(argv) != 2:
+            raise SystemExit("--reaccount <paid-planner-benchmark-*.json>")
+        result = reaccount(Path(argv[1]))
+        print(json.dumps(result, indent=2))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS))
