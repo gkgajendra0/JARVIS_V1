@@ -45,6 +45,8 @@ def main() -> None:
     parser.add_argument("--direct-audio", action="store_true")
     parser.add_argument("--planner-benchmark", type=Path, default=None)
     parser.add_argument("--benchmark-levels", default="default,minimal,low")
+    parser.add_argument("--planner-diagnostic", type=Path, default=None)
+    parser.add_argument("--planner-recommendation", type=Path, default=None)
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -91,6 +93,42 @@ def main() -> None:
         )
         if config.gemini_fallback.enabled:
             raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
+        if args.planner_diagnostic is not None:
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import planner_diagnostic
+
+            raise SystemExit(
+                planner_diagnostic.main(
+                    [
+                        "--out-dir",
+                        str(args.planner_diagnostic),
+                        "--model",
+                        config.hands_planner_model or "gemini-3.5-flash",
+                    ]
+                )
+            )
+        if args.planner_recommendation is not None:
+            # Evidence from planner_diagnostic.py, applied to THIS lab run only.
+            import json
+
+            recommendation = json.loads(
+                args.planner_recommendation.read_text(encoding="utf-8")
+            )
+            config = replace(config, hands_planner_model=recommendation["model"])
+            os.environ["JARVIS_HANDS_PLANNER_TRANSPORT"] = recommendation["transport"]
+            for kind in ("route", "plan"):
+                name = f"JARVIS_HANDS_{kind.upper()}_THINKING_LEVEL"
+                level = recommendation[f"{kind}_thinking"]
+                if not os.environ.get(name):  # an explicit launcher switch wins
+                    if level == "default":
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = level
+            print(
+                "Planner recommendation applied (lab only):", json.dumps(recommendation)
+            )
         if args.planner_benchmark is not None:
             import sys
 
@@ -127,7 +165,9 @@ def main() -> None:
             "Local barge-in fallback:",
             os.environ.get("JARVIS_LOCAL_BARGE_IN_FALLBACK", "0") == "1",
         )
+        print("Hands planner model:", config.hands_planner_model or "(default)")
         for name in (
+            "JARVIS_HANDS_PLANNER_TRANSPORT",
             "JARVIS_STARTUP_PREWARM",
             "JARVIS_GEMINI_SILENCE_MS",
             "JARVIS_HANDS_ROUTE_THINKING_LEVEL",

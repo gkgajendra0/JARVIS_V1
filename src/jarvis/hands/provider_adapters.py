@@ -203,6 +203,50 @@ def configured_thinking_level(kind: str) -> str | None:
     return value
 
 
+PLANNER_TRANSPORTS = frozenset({"interactions", "generate_content"})
+PLANNER_TRANSPORT_ENV = "JARVIS_HANDS_PLANNER_TRANSPORT"
+
+
+def configured_planner_transport() -> str:
+    """``JARVIS_HANDS_PLANNER_TRANSPORT``; unset keeps the Interactions API.
+
+    ``generate_content`` sends the identical system prompt, input and JSON schema
+    through ``models.generate_content`` instead of ``/v1beta/interactions``. Which
+    transport is used is decided from owner-run provider evidence
+    (``tools/windows/planner_diagnostic.py``), not by default.
+    """
+
+    value = os.environ.get(PLANNER_TRANSPORT_ENV, "").strip().lower()
+    if not value:
+        return "interactions"
+    if value not in PLANNER_TRANSPORTS:
+        raise ValueError(f"unsupported Hands planner transport: {value}")
+    return value
+
+
+class _GenerateContentResult:
+    """``generate_content`` response in the shape the planner adapter reads."""
+
+    def __init__(self, response: Any) -> None:
+        self.output_text = getattr(response, "text", None)
+        metadata = getattr(response, "usage_metadata", None)
+        self.usage = (
+            None
+            if metadata is None
+            else {
+                "total_input_tokens": getattr(metadata, "prompt_token_count", None),
+                "total_output_tokens": getattr(
+                    metadata, "candidates_token_count", None
+                ),
+                "total_tokens": getattr(metadata, "total_token_count", None),
+                "total_cached_tokens": getattr(
+                    metadata, "cached_content_token_count", None
+                ),
+                "total_thought_tokens": getattr(metadata, "thoughts_token_count", None),
+            }
+        )
+
+
 def _gemini_usage(response: Any) -> tuple[dict[str, int], bool]:
     usage = _field(response, "usage")
     if usage is None:
@@ -483,11 +527,24 @@ class GeminiStructuredOutputClient:
         route_thinking_level: str | None = None,
         plan_thinking_level: str | None = None,
         http_client: Any | None = None,
+        transport: str = "interactions",
     ) -> None:
+        if transport not in PLANNER_TRANSPORTS:
+            raise ValueError(f"unsupported Hands planner transport: {transport}")
         aio = getattr(client, "aio", None)
-        interactions = getattr(aio, "interactions", None)
-        if interactions is None or not callable(getattr(interactions, "create", None)):
-            raise TypeError("client must expose aio.interactions.create")
+        if transport == "interactions":
+            interactions = getattr(aio, "interactions", None)
+            if interactions is None or not callable(
+                getattr(interactions, "create", None)
+            ):
+                raise TypeError("client must expose aio.interactions.create")
+        else:
+            models = getattr(aio, "models", None)
+            if models is None or not callable(
+                getattr(models, "generate_content", None)
+            ):
+                raise TypeError("client must expose aio.models.generate_content")
+        self.transport = transport
         for level in (route_thinking_level, plan_thinking_level):
             if level is not None and level not in THINKING_LEVELS:
                 raise ValueError(f"unsupported Gemini thinking level: {level}")
@@ -515,6 +572,13 @@ class GeminiStructuredOutputClient:
         response_model: type[BaseModel],
         bounded: dict[str, Any],
     ) -> Any:
+        if self.transport == "generate_content":
+            return await self._generate_content(
+                input_payload=input_payload,
+                system_prompt=system_prompt,
+                response_model=response_model,
+                bounded=bounded,
+            )
         return await self._client.aio.interactions.create(
             model=self.model_name,
             input=json.dumps(
@@ -532,6 +596,37 @@ class GeminiStructuredOutputClient:
             store=False,
             **bounded,
         )
+
+    async def _generate_content(
+        self,
+        *,
+        input_payload: dict[str, Any],
+        system_prompt: str,
+        response_model: type[BaseModel],
+        bounded: dict[str, Any],
+    ) -> Any:
+        from google.genai import types
+
+        generation = dict(bounded.get("generation_config") or {})
+        config: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "response_mime_type": "application/json",
+            "response_json_schema": response_model.model_json_schema(),
+        }
+        if "max_output_tokens" in generation:
+            config["max_output_tokens"] = generation["max_output_tokens"]
+        if "thinking_level" in generation:
+            config["thinking_config"] = types.ThinkingConfig(
+                thinking_level=generation["thinking_level"]
+            )
+        response = await self._client.aio.models.generate_content(
+            model=self.model_name,
+            contents=json.dumps(
+                input_payload, ensure_ascii=False, sort_keys=True, default=str
+            ),
+            config=types.GenerateContentConfig(**config),
+        )
+        return _GenerateContentResult(response)
 
     async def aclose(self):
         await self._client.aio.aclose()
@@ -623,17 +718,19 @@ class GeminiStructuredOutputClient:
             connection = _CONNECTION_STATE.get() or {}
             LOGGER.info(
                 "Hands provider call ended without a response | outcome=%s | "
-                "schema=%s | elapsed_ms=%.1f | %s",
+                "transport=%s | model=%s | schema=%s | elapsed_ms=%.1f | %s",
                 "cancelled"
                 if isinstance(exc, asyncio.CancelledError)
                 else type(exc).__name__,
+                self.transport,
+                self.model_name,
                 response_model.__name__,
                 (time.perf_counter() - started) * 1000,
                 _phase_summary(connection),
             )
             if not isinstance(exc, Exception):
                 raise
-            info = parse_rate_limit(exc)
+            info = parse_rate_limit(exc, sdk_code=self.transport == "generate_content")
             if info is not None:
                 wait = GEMINI_PLANNER_COOLDOWN.note_rate_limit(info)
                 raise ProviderRateLimited(wait, sent=True) from exc
@@ -643,10 +740,12 @@ class GeminiStructuredOutputClient:
         usage, usage_seen = _gemini_usage(response)
         connection = _CONNECTION_STATE.get() or {}
         LOGGER.info(
-            "Hands provider parse | provider=gemini | model=%s | schema=%s | "
+            "Hands provider parse | provider=gemini | transport=%s | model=%s | "
+            "schema=%s | "
             "elapsed_ms=%.1f | thinking_level=%s | input_tokens=%s | "
             "output_tokens=%s | thought_tokens=%s | new_connection=%s | "
             "connect_ms=%s | sent_ms=%s | headers_ms=%s",
+            self.transport,
             self.model_name,
             response_model.__name__,
             elapsed_ms,
@@ -866,6 +965,7 @@ def build_structured_output_client(
             route_thinking_level=configured_thinking_level("route"),
             plan_thinking_level=configured_thinking_level("plan"),
             http_client=http_client,
+            transport=configured_planner_transport(),
         )
 
     raise AssertionError(f"Unhandled Hands planner provider: {normalized_provider}")

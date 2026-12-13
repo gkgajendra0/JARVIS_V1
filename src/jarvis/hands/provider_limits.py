@@ -64,14 +64,24 @@ def _scope(quota_ids: tuple[str, ...], quota_metrics: tuple[str, ...]) -> str:
     return "unknown"
 
 
-def parse_rate_limit(exc: BaseException) -> RateLimitInfo | None:
-    """Extract 429 evidence from an SDK exception (walks the cause chain)."""
+def parse_rate_limit(
+    exc: BaseException, *, sdk_code: bool = False
+) -> RateLimitInfo | None:
+    """Extract 429 evidence from an SDK exception (walks the cause chain).
+
+    ``sdk_code`` also reads google.genai ``APIError.code`` (GenerateContent
+    transport). It is off by default so other callers (routed inference, paid
+    fallback) keep receiving the raw SDK error they classify themselves.
+    """
 
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         status = getattr(current, "status_code", None)
+        if status is None and sdk_code:
+            # google.genai.errors.APIError (models.generate_content) uses ``code``.
+            status = getattr(current, "code", None)
         if status == 429:
             return _from_error(current)
         current = current.__cause__ or current.__context__

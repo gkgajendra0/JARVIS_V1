@@ -35,6 +35,11 @@ param(
     [string]$AsrShadow = "",
     # Planner-only benchmark (no execution): thinking levels x routing modes.
     [switch]$PlannerBenchmark,
+    # Standalone read-only planner diagnostic (no voice/Hello/execution; ~15 paced
+    # Gemini requests). Writes planner-recommendation.json only on evidence.
+    [switch]$PlannerDiagnostic,
+    # Ignore planner-recommendation.json for this run.
+    [switch]$NoPlannerRecommendation,
     [string]$BenchmarkLevels = "default,minimal,low",
     # Record the fictional ASR prompt set into this directory.
     [string]$RecordAsrPrompts = "",
@@ -65,7 +70,8 @@ $saved = @{}
 $envNames = "PYTHONPATH", "PYTHONNOUSERSITE", "JARVIS_LOCAL_BARGE_IN_FALLBACK", "JARVIS_PLAYER_BACKLOG_BOUND",
     "JARVIS_STARTUP_PREWARM", "JARVIS_GEMINI_SILENCE_MS", "JARVIS_HANDS_ROUTE_THINKING_LEVEL",
     "JARVIS_HANDS_PLAN_THINKING_LEVEL", "JARVIS_ASR_SHADOW_ENGINE", "JARVIS_HANDS_HINT_ROUTING",
-    "JARVIS_RUNTIME_OWNER_TRUST", "JARVIS_COMTYPES_GEN_DIR", "JARVIS_HANDS_DIAGNOSTICS"
+    "JARVIS_RUNTIME_OWNER_TRUST", "JARVIS_COMTYPES_GEN_DIR", "JARVIS_HANDS_DIAGNOSTICS",
+    "JARVIS_HANDS_PLANNER_TRANSPORT"
 foreach ($name in $envNames) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
@@ -92,6 +98,14 @@ try {
         $out = Join-Path $resolvedLab ("asr-benchmark-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".md")
         & $python -X utf8 (Join-Path $source "tools\asr_benchmark\benchmark.py") --recordings $AsrBenchmarkRecordings @engineArgs --out $out
         if ($LASTEXITCODE -eq 0) { Start-Process $out }
+        return
+    }
+    if ($PlannerDiagnostic) {
+        & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_lab.py") --source $source --profile $profile --commit $Commit --run-label planner-diagnostic --planner-diagnostic $resolvedLab
+        $latest = Get-ChildItem -Path $resolvedLab -Filter "planner-diagnostic-*.md" | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($latest) { Write-Host "Report: $($latest.FullName)"; Start-Process $latest.FullName }
+        $rec = Join-Path $resolvedLab "planner-recommendation.json"
+        if (Test-Path $rec) { Write-Host "Recommendation (lab only):"; Get-Content $rec } else { Write-Host "No configuration met the production deadlines; no recommendation written." }
         return
     }
     if ($PlannerBenchmark) {
@@ -125,6 +139,10 @@ try {
         "--run-label", ("{0}-{1}" -f $RunLabel, $stamp)
     )
     if ($DirectAudio) { $arguments += "--direct-audio" }
+    $recommendation = Join-Path $resolvedLab "planner-recommendation.json"
+    if ((Test-Path $recommendation) -and -not $NoPlannerRecommendation) {
+        $arguments += @("--planner-recommendation", $recommendation)
+    }
     Push-Location $source
     try { & $python @arguments; if ($LASTEXITCODE -ne 0) { throw "Lab run failed; its files are retained." } }
     finally { Pop-Location }
