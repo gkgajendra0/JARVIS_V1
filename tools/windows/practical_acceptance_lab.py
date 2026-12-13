@@ -47,6 +47,12 @@ def main() -> None:
     parser.add_argument("--benchmark-levels", default="default,minimal,low")
     parser.add_argument("--planner-diagnostic", type=Path, default=None)
     parser.add_argument("--planner-recommendation", type=Path, default=None)
+    # Paid Hands planner benchmark (JARVIS_GEMINI_PAID_API_KEY only, cost-approved).
+    parser.add_argument("--paid-planner-benchmark", type=Path, default=None)
+    parser.add_argument("--paid-max-usd", type=float, default=None)
+    parser.add_argument("--paid-dry-run", action="store_true")
+    parser.add_argument("--paid-repeat", type=int, default=2)
+    parser.add_argument("--inr-per-usd", type=float, default=None)
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -91,6 +97,28 @@ def main() -> None:
         config = replace(
             config, project_memory_mode="off", visual_computer_use_enabled=False
         )
+        if args.paid_planner_benchmark is not None:
+            # Standalone: no voice, Hello, Authority or execution; the paid
+            # credential only, after the displayed maximum cost is approved.
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import planner_diagnostic
+
+            paid_args = [
+                "--paid",
+                "--out-dir",
+                str(args.paid_planner_benchmark),
+                "--repeat",
+                str(args.paid_repeat),
+            ]
+            if args.paid_max_usd is not None:
+                paid_args += ["--max-usd", str(args.paid_max_usd)]
+            if args.paid_dry_run:
+                paid_args.append("--dry-run")
+            if args.inr_per_usd is not None:
+                paid_args += ["--inr-per-usd", str(args.inr_per_usd)]
+            raise SystemExit(planner_diagnostic.main(paid_args))
         if config.gemini_fallback.enabled:
             raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
         if args.planner_diagnostic is not None:

@@ -86,6 +86,21 @@ class ScopedModelInvocationContext:
             _required_text(getattr(self, name), field=name)
 
 
+# Recorded free-attempt outcomes that admit exactly one paid Hands attempt in the
+# same invocation (no persistent pressure).
+HANDS_ONE_SHOT_FAILURE_CLASSES = frozenset(
+    {"service_unavailable_http_503", "hands_free_attempt_timeout"}
+)
+
+
+class FreeAttemptDeadlineExceeded(RuntimeError):
+    """The bounded free Hands attempt did not answer in time (no provider status)."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        super().__init__(f"free attempt deadline exceeded after {seconds:.1f}s")
+
+
 class RoutedInferenceFailure(RuntimeError):
     def __init__(self, failure):
         self.failure = failure
@@ -351,7 +366,7 @@ class ModelInvoker:
             )
             hands_503_admitted = bool(attempts) and (
                 attempts[-1].target_id == free_id
-                and attempts[-1].failure_class == "service_unavailable_http_503"
+                and attempts[-1].failure_class in HANDS_ONE_SHOT_FAILURE_CLASSES
                 and attempts[-1].scope_id == request_context.scope_id
                 and request_context.attempt_id
                 == f"{request_context.decision_id}:{attempts[-1].attempt_ordinal + 1}"
@@ -454,12 +469,14 @@ class ModelInvoker:
         exposure,
         free_output_tokens=None,
         before_dispatch=None,
+        free_attempt_timeout_seconds=None,
     ):
         from jarvis.chatgpt_plan import ChatGPTPlanError
         from jarvis.model_routing.cost import estimate_usage_cost_usd
         from jarvis.model_routing.eligibility import TargetHealthEligibility
         from jarvis.model_routing.gemini import (
             GeminiFallbackConfig,
+            gemini_one_shot_fallback,
             gemini_paid_fallback_allowed,
         )
         from jarvis.model_routing.health import (
@@ -594,23 +611,45 @@ class ModelInvoker:
             error = None
             health_action = None
             paid_fallback_eligible = False
-            try:
-                result = await self.invoke_structured_with_telemetry(
-                    target=target,
-                    system_prompt=system_prompt,
-                    input_payload=input_payload,
-                    response_model=response_model,
-                    request_context=context,
-                    exposure=exposure,
-                    max_output_tokens=free_output_tokens,
+            attempt = self.invoke_structured_with_telemetry(
+                target=target,
+                system_prompt=system_prompt,
+                input_payload=input_payload,
+                response_model=response_model,
+                request_context=context,
+                exposure=exposure,
+                max_output_tokens=free_output_tokens,
+            )
+            bounded = (
+                free_attempt_timeout_seconds is not None
+                and request.scope_kind == "hands"
+                and target.provider_id == "gemini"
+                and target.credential_ref == gemini_credential_ref("free")
+                and any(
+                    registry.require(candidate_id).credential_ref
+                    == "JARVIS_GEMINI_PAID_API_KEY"
+                    for _, candidate_id in pending
                 )
+            )
+            try:
+                if bounded:
+                    try:
+                        result = await asyncio.wait_for(
+                            attempt, timeout=float(free_attempt_timeout_seconds)
+                        )
+                    except TimeoutError:
+                        raise FreeAttemptDeadlineExceeded(
+                            float(free_attempt_timeout_seconds)
+                        ) from None
+                else:
+                    result = await attempt
             except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalize provider errors and preserve cancellation exposure
                 error = exc
                 failure = classify_provider_failure(exc, provider=target.provider_id)
                 paid_fallback_eligible = gemini_paid_fallback_allowed(
                     failure, source_target=target
                 ) and (
-                    failure.kind is not ProviderFailureKind.SERVICE_UNAVAILABLE
+                    not gemini_one_shot_fallback(failure)
                     or any(
                         registry.require(candidate_id).credential_ref
                         == "JARVIS_GEMINI_PAID_API_KEY"
@@ -618,9 +657,10 @@ class ModelInvoker:
                     )
                 )
                 if paid_fallback_eligible:
-                    # A Hands 503 admits one Paid attempt for this invocation only.
-                    # It does not prove quota pressure or create persistent Paid routing.
-                    if failure.kind is not ProviderFailureKind.SERVICE_UNAVAILABLE:
+                    # A Hands 503 or bounded free timeout admits one Paid attempt for
+                    # this invocation only. It does not prove quota pressure or
+                    # create persistent Paid routing.
+                    if not gemini_one_shot_fallback(failure):
                         config = (
                             self.paid_budget.config
                             if self.paid_budget is not None
@@ -668,6 +708,13 @@ class ModelInvoker:
             ):
                 # Admission needs exact HTTP evidence, not the broader 5xx class.
                 failure_class = "service_unavailable_http_503"
+            elif (
+                failure is not None
+                and failure.kind is ProviderFailureKind.TIMEOUT
+                and request.scope_kind == "hands"
+                and gemini_paid_fallback_allowed(failure, source_target=target)
+            ):
+                failure_class = "hands_free_attempt_timeout"
             store.record_scoped_attempt(
                 ScopedRoutingAttempt(
                     scope_kind=request.scope_kind,

@@ -25,7 +25,8 @@ What it does
 What it never does
 ------------------
 No voice, camera, microphone, Windows Hello, Authority, permits or desktop
-execution; no paid tier; SDK retries disabled; the API key is never printed or
+execution; no paid tier (``--paid`` switches to the separately bounded,
+cost-approved paid benchmark in paid_planner_benchmark.py); SDK retries disabled; the API key is never printed or
 written (only "present: yes/no"); user words are fictional test goals.
 
 Output: ``planner-diagnostic-<stamp>.md`` + ``.json`` and, only when the evidence
@@ -43,6 +44,7 @@ import json
 import os
 import platform
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -148,9 +150,9 @@ class Probe:
 
 
 async def run_probe(probe: Probe, call, *, deadline_s: float) -> Probe:
-    from jarvis.hands.provider_limits import GEMINI_PLANNER_COOLDOWN, parse_rate_limit
+    from jarvis.hands.provider_limits import parse_rate_limit, reset_planner_cooldowns
 
-    GEMINI_PLANNER_COOLDOWN.note_success()  # a diagnostic never withholds itself
+    reset_planner_cooldowns()  # a diagnostic never withholds itself
     record: dict[str, Any] = {"attempts": 0, "new_connection": False}
     record["_t0"] = time.perf_counter()
     token = _PROBE.set(record)
@@ -181,7 +183,7 @@ async def run_probe(probe: Probe, call, *, deadline_s: float) -> Probe:
     finally:
         _PROBE.reset(token)
         record["total_ms"] = round((time.perf_counter() - record.pop("_t0")) * 1000)
-        GEMINI_PLANNER_COOLDOWN.note_success()
+        reset_planner_cooldowns()
     probe.record = record
     return probe
 
@@ -836,6 +838,15 @@ async def run(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--paid" in argv:
+        # Paid mode: JARVIS_GEMINI_PAID_API_KEY only, bounded and cost-approved
+        # (see paid_planner_benchmark.py). The free credential is not used.
+        argv.remove("--paid")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import paid_planner_benchmark
+
+        return paid_planner_benchmark.main(argv)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--model", default="gemini-3.5-flash")

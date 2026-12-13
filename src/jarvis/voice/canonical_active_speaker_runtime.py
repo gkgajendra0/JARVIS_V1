@@ -1174,6 +1174,12 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 **(
                     {"routing_runtime": self._routing_runtime}
                     if self._routing_runtime is not None
+                    and getattr(
+                        getattr(self._routing_runtime, "config", None),
+                        "paid_scope",
+                        "all",
+                    )
+                    == "all"
                     else {}
                 ),
             )

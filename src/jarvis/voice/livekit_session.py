@@ -773,6 +773,8 @@ def create_voice_session(
         config.ai_provider == "gemini"
         and routing_runtime is not None
         and routing_runtime.config.enabled
+        # Paid Hands planning (scope "hands") never changes the Live session.
+        and routing_runtime.config.paid_scope == "all"
     ):
         from jarvis.voice.gemini_transport import (
             GeminiTransportState,

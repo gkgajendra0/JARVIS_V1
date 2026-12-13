@@ -193,19 +193,55 @@ class ProviderCooldown:
             self._until = 0.0
 
 
-# One gate per process: every Gemini Hands client shares the project quota.
+# Default gate: the primary (unrouted) Gemini Hands credential. Google applies
+# limits per project *and model*, and a separate paid project/key has its own
+# quota, so routed clients use :func:`planner_cooldown` keyed by credential and
+# model - a free-tier 429 must never withhold the paid attempt (2026-12-13 audit).
 GEMINI_PLANNER_COOLDOWN = ProviderCooldown()
+
+_COOLDOWNS: dict[tuple[str, str], ProviderCooldown] = {}
+_COOLDOWNS_LOCK = threading.Lock()
+
+
+def planner_cooldown(credential_ref: str | None, model: str) -> ProviderCooldown:
+    """Cooldown gate for one credential/model pair (the default gate for None)."""
+
+    if credential_ref is None:
+        return GEMINI_PLANNER_COOLDOWN
+    key = (str(credential_ref), str(model))
+    with _COOLDOWNS_LOCK:
+        gate = _COOLDOWNS.get(key)
+        if gate is None:
+            gate = _COOLDOWNS[key] = ProviderCooldown()
+        return gate
+
+
+def reset_planner_cooldowns() -> None:
+    """Reopen every gate (diagnostics and tests only)."""
+
+    GEMINI_PLANNER_COOLDOWN.note_success()
+    with _COOLDOWNS_LOCK:
+        gates = tuple(_COOLDOWNS.values())
+    for gate in gates:
+        gate.note_success()
 
 
 class ProviderRateLimited(RuntimeError):
     """The provider refused (429) or is still in its announced cooldown."""
 
     failure_kind = "rate_limited"
+    # Typed evidence for routed classification (provider_resilience): a local
+    # withhold is still the provider's announced 429, so a routed free target
+    # under cooldown stays paid-eligible instead of becoming an unknown failure.
+    status_code = 429
 
-    def __init__(self, retry_after_s: float, *, sent: bool) -> None:
+    def __init__(
+        self, retry_after_s: float, *, sent: bool, quota_scope: str = "unknown"
+    ) -> None:
         super().__init__(
             "Hands planning provider is rate limited"
             + ("" if sent else " (request not sent during cooldown)")
         )
         self.retry_after_s = retry_after_s
         self.sent = sent
+        self.quota_scope = quota_scope

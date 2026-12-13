@@ -368,7 +368,22 @@ def _gemini_pressure_metadata(
                 _retry_seconds(headers.get("Retry-After", headers.get("retry-after")))
                 or retry_after
             )
+        # Typed planner evidence (jarvis.hands.provider_limits.ProviderRateLimited)
+        # already parsed from the same documented RPC details.
+        scope = getattr(error, "quota_scope", None)
+        if isinstance(scope, str):
+            if scope == "per_day":
+                period = "day"
+            retry_after = _retry_seconds(getattr(error, "retry_after_s", None)) or (
+                retry_after
+            )
         payload = getattr(error, "details", None)
+        if not isinstance(payload, dict):
+            # Interactions-API errors (google.genai._gaos APIStatusError) carry the
+            # same google.rpc error JSON as ``body``, not ``details``. Without this
+            # a daily free-tier 429 on the default transport was treated as an
+            # unknown-period limit and re-probed every 1-15 minutes.
+            payload = getattr(error, "body", None)
         if not isinstance(payload, dict):
             continue
         payload = payload.get("error", payload)

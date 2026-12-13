@@ -40,6 +40,15 @@ param(
     [switch]$PlannerDiagnostic,
     # Ignore planner-recommendation.json for this run.
     [switch]$NoPlannerRecommendation,
+    # Bounded PAID Hands planner benchmark (JARVIS_GEMINI_PAID_API_KEY only; no
+    # voice/Hello/execution). Prints the maximum cost first and sends nothing
+    # unless -PaidMaxUsd covers it. -PaidDryRun only prints the plan and maximum.
+    [switch]$PaidPlannerBenchmark,
+    [ValidateRange(0.0, 5.0)][double]$PaidMaxUsd = 0,
+    [switch]$PaidDryRun,
+    [ValidateRange(1, 3)][int]$PaidRepeat = 2,
+    # Owner-reviewed INR per USD for the pricing candidate file (optional).
+    [ValidateRange(0.0, 200.0)][double]$InrPerUsd = 0,
     [string]$BenchmarkLevels = "default,minimal,low",
     # Record the fictional ASR prompt set into this directory.
     [string]$RecordAsrPrompts = "",
@@ -106,6 +115,22 @@ try {
         if ($latest) { Write-Host "Report: $($latest.FullName)"; Start-Process $latest.FullName }
         $rec = Join-Path $resolvedLab "planner-recommendation.json"
         if (Test-Path $rec) { Write-Host "Recommendation (lab only):"; Get-Content $rec } else { Write-Host "No configuration met the production deadlines; no recommendation written." }
+        return
+    }
+    if ($PaidPlannerBenchmark) {
+        $paidArgs = @("-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"), "--source", $source, "--profile", $profile, "--commit", $Commit, "--run-label", "paid-planner-benchmark", "--paid-planner-benchmark", $resolvedLab, "--paid-repeat", "$PaidRepeat")
+        if ($PaidMaxUsd -gt 0) { $paidArgs += @("--paid-max-usd", $PaidMaxUsd.ToString([Globalization.CultureInfo]::InvariantCulture)) }
+        if ($PaidDryRun) { $paidArgs += "--paid-dry-run" }
+        if ($InrPerUsd -gt 0) { $paidArgs += @("--inr-per-usd", $InrPerUsd.ToString([Globalization.CultureInfo]::InvariantCulture)) }
+        & $python @paidArgs
+        $code = $LASTEXITCODE
+        if ($code -eq 3) { Write-Host "Nothing was sent: re-run with -PaidMaxUsd at least the maximum shown above." }
+        $latest = Get-ChildItem -Path $resolvedLab -Filter "paid-planner-benchmark-*.md" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($latest -and -not $PaidDryRun -and $code -eq 0) { Write-Host "Report: $($latest.FullName)"; Start-Process $latest.FullName }
+        $rec = Join-Path $resolvedLab "paid-planner-recommendation.json"
+        if ($code -eq 0 -and -not $PaidDryRun) {
+            if (Test-Path $rec) { Write-Host "Paid planner evidence (production unchanged):"; Get-Content $rec } else { Write-Host "No paid configuration qualified; do not enable paid Hands fallback." }
+        }
         return
     }
     if ($PlannerBenchmark) {

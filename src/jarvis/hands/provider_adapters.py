@@ -27,8 +27,10 @@ from jarvis.chatgpt_plan import (
 )
 from jarvis.hands.provider_limits import (
     GEMINI_PLANNER_COOLDOWN,
+    ProviderCooldown,
     ProviderRateLimited,
     parse_rate_limit,
+    planner_cooldown,
 )
 from jarvis.performance import stages as perf_timing
 
@@ -200,6 +202,38 @@ def configured_thinking_level(kind: str) -> str | None:
     value = value.lower()
     if value not in THINKING_LEVELS:
         raise ValueError(f"unsupported Hands {kind} thinking level: {value}")
+    return value
+
+
+# Documented exceptions to the four Gemini 3 thinking levels (ai.google.dev,
+# 2026-12-13): "minimal is not supported on Gemini 3.8 Flash" (HTTP 400 observed
+# in the owner's free-tier diagnostic).
+_UNSUPPORTED_THINKING = {"gemini-3.8-flash": frozenset({"minimal"})}
+PAID_THINKING_ENV = "JARVIS_GEMINI_PAID_HANDS_THINKING_LEVEL"
+PAID_CREDENTIAL_REF = "JARVIS_GEMINI_PAID_API_KEY"
+
+
+def thinking_level_supported(model: str, level: str | None) -> bool:
+    if level is None:
+        return True
+    return level in THINKING_LEVELS and level not in _UNSUPPORTED_THINKING.get(
+        str(model).strip(), frozenset()
+    )
+
+
+def configured_paid_thinking_level() -> str | None:
+    """``JARVIS_GEMINI_PAID_HANDS_THINKING_LEVEL`` for both paid Hands calls.
+
+    The paid planner may run a different model than the free one, so it never
+    inherits the free ``JARVIS_HANDS_*_THINKING_LEVEL`` values (a free-tier
+    ``minimal`` would be an HTTP 400 on Gemini 3.8 Flash).
+    """
+
+    value = os.environ.get(PAID_THINKING_ENV, "").strip().lower()
+    if not value:
+        return None
+    if value not in THINKING_LEVELS:
+        raise ValueError(f"unsupported paid Hands thinking level: {value}")
     return value
 
 
@@ -528,6 +562,7 @@ class GeminiStructuredOutputClient:
         plan_thinking_level: str | None = None,
         http_client: Any | None = None,
         transport: str = "interactions",
+        cooldown: ProviderCooldown | None = None,
     ) -> None:
         if transport not in PLANNER_TRANSPORTS:
             raise ValueError(f"unsupported Hands planner transport: {transport}")
@@ -545,6 +580,8 @@ class GeminiStructuredOutputClient:
             ):
                 raise TypeError("client must expose aio.models.generate_content")
         self.transport = transport
+        # Per credential/model gate (routed free and paid clients never share one).
+        self.cooldown = GEMINI_PLANNER_COOLDOWN if cooldown is None else cooldown
         for level in (route_thinking_level, plan_thinking_level):
             if level is not None and level not in THINKING_LEVELS:
                 raise ValueError(f"unsupported Gemini thinking level: {level}")
@@ -692,7 +729,8 @@ class GeminiStructuredOutputClient:
             generation_config["thinking_level"] = thinking
         bounded = {"generation_config": generation_config} if generation_config else {}
         _CONNECTION_STATE.set(None)
-        cooldown = GEMINI_PLANNER_COOLDOWN.remaining_s()
+        gate = self.cooldown
+        cooldown = gate.remaining_s()
         if cooldown > 0:
             # The provider already said it will refuse: do not send (no quota use,
             # no added latency) and report the remaining wait honestly.
@@ -701,8 +739,13 @@ class GeminiStructuredOutputClient:
                 "remaining_s=%.1f",
                 cooldown,
             )
-            raise ProviderRateLimited(cooldown, sent=False)
-        cooldown_epoch = GEMINI_PLANNER_COOLDOWN.begin()
+            last = gate.last
+            raise ProviderRateLimited(
+                cooldown,
+                sent=False,
+                quota_scope="unknown" if last is None else last.scope,
+            )
+        cooldown_epoch = gate.begin()
         try:
             response = await self._create(
                 input_payload=input_payload,
@@ -732,10 +775,12 @@ class GeminiStructuredOutputClient:
                 raise
             info = parse_rate_limit(exc, sdk_code=self.transport == "generate_content")
             if info is not None:
-                wait = GEMINI_PLANNER_COOLDOWN.note_rate_limit(info)
-                raise ProviderRateLimited(wait, sent=True) from exc
+                wait = gate.note_rate_limit(info)
+                raise ProviderRateLimited(
+                    wait, sent=True, quota_scope=info.scope
+                ) from exc
             raise
-        GEMINI_PLANNER_COOLDOWN.note_success(cooldown_epoch)
+        gate.note_success(cooldown_epoch)
         elapsed_ms = (time.perf_counter() - started) * 1000
         usage, usage_seen = _gemini_usage(response)
         connection = _CONNECTION_STATE.get() or {}
@@ -894,6 +939,19 @@ class RoutedStructuredOutputClient:
             exposure=exposure,
             free_output_tokens=self.free_output_tokens,
             before_dispatch=before_dispatch,
+            **(
+                {"free_attempt_timeout_seconds": timeout}
+                if scope_kind == "hands"
+                and (
+                    timeout := getattr(
+                        getattr(self.runtime, "config", None),
+                        "free_attempt_timeout_seconds",
+                        None,
+                    )
+                )
+                is not None
+                else {}
+            ),
         )
 
 
@@ -953,6 +1011,17 @@ def build_structured_output_client(
         client_kwargs: dict[str, Any] = {"api_key": api_key}
         if http_options:
             client_kwargs["http_options"] = http_options
+        if credential_ref == PAID_CREDENTIAL_REF:
+            paid_level = configured_paid_thinking_level()
+            route_level = plan_level = paid_level
+        else:
+            route_level = configured_thinking_level("route")
+            plan_level = configured_thinking_level("plan")
+        for level in (route_level, plan_level):
+            if not thinking_level_supported(model_name, level):
+                raise ValueError(
+                    f"thinking level {level} is not supported on {model_name}"
+                )
         gemini_client = genai.Client(**client_kwargs)
         if not provider_retries:
             # Pinned Interactions resource normalizes attempts=0 back to its default.
@@ -962,10 +1031,11 @@ def build_structured_output_client(
             client=gemini_client,
             model=model_name,
             max_output_tokens=max_output_tokens,
-            route_thinking_level=configured_thinking_level("route"),
-            plan_thinking_level=configured_thinking_level("plan"),
+            route_thinking_level=route_level,
+            plan_thinking_level=plan_level,
             http_client=http_client,
             transport=configured_planner_transport(),
+            cooldown=planner_cooldown(credential_ref, model_name),
         )
 
     raise AssertionError(f"Unhandled Hands planner provider: {normalized_provider}")

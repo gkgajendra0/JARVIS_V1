@@ -366,6 +366,13 @@ def build_production_voice_runtime(
     routing_options = (
         {} if routing_runtime is None else {"routing_runtime": routing_runtime}
     )
+    # Hands is the only consumer of a "hands"-scoped paid fallback: memory,
+    # learning, Work and Gemini Live keep exactly their fallback-disabled path.
+    shared_routing_options = (
+        routing_options
+        if routing_runtime is not None and routing_runtime.config.paid_scope == "all"
+        else {}
+    )
     if gemini_live_diagnostic_plan is not None:
         if (
             routing_runtime is None
@@ -393,12 +400,12 @@ def build_production_voice_runtime(
         interpreter = build_memory_query_interpreter(
             provider=config.ai_provider,
             model=query_model,
-            **routing_options,
+            **shared_routing_options,
         )
         release_guard = build_memory_release_guard(
             provider=config.ai_provider,
             model=query_model,
-            **routing_options,
+            **shared_routing_options,
         )
         memory_query_coordinator = ProviderVerifiedMemoryQueryCoordinator(
             coordinator=MemoryQueryCoordinator(
@@ -425,7 +432,7 @@ def build_production_voice_runtime(
         candidate_extractor = build_memory_candidate_extractor(
             provider=config.ai_provider,
             model=config.memory_candidate_extraction_model,
-            **routing_options,
+            **shared_routing_options,
         )
         LOGGER.info(
             "Phase-4.4 memory candidate extraction shadow is configured: "
@@ -564,7 +571,7 @@ def build_production_voice_runtime(
                 )
             ),
             capability_catalog_refresher=capability_runtime.refresh_catalog,
-            **routing_options,
+            **shared_routing_options,
         )
         LOGGER.info(
             "Persistent work runtime configured: provider=%s physical_concurrency=%s "
