@@ -136,6 +136,7 @@ def main() -> None:
             "JARVIS_HANDS_HINT_ROUTING",
             "JARVIS_RUNTIME_OWNER_TRUST",
             "JARVIS_COMTYPES_GEN_DIR",
+            "JARVIS_HANDS_DIAGNOSTICS",
         ):
             print(f"{name}:", os.environ.get(name, "(default)"))
         print("Press Ctrl+C to stop.")

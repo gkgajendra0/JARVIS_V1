@@ -8,7 +8,7 @@ import logging
 import os
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import StopResponse, ToolError
@@ -32,6 +32,7 @@ from jarvis.performance import stages as perf_timing
 from jarvis.voice.execution_context import (
     ExecutedAction,
     ExecutionContext,
+    entity_field,
     is_pronoun,
 )
 from jarvis.voice.generic_grounded_hands import GenericGroundedVoiceHandsOrchestrator
@@ -49,7 +50,11 @@ from jarvis.voice.hands_fast_path import (
 from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
 from jarvis.voice.hands_proposals import (
     admit,
+    bind,
+    canonical_parameters,
     corroborate,
+    evidence_category,
+    expected_keys,
     parse_proposals,
     target_text_for,
 )
@@ -103,6 +108,59 @@ _PLANNING_FAILURE_REASONS = {
         "Do not assume the requested action completed."
     ),
 }
+
+
+HANDS_DIAGNOSTICS_ENV = "JARVIS_HANDS_DIAGNOSTICS"
+
+
+def _proposal_diagnostic(
+    stage: str,
+    category: str,
+    *,
+    index: int | None = None,
+    operation: str = "",
+    received_keys: tuple[str, ...] = (),
+    proposals=(),
+    clauses: tuple[str, ...] = (),
+    transcript: str = "",
+    derived_operation: str = "",
+    derived_keys: tuple[str, ...] = (),
+) -> None:
+    """Lab-only, content-free explanation of a Live proposal rejection.
+
+    Enabled by ``JARVIS_HANDS_DIAGNOSTICS=1`` (the acceptance launcher sets it).
+    Records operation names, parameter NAMES, counts and categories - never the
+    user's words or parameter values.
+    """
+
+    if os.environ.get(HANDS_DIAGNOSTICS_ENV, "").strip() != "1":
+        return
+    actions = []
+    for proposal in proposals:
+        actions.append(
+            f"{proposal.index}:{proposal.operation}"
+            f"[received={'+'.join(proposal.received_keys) or '-'}"
+            f";expected={'+'.join(expected_keys(proposal.operation)) or '-'}"
+            f";reference={proposal.reference}"
+            f";evidence={evidence_category(proposal.evidence, transcript, clauses)}]"
+        )
+    if operation and not proposals:
+        actions.append(
+            f"{operation}[received={'+'.join(received_keys) or '-'}"
+            f";expected={'+'.join(expected_keys(operation)) or '-'}]"
+        )
+    LOGGER.info(
+        "Hands proposal diagnostic | stage=%s | category=%s | index=%s | "
+        "clauses=%s | clause_words=%s | actions=%s | derived=%s[%s]",
+        stage,
+        category,
+        "-" if index is None else index,
+        len(clauses),
+        ",".join(str(len(clause.split())) for clause in clauses) or "-",
+        " ".join(actions) or "-",
+        derived_operation or "-",
+        "+".join(derived_keys) or "-",
+    )
 
 
 def _safe_keys(parameters_json: str) -> list[str]:
@@ -632,6 +690,14 @@ class HandsGoalAgentTools:
             LOGGER.info(
                 "Hands live proposal not admitted | reason=%s", admission.reason
             )
+            _proposal_diagnostic(
+                "admission",
+                admission.category,
+                index=admission.index,
+                proposals=parsed,
+                clauses=admission.clauses,
+                transcript=turn.text,
+            )
             return None
         if len(admission.admitted) > 1 and any(
             proposal.reference != "none"
@@ -645,17 +711,69 @@ class HandsGoalAgentTools:
                 "Hands live proposal not used | reason=reference inside a "
                 "multi-action request"
             )
+            _proposal_diagnostic("dependency", "intra_request_reference")
             return None
-        resolved = []
-        for index, proposal in enumerate(admission.admitted):
-            clause = admission.clauses[index]
+        candidates = []
+        resolutions = []
+        for proposal in admission.admitted:
+            try:
+                proposed = canonical_parameters(proposal.operation, proposal.parameters)
+            except (ValueError, TypeError, KeyError) as exc:
+                LOGGER.info(
+                    "Hands live proposal not used | reason=parameters do not fit "
+                    "the operation contract | step=%s",
+                    proposal.index,
+                )
+                _proposal_diagnostic(
+                    "normalization",
+                    type(exc).__name__,
+                    index=proposal.index,
+                    operation=proposal.operation,
+                    received_keys=proposal.received_keys,
+                )
+                return None
+            field_name = entity_field(proposal.operation)
+            model_target = proposed.get(field_name) if field_name else None
+            if (
+                proposal.reference == "previous_target"
+                and isinstance(model_target, str)
+                and not is_pronoun(model_target)
+                and not any(
+                    corroborate(proposal.operation, proposed, clause)
+                    for clause in admission.clauses
+                )
+            ):
+                # The user did not name the target ("आप क्लोज कर दो"); the model
+                # filled it in. Provenance: it must come from VERIFIED context,
+                # and the model's guess must agree with it.
+                proposed = {**proposed, field_name: "it"}
+            else:
+                model_target = None
             resolution = self._context.resolve(
                 generation=generation,
                 operation=proposal.operation,
-                parameters=dict(proposal.parameters),
+                parameters=proposed,
                 reference=proposal.reference,  # type: ignore[arg-type]
                 domain_of=self._domain_of,
             )
+            if (
+                model_target is not None
+                and resolution.kind == "resolved"
+                and str(resolution.parameters.get(field_name, "")).casefold().strip()
+                != model_target.casefold().strip()
+            ):
+                LOGGER.info(
+                    "Hands live proposal not used | reason=the proposed target is "
+                    "not the verified previous target | step=%s",
+                    proposal.index,
+                )
+                _proposal_diagnostic(
+                    "context",
+                    "target_disagrees_with_verified_context",
+                    index=proposal.index,
+                    operation=proposal.operation,
+                )
+                return None
             if resolution.kind == "clarify":
                 LOGGER.info(
                     "Hands live proposal needs clarification | reason=%s",
@@ -667,26 +785,79 @@ class HandsGoalAgentTools:
                     "Hands live proposal reference unsupported | reason=%s",
                     resolution.reason,
                 )
-                return None
-            parameters = (
-                resolution.parameters
-                if resolution.kind == "resolved"
-                else dict(proposal.parameters)
-            )
-            target_text = target_text_for(
-                proposal.operation, parameters, proposal.reference
-            )
-            if not corroborate(
-                proposal.operation, parameters, clause, target_text=target_text
-            ):
-                LOGGER.info(
-                    "Hands live proposal not corroborated; planner decides | "
-                    "operation=%s | step=%s",
-                    proposal.operation,
-                    index,
+                _proposal_diagnostic(
+                    "context",
+                    "reference_unsupported",
+                    index=proposal.index,
+                    operation=proposal.operation,
                 )
                 return None
-            resolved.append((proposal, resolution, clause))
+            parameters = (
+                resolution.parameters if resolution.kind == "resolved" else proposed
+            )
+            candidates.append(
+                (
+                    proposal.operation,
+                    parameters,
+                    target_text_for(proposal.operation, parameters, proposal.reference),
+                )
+            )
+            resolutions.append((proposal, resolution, parameters))
+        order, explanations = bind(candidates, admission.clauses)
+        if order is None:
+            failed = len(explanations) - 1
+            explanation = explanations[-1]
+            LOGGER.info(
+                "Hands live proposal not corroborated; planner decides | "
+                "clause=%s | category=%s",
+                failed,
+                explanation.category,
+            )
+            _proposal_diagnostic(
+                "corroboration",
+                explanation.category,
+                index=failed,
+                proposals=admission.admitted,
+                clauses=admission.clauses,
+                transcript=turn.text,
+                derived_operation=explanation.derived_operation,
+                derived_keys=explanation.derived_keys,
+            )
+            return None
+        if admission.question:
+            # A question may only be answered by reads ("What is the volume and
+            # what is the brightness?"), never acted upon.
+            for operation, parameters, _ in candidates:
+                profile = await asyncio.to_thread(
+                    orchestrator._runtime.side_effect_profile,
+                    session_id=self._conversation.session_id,
+                    operation=operation,
+                    parameters=parameters,
+                )
+                if not is_read_only(profile):
+                    LOGGER.info(
+                        "Hands live proposal not used | reason=a question is not "
+                        "an instruction to change anything"
+                    )
+                    _proposal_diagnostic(
+                        "admission", "question_with_mutation", operation=operation
+                    )
+                    return None
+        resolved = []
+        for clause_index, proposal_index in enumerate(order):
+            proposal, resolution, parameters = resolutions[proposal_index]
+            resolved.append(
+                (
+                    proposal,
+                    replace(resolution, parameters=dict(parameters)),
+                    admission.clauses[clause_index],
+                )
+            )
+        if order != sorted(order):
+            LOGGER.info(
+                "Hands live proposal reordered to the spoken order | model_order=%s",
+                ",".join(str(index) for index in order),
+            )
         contextual = any(item.kind == "resolved" for _, item, _ in resolved)
         mode = "live_proposal_context" if contextual else "live_proposal"
         LOGGER.info(

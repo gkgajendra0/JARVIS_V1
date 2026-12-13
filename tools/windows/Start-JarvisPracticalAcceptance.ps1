@@ -65,7 +65,7 @@ $saved = @{}
 $envNames = "PYTHONPATH", "PYTHONNOUSERSITE", "JARVIS_LOCAL_BARGE_IN_FALLBACK", "JARVIS_PLAYER_BACKLOG_BOUND",
     "JARVIS_STARTUP_PREWARM", "JARVIS_GEMINI_SILENCE_MS", "JARVIS_HANDS_ROUTE_THINKING_LEVEL",
     "JARVIS_HANDS_PLAN_THINKING_LEVEL", "JARVIS_ASR_SHADOW_ENGINE", "JARVIS_HANDS_HINT_ROUTING",
-    "JARVIS_RUNTIME_OWNER_TRUST", "JARVIS_COMTYPES_GEN_DIR"
+    "JARVIS_RUNTIME_OWNER_TRUST", "JARVIS_COMTYPES_GEN_DIR", "JARVIS_HANDS_DIAGNOSTICS"
 foreach ($name in $envNames) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
@@ -116,6 +116,8 @@ try {
     $env:JARVIS_RUNTIME_OWNER_TRUST = $(if ($RuntimeOwnerTrust) { "1" } else { "0" })
     # comtypes wrappers are generated inside the lab, never in the installed Python.
     $env:JARVIS_COMTYPES_GEN_DIR = Join-Path $profile "comtypes-gen"
+    # Lab-only, content-free explanation of every rejected Live proposal.
+    $env:JARVIS_HANDS_DIAGNOSTICS = "1"
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $arguments = @(
         "-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"),

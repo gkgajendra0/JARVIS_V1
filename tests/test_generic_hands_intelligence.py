@@ -120,10 +120,19 @@ def test_live_proposal_admitted_for_quoted_request(
     ],
 )
 def test_live_proposal_rejected(transcript, op, params, evidence, why):
+    # 13 Dec multi-step batch: the quote is no longer an admission requirement;
+    # a proposal is executable only if admission AND corroboration of its clause
+    # by the deterministic grammar both succeed. The decision moved, not changed.
+    from jarvis.voice.hands_proposals import corroborate
+
     if op not in PROPOSABLE and why != "not proposable":
         pytest.skip(f"{op} not proposable in this build")
     admission = admit(_single(op, params, evidence), transcript, proposable=PROPOSABLE)
-    assert not admission.ok, why
+    executable = admission.ok and all(
+        corroborate(p.operation, p.parameters, clause)
+        for p, clause in zip(admission.admitted, admission.clauses, strict=True)
+    )
+    assert not executable, why
 
 
 def test_value_only_quote_is_judged_by_clause_corroboration():
@@ -142,14 +151,21 @@ def test_value_only_quote_is_judged_by_clause_corroboration():
 
 
 def test_cross_script_loanword_quote_fails_closed_to_planner():
-    # Romanized Devanagari loanwords ("नोटपैड" -> "nottapaidd") do not match
-    # Latin spellings, so the proposal falls back to the planner: safe, slower.
+    # A Devanagari app name ("नोटपैड") does not equal the Latin proposal value, so
+    # the Live proposal is not corroborated and falls back: safe, slower. (The
+    # whole utterance is still handled by the deterministic canonical path.)
+    # 13 Dec multi-step batch: judged by corroboration instead of the quote.
+    from jarvis.voice.hands_proposals import corroborate
+
     admission = admit(
         _single("close_app", {"app": "Notepad"}, "notepad band karo"),
         "नोटपैड बंद करो",
         proposable=PROPOSABLE,
     )
-    assert not admission.ok
+    assert not (
+        admission.ok
+        and corroborate("close_app", {"app": "Notepad"}, admission.clauses[0])
+    )
 
 
 def test_multi_action_proposal_must_cover_every_clause_in_order():

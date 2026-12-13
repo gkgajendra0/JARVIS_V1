@@ -190,7 +190,14 @@ class ExecutionContext:
         domain_of,
     ) -> Resolution:
         field_name = entity_field(operation)
-        needs_target = field_name is not None and is_pronoun(parameters.get(field_name))
+        value = parameters.get(field_name) if field_name is not None else None
+        # A pronoun ("it", "usko") always refers back; a MISSING target only does
+        # when the proposal says so (an optional field such as brightness'
+        # ``display`` is simply absent, not a reference: 13 Dec audit).
+        needs_target = field_name is not None and (
+            (isinstance(value, str) and value.strip() != "" and is_pronoun(value))
+            or (value in (None, "") and reference == "previous_target")
+        )
         explicit = (
             field_name is not None
             and isinstance(parameters.get(field_name), str)

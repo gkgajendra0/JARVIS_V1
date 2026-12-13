@@ -36,6 +36,7 @@ grammar can verify; that restriction is deliberate (13 Dec brief, finding A).
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,6 +50,7 @@ from jarvis.voice.hands_canonical_commands import (
     WAKE_VOCATIVES,
     _clauses,
     _normalise,
+    _strip_prefix,
     command_agrees,
     parse_canonical_command,
 )
@@ -70,6 +72,27 @@ _CONDITIONS = frozenset(
         "जब",
         "यदि",
         "yadi",
+    }
+)
+# Words that make the spoken order differ from the execution order, or that
+# offer alternatives instead of asking for every action ("open X or Y",
+# "open Paint after closing Notepad", "uske baad", "pehle"). Planned instead.
+_ORDER_OR_CHOICE = frozenset(
+    {
+        "or",
+        "ya",
+        "या",
+        "either",
+        "after",
+        "before",
+        "baad",
+        "बाद",
+        "pehle",
+        "pahle",
+        "पहले",
+        "jab",
+        "until",
+        "once",
     }
 )
 # "phir se" / "फिर से" means "again", not the conjunction "then".
@@ -115,6 +138,10 @@ class Proposal:
     parameters: dict[str, Any]
     evidence: str
     reference: str = "none"
+    # Position in the model's tool call and the parameter names it used
+    # (diagnostics only; never user content).
+    index: int = 0
+    received_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,10 +149,70 @@ class Admission:
     admitted: tuple[Proposal, ...] = ()
     reason: str = ""
     clauses: tuple[str, ...] = field(default_factory=tuple)
+    # Content-free rejection category for diagnostics.
+    category: str = ""
+    index: int | None = None
+    # The utterance is a question: only read-only actions may be admitted.
+    question: bool = False
 
     @property
     def ok(self) -> bool:
         return bool(self.admitted) and not self.reason
+
+
+@dataclass(frozen=True, slots=True)
+class Corroboration:
+    """Why the deterministic grammar did or did not derive the proposed action."""
+
+    ok: bool
+    category: str  # agreed | no_parse | operation_mismatch | parameter_mismatch
+    derived_operation: str = ""
+    derived_keys: tuple[str, ...] = ()
+
+
+def _numeric_field(annotation: Any) -> bool:
+    text = str(annotation)
+    return any(name in text for name in ("int", "float"))
+
+
+def canonical_parameters(operation: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    """Provider parameter names and value representations -> the typed contract.
+
+    Gemini Live writes ``{"app_name": "Notepad"}`` and sometimes ``"30"`` or
+    ``"30%"`` for a number. Corroboration compares against the contract
+    (``{"app": ...}``, ``30.0``), so canonicalization must happen BEFORE it
+    (13 Dec Windows run: ``open_app`` was rejected at step 1 because the alias was
+    only resolved later, in normalisation). Uses the operation's own typed
+    parameter model; unknown or conflicting names raise ``ValueError``.
+    Pronoun targets ("it") pass through for context resolution.
+    """
+
+    from jarvis.hands.contracts import parameter_model_for
+    from jarvis.voice.hands_fast_path import canonicalize_fast_parameters
+
+    canonical = canonicalize_fast_parameters(operation, dict(parameters))
+    model = parameter_model_for(operation)
+    fields = model.model_fields
+    unknown = sorted(set(canonical) - set(fields))
+    if unknown:
+        raise ValueError("unknown parameter names: " + ",".join(unknown))
+    for name, value in list(canonical.items()):
+        if (
+            isinstance(value, str)
+            and _numeric_field(fields[name].annotation)
+            and re.fullmatch(r"\s*\d+(?:\.\d+)?\s*%?\s*", value)
+        ):
+            canonical[name] = float(value.strip().rstrip("%").strip())
+    return {key: value for key, value in canonical.items() if value not in (None, "")}
+
+
+def expected_keys(operation: str) -> tuple[str, ...]:
+    from jarvis.hands.contracts import parameter_model_for
+
+    try:
+        return tuple(sorted(parameter_model_for(operation).model_fields))
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return ()
 
 
 def _tokens(text: str) -> list[str]:
@@ -206,8 +293,10 @@ def parse_proposals(
                 Proposal(
                     operation=str(item.get("operation", "")).strip(),
                     parameters=params,
-                    evidence=str(item.get("evidence", "")).strip(),
+                    evidence=str(item.get("evidence", "") or "").strip(),
                     reference=ref,
+                    index=len(proposals),
+                    received_keys=tuple(sorted(str(key) for key in params)),
                 )
             )
         return proposals
@@ -223,7 +312,16 @@ def parse_proposals(
     ref = str(reference or "none")
     if ref not in REFERENCES:
         return "unknown reference kind"
-    return [Proposal(operation, params, str(evidence or "").strip(), ref)]
+    return [
+        Proposal(
+            operation,
+            params,
+            str(evidence or "").strip(),
+            ref,
+            index=0,
+            received_keys=tuple(sorted(str(key) for key in params)),
+        )
+    ]
 
 
 def _value_tokens(parameters: dict[str, Any]) -> set[str]:
@@ -239,45 +337,130 @@ def _value_tokens(parameters: dict[str, Any]) -> set[str]:
     return out
 
 
+def evidence_category(evidence: str, transcript: str, clauses: tuple[str, ...]) -> str:
+    """Diagnostics only: how the model's optional quote relates to the utterance."""
+
+    tokens = _tokens(evidence)
+    if not tokens:
+        return "absent"
+    hits = [i for i, clause in enumerate(clauses) if _contains(_tokens(clause), tokens)]
+    if len(hits) == 1:
+        return f"clause_{hits[0]}"
+    if hits:
+        return "several_clauses"
+    if _contains(_tokens(transcript), tokens):
+        return "spans_clauses"
+    return "not_verbatim"
+
+
 def admit(
     proposals: list[Proposal],
     transcript: str,
     *,
     proposable: frozenset[str],
 ) -> Admission:
-    """Structural admission (steps 1-2). Corroboration needs the context target
-    and is done per proposal by :func:`corroborate` after context resolution."""
+    """Structural admission. Which clause each action belongs to, and whether it
+    is the action the user asked for, is decided afterwards by corroborating it
+    against the canonical transcript (:func:`bind`), NOT by the model's quote.
+
+    The quote (``evidence``) is no longer required: the 13 Dec Windows run showed
+    that real model quotes include fillers ("Okay."), conjunctions ("then close
+    calculator"), other scripts and paraphrases ("30 percent"), so requiring them
+    rejected valid requests while adding no safety that corroboration does not
+    already give.
+    """
 
     if not proposals:
-        return Admission(reason="no proposal")
+        return Admission(reason="no proposal", category="no_proposal")
     if len(proposals) > MAX_ACTIONS:
-        return Admission(reason="too many actions")
+        return Admission(reason="too many actions", category="too_many_actions")
     normalized = _normalise(transcript)
     words = normalized.split()
     if any(token in _NEGATIONS for token in words):
-        return Admission(reason="negated request goes to the planner")
+        return Admission(
+            reason="negated request goes to the planner", category="negation"
+        )
     if any(token in _CONDITIONS for token in words):
-        return Admission(reason="conditional request goes to the planner")
-    if "?" in transcript:
-        return Admission(reason="a question is not an instruction")
+        return Admission(
+            reason="conditional request goes to the planner", category="condition"
+        )
+    if len(proposals) > 1 and any(token in _ORDER_OR_CHOICE for token in words):
+        return Admission(
+            reason="ordering words or alternatives go to the planner",
+            category="order_or_choice",
+        )
     clauses = request_clauses(transcript)
     if not clauses:
-        return Admission(reason="no request clause")
+        return Admission(reason="no request clause", category="no_clause")
     if len(proposals) != len(clauses):
-        return Admission(reason="actions do not correspond one-to-one to clauses")
-    for index, proposal in enumerate(proposals):
+        return Admission(
+            reason="actions do not correspond one-to-one to clauses",
+            category=f"count_mismatch:{len(proposals)}_actions_{len(clauses)}_clauses",
+            clauses=clauses,
+        )
+    for proposal in proposals:
         if proposal.operation not in proposable:
-            return Admission(reason=f"operation not proposable: {proposal.operation}")
-        if proposal.reference not in REFERENCES:
-            return Admission(reason="unknown reference kind")
-        evidence = _tokens(proposal.evidence)
-        if not evidence or not _contains(_tokens(transcript), evidence):
-            return Admission(reason="evidence is not a quote of the user's words")
-        if not _contains(_tokens(clauses[index]), evidence):
             return Admission(
-                reason="evidence does not quote the clause at the action's position"
+                reason=f"operation not proposable: {proposal.operation}",
+                category="not_proposable",
+                index=proposal.index,
+                clauses=clauses,
             )
-    return Admission(admitted=tuple(proposals), clauses=clauses)
+        if proposal.reference not in REFERENCES:
+            return Admission(
+                reason="unknown reference kind",
+                category="bad_reference",
+                index=proposal.index,
+                clauses=clauses,
+            )
+    return Admission(
+        admitted=tuple(proposals),
+        clauses=clauses,
+        question="?" in transcript,
+    )
+
+
+def bind(
+    candidates: list[tuple[Any, dict[str, Any], str | None]],
+    clauses: tuple[str, ...],
+) -> tuple[list[int] | None, list[Corroboration]]:
+    """Bind each clause, IN SPOKEN ORDER, to the proposal the grammar derives
+    from it. ``candidates`` are ``(operation, parameters, target_text)``.
+
+    Returns the proposal index for each clause (or ``None``) and, per clause,
+    the best corroboration found (for diagnostics). The model's own ordering is
+    irrelevant: execution follows the user's order. Two proposals can only
+    corroborate the same clause if they are identical, so greedy matching is
+    exact.
+    """
+
+    order: list[int] = []
+    explanations: list[Corroboration] = []
+    used: set[int] = set()
+    for clause in clauses:
+        found = None
+        best: Corroboration | None = None
+        for index, (operation, parameters, target_text) in enumerate(candidates):
+            if index in used:
+                continue
+            result = explain_corroboration(
+                operation, parameters, clause, target_text=target_text
+            )
+            if result.ok:
+                found = index
+                best = result
+                break
+            if best is None or _RANK[result.category] > _RANK[best.category]:
+                best = result
+        explanations.append(best or Corroboration(False, "no_parse"))
+        if found is None:
+            return None, explanations
+        used.add(found)
+        order.append(found)
+    return order, explanations
+
+
+_RANK = {"no_parse": 0, "operation_mismatch": 1, "parameter_mismatch": 2, "agreed": 3}
 
 
 def _strip_aspect(tokens: list[str]) -> list[str]:
@@ -311,19 +494,13 @@ def target_text_for(
     return None
 
 
-def corroborate(
-    operation: str,
-    parameters: dict[str, Any],
-    clause: str,
-    *,
-    target_text: str | None = None,
-) -> bool:
-    """True only if the deterministic grammar derives exactly this action from
-    the clause (with ``target_text`` standing in for a reference)."""
-
-    tokens = _strip_aspect(_normalise(clause).split())
+def _candidate_texts(clause: str, target_text: str | None) -> list[str]:
+    # Leading fillers ("aap", "okay", "ab") are removed BEFORE a context target
+    # is inserted, so "आप क्लोज कर दो" becomes "notepad क्लोज कर दो", not
+    # "notepad आप क्लोज कर दो".
+    tokens = _strip_aspect(_strip_prefix(_normalise(clause).split()))
     if not tokens:
-        return False
+        return []
     # The clause on its own first: an explicitly named target or value always
     # wins; the context target is only tried where the clause has none.
     candidates: list[str] = [" ".join(tokens)]
@@ -339,7 +516,51 @@ def corroborate(
             # Hindi word order) or "close" (target last, English word order).
             candidates.append(f"{target} {' '.join(tokens)}")
             candidates.append(f"{' '.join(tokens)} {target}")
-    return any(
-        command_agrees(parse_canonical_command(candidate), operation, parameters)
-        for candidate in candidates
-    )
+    return candidates
+
+
+def explain_corroboration(
+    operation: str,
+    parameters: dict[str, Any],
+    clause: str,
+    *,
+    target_text: str | None = None,
+) -> Corroboration:
+    """Does the deterministic grammar derive exactly this action from the clause
+    (with ``target_text`` standing in for a reference)? Explains why not."""
+
+    best = Corroboration(False, "no_parse")
+    for candidate in _candidate_texts(clause, target_text):
+        command = parse_canonical_command(candidate)
+        if command is None or command.kind != "action":
+            continue
+        derived = Corroboration(
+            False,
+            "operation_mismatch"
+            if command.operation != operation
+            else "parameter_mismatch",
+            derived_operation=command.operation,
+            derived_keys=tuple(sorted(command.parameters)),
+        )
+        if command_agrees(command, operation, parameters):
+            return Corroboration(
+                True, "agreed", command.operation, derived.derived_keys
+            )
+        if _RANK[derived.category] > _RANK[best.category]:
+            best = derived
+    return best
+
+
+def corroborate(
+    operation: str,
+    parameters: dict[str, Any],
+    clause: str,
+    *,
+    target_text: str | None = None,
+) -> bool:
+    """True only if the deterministic grammar derives exactly this action from
+    the clause (with ``target_text`` standing in for a reference)."""
+
+    return explain_corroboration(
+        operation, parameters, clause, target_text=target_text
+    ).ok

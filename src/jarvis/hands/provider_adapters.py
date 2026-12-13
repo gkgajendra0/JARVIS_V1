@@ -121,6 +121,27 @@ _CONNECTION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
+_TRACE_PHASES = (
+    ("connect_tcp.complete", "tcp_ms"),
+    ("start_tls.complete", "tls_ms"),
+    ("send_request_body.complete", "sent_ms"),
+    ("receive_response_headers.complete", "headers_ms"),
+)
+
+
+def _phase_summary(connection: dict[str, Any]) -> str:
+    """``new_connection | tcp_ms | tls_ms | sent_ms | headers_ms`` (or ``-``)."""
+
+    def fmt(key: str) -> str:
+        return f"{connection[key]:.0f}" if key in connection else "-"
+
+    return (
+        f"new_connection={connection.get('new', 'unknown')} | tcp_ms={fmt('tcp_ms')} | "
+        f"tls_ms={fmt('tls_ms')} | sent_ms={fmt('sent_ms')} | "
+        f"headers_ms={fmt('headers_ms')}"
+    )
+
+
 def build_gemini_http_client() -> Any:
     """A persistent httpx client that reports whether a request opened a connection."""
 
@@ -130,6 +151,11 @@ def build_gemini_http_client() -> Any:
         state = _CONNECTION_STATE.get()
         if state is None:
             return
+        # Phase timeline (ms since the request hook) for timeout diagnosis:
+        # connect / TLS / request sent / response headers. Names only.
+        for suffix, key in _TRACE_PHASES:
+            if event_name.endswith(suffix):
+                state.setdefault(key, (time.perf_counter() - state["_t0"]) * 1000.0)
         if event_name == "connection.connect_tcp.started":
             state["new"] = True
             state["_started"] = time.perf_counter()
@@ -144,7 +170,7 @@ def build_gemini_http_client() -> Any:
             state["connect_ms"] = (time.perf_counter() - state["_started"]) * 1000.0
 
     async def on_request(request: Any) -> None:
-        state: dict[str, Any] = {"new": False}
+        state: dict[str, Any] = {"new": False, "_t0": time.perf_counter()}
         _CONNECTION_STATE.set(state)
         request.extensions["trace"] = trace
 
@@ -589,7 +615,24 @@ class GeminiStructuredOutputClient:
                 response_model=response_model,
                 bounded=bounded,
             )
-        except Exception as exc:
+        except BaseException as exc:
+            # Where did the call stop? Distinguishes a provider that was still
+            # computing (request sent, no headers yet) from connection setup or
+            # send problems (13 Dec: six planner calls hit their deadline with no
+            # evidence of which).
+            connection = _CONNECTION_STATE.get() or {}
+            LOGGER.info(
+                "Hands provider call ended without a response | outcome=%s | "
+                "schema=%s | elapsed_ms=%.1f | %s",
+                "cancelled"
+                if isinstance(exc, asyncio.CancelledError)
+                else type(exc).__name__,
+                response_model.__name__,
+                (time.perf_counter() - started) * 1000,
+                _phase_summary(connection),
+            )
+            if not isinstance(exc, Exception):
+                raise
             info = parse_rate_limit(exc)
             if info is not None:
                 wait = GEMINI_PLANNER_COOLDOWN.note_rate_limit(info)
@@ -603,7 +646,7 @@ class GeminiStructuredOutputClient:
             "Hands provider parse | provider=gemini | model=%s | schema=%s | "
             "elapsed_ms=%.1f | thinking_level=%s | input_tokens=%s | "
             "output_tokens=%s | thought_tokens=%s | new_connection=%s | "
-            "connect_ms=%s",
+            "connect_ms=%s | sent_ms=%s | headers_ms=%s",
             self.model_name,
             response_model.__name__,
             elapsed_ms,
@@ -613,6 +656,8 @@ class GeminiStructuredOutputClient:
             usage.get("reasoning_tokens", "-") if usage_seen else "-",
             connection.get("new", "unknown"),
             f"{connection['connect_ms']:.1f}" if "connect_ms" in connection else "-",
+            f"{connection['sent_ms']:.0f}" if "sent_ms" in connection else "-",
+            f"{connection['headers_ms']:.0f}" if "headers_ms" in connection else "-",
         )
         perf_timing.record("provider_call", elapsed_ms)
         output_text = getattr(response, "output_text", None)

@@ -80,6 +80,14 @@ _LEADING_FILLERS = frozenset(
         "achcha",
         "अच्छा",
         "ओके",
+        # "now" in Hindi/Hinglish and the polite subject "aap" (13 Dec Windows
+        # transcripts: "Okay. Abhi volume 30% kar do.", "आप क्लोज कर दो।").
+        "abhi",
+        "ab",
+        "अभी",
+        "अब",
+        "aap",
+        "आप",
     }
 )
 # Two-token fillers ("theek hai").
@@ -309,14 +317,18 @@ _HINGLISH_DO = (
     r"(?:set\s+)?(?:kar\s+do|kardo|karo|kar|kar\s+dijiye|karna|करो|कर\s+दो|कर)"
 )
 _OPEN_PREFIX = r"(?:open|launch)"
+# Devanagari spellings of the same verbs: Gemini Live transcribes Hinglish
+# loanwords in either script ("क्लोज कर दो" = "close kar do").
 _OPEN_SUFFIX = (
     r"(?:kholo|khol\s+do|khol|open\s+karo|open\s+kar\s+do|open\s+kardo|"
-    r"chalu\s+karo|chalu\s+kar\s+do|खोलो|खोल\s+दो|ओपन\s+करो)"
+    r"chalu\s+karo|chalu\s+kar\s+do|खोलो|खोल\s+दो|ओपन\s+करो|ओपन\s+कर\s+दो|"
+    r"चालू\s+करो|चालू\s+कर\s+दो)"
 )
 _CLOSE_PREFIX = r"(?:close|quit|exit)"
 _CLOSE_SUFFIX = (
     r"(?:band\s+karo|band\s+kar\s+do|band\s+kardo|bandh\s+karo|bandh\s+kar\s+do|"
-    r"close\s+karo|close\s+kar\s+do|close\s+kardo|बंद\s+करो|बंद\s+कर\s+दो|बन्द\s+करो)"
+    r"close\s+karo|close\s+kar\s+do|close\s+kardo|बंद\s+करो|बंद\s+कर\s+दो|बन्द\s+करो|"
+    r"बन्द\s+कर\s+दो|क्लोज़?\s+करो|क्लोज़?\s+कर\s+दो)"
 )
 
 _NUMBER_WORDS = {
