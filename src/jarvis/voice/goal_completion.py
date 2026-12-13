@@ -11,10 +11,12 @@ and each part becomes a requirement that must be satisfied by a verified action:
   parameters; an app target must match the action's own resolved target.
 * semantic requirement: the part is not derivable deterministically ("type hello
   world"). It is satisfied only by a verified action whose planner evidence
-  (verbatim from the transcript) addresses that part, and every app the part names
+  (verbatim from the transcript) covers that part and an independently relevant
+  verified effect matches it. Every app the part names
   must be that action's own target - never a name merely appearing in result
   data or in some other parameter.
 
+Requirements are matched in execution order without reusing effects.
 Any unsatisfied requirement prevents success. Planner-free completion is used only
 when every requirement is exact and satisfied (compound commands finish without an
 extra inference), or for a one-part request whose single verified action the
@@ -306,15 +308,125 @@ def _exact_satisfied(requirement: Requirement, step: ExecutedStep) -> bool:
     )
 
 
-def _semantic_satisfied(requirement: Requirement, step: ExecutedStep) -> bool:
+def _semantic_positions(
+    requirement: Requirement, step: ExecutedStep
+) -> tuple[int, ...]:
+    """Positions of relevant effects, not merely quoted intent.
+
+    Unknown semantic effects remain incomplete. UI plans can satisfy multiple
+    clauses only through distinct, ordered primitives in a verified execution.
+    """
+
     clause_words = _content(requirement.clause)
-    if clause_words and not clause_words & _content(step.evidence):
-        return False
+    if not clause_words or not clause_words <= _content(step.evidence):
+        return ()
+    if step.result.data.get("verification_passed") is not True:
+        return ()
     ids, names = _acted_on(step)
-    return all(
+    if not all(
         app_id in ids or name.casefold() in names
         for app_id, name in zip(requirement.app_ids, requirement.app_names, strict=True)
-    )
+    ):
+        return ()
+
+    clause = " ".join(_tokens(requirement.clause))
+    # Window-management verbs denote native, independently verified effects.
+    window_verbs = {
+        "minimize_window": ("minimize", "minimise"),
+        "maximize_window": ("maximize", "maximise"),
+        "restore_window": ("restore",),
+        "focus_window": ("focus",),
+    }
+    verbs = window_verbs.get(step.action.operation, ())
+    if verbs and requirement.app_names and any(
+        re.match(rf"^(?:please |now )?{verb}\b", clause) for verb in verbs
+    ):
+        return (0,)
+    if step.action.operation != "execute_windows_plan":
+        return ()
+
+    plan = step.action.parameters.get("plan") or []
+    if not isinstance(plan, list):
+        return ()
+    # Strip only an explicit app-location suffix from the requested literal.
+    literal_match = re.search(r"\b(?:type|write|input|enter) (.+)$", clause)
+    literal = literal_match.group(1) if literal_match else ""
+    for app_name in (*requirement.app_names, *sorted(names)):
+        suffix = " ".join(_tokens(app_name))
+        if suffix:
+            literal = re.sub(
+                rf" (?:in|into|on) (?:the )?{re.escape(suffix)}(?: window)?$",
+                "",
+                literal,
+            )
+
+    from jarvis.hands.keys import KeyChordError, parse_chords, spoken_in
+
+    # Explicit control requests require the actual selector to match.
+    control = re.search(r"\b(?:click|invoke|add|create|open|select) (.+)$", clause)
+    control_words = _content(control.group(1)) if control else set()
+    for app_name in (*requirement.app_names, *sorted(names)):
+        control_words -= set(_tokens(app_name))
+    control_words -= {"window", "button", "control"}
+    positions = []
+    records = step.result.data.get("steps")
+    for index, item in enumerate(plan, start=1):
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("action")
+        # Production structured execution returns its actual step records.
+        if isinstance(records, list) and not any(
+            isinstance(record, dict)
+            and record.get("index") == index
+            and record.get("action") == kind
+            for record in records
+        ):
+            continue
+        if kind in {"send_text", "set_value"} and literal:
+            if _tokens(item.get("text", "")) != _tokens(literal):
+                continue
+            # An unrelated value verification cannot prove typing. Require a
+            # later successful check of the requested material on that control.
+            if isinstance(records, list) and not any(
+                isinstance(check, dict)
+                and check.get("action") == "verify_value"
+                and _tokens(literal) == _tokens(check.get("expected", ""))
+                and (
+                    not item.get("selector")
+                    or item.get("selector") == check.get("selector")
+                )
+                and any(
+                    isinstance(record, dict)
+                    and record.get("index") == check_index
+                    and record.get("action") == "verify_value"
+                    and record.get("verified") is True
+                    for record in records
+                )
+                for check_index, check in enumerate(plan, start=1)
+                if check_index > index
+            ):
+                continue
+            positions.append(index * 10)
+        elif kind == "press_keys":
+            try:
+                chords = parse_chords(item.get("keys"))
+            except KeyChordError:
+                continue
+            if not literal and re.search(
+                r"\b(?:press|select|delete|copy|cut|paste|undo|redo)\b", clause
+            ):
+                positions.extend(
+                    index * 10 + offset
+                    for offset, chord in enumerate(chords)
+                    if spoken_in(chord, clause)
+                )
+        elif (
+            kind in {"click", "invoke"}
+            and control_words
+            and control_words <= set(_tokens(item.get("selector", "")))
+        ):
+            positions.append(index * 10)
+    return tuple(positions)
 
 
 def assess(
@@ -324,30 +436,33 @@ def assess(
 ) -> CompletionAssessment:
     reqs = requirements(goal, resolver)
     verified = [step for step in executed if _verified(step.result)]
-    used: set[int] = set()
     unsatisfied: set[int] = set()
-    # Exact requirements consume distinct actions; semantic ones may share an
-    # action whose evidence spans several parts (one UI plan typing and pressing).
+    cursor = (-1, -1)
+    # Match requirements in spoken order. Exact operations consume the entire
+    # execution step; semantic UI primitives have distinct positions.
     for position, requirement in enumerate(reqs):
-        if not requirement.exact:
-            continue
-        match = next(
-            (
-                index
-                for index, step in enumerate(verified)
-                if index not in used and _exact_satisfied(requirement, step)
-            ),
-            None,
-        )
+        match = None
+        for index, step in enumerate(verified):
+            if requirement.exact:
+                if index > cursor[0] and _exact_satisfied(requirement, step):
+                    match = (index, 0)
+                    break
+            else:
+                match = next(
+                    (
+                        (index, substep)
+                        for substep in _semantic_positions(requirement, step)
+                        if (index, substep) > cursor
+                        and not (index == cursor[0] and cursor[1] == 0)
+                    ),
+                    None,
+                )
+                if match is not None:
+                    break
         if match is None:
             unsatisfied.add(position)
         else:
-            used.add(match)
-    for position, requirement in enumerate(reqs):
-        if not requirement.exact and not any(
-            _semantic_satisfied(requirement, step) for step in verified
-        ):
-            unsatisfied.add(position)
+            cursor = match
     acted_ids: set[str] = set()
     acted_names: set[str] = set()
     for step in verified:
