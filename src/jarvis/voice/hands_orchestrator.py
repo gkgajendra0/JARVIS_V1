@@ -519,16 +519,14 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
 
         observations: list[dict[str, Any]] = []
         results = []
-        executed: list[tuple[Any, Any]] = []
+        executed: list[goal_completion.ExecutedStep] = []
         entity_trace: list[dict[str, str]] = []
         attempted: dict[str, bool] = {}
         unverified_uia = 0
         structured_stagnation_escalated = False
         ungrounded_ui = 0
         completion_rejected = False
-        targets = goal_completion.mentioned_targets(
-            getattr(self, "_app_resolver", None), latest
-        )
+        targets = getattr(self, "_app_resolver", None)  # completion resolver
 
         def stopped(status: str, reason: str, *, failed_operation: str | None = None):
             return self._stopped_payload(
@@ -617,24 +615,28 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 if not assessment.complete:
                     LOGGER.info(
                         "Hands completion claim checked | accepted=False | "
-                        "unaddressed_targets=%s | parts=%s/%s | already_rejected=%s",
+                        "unsatisfied_parts=%s | unaddressed_targets=%s | "
+                        "already_rejected=%s",
+                        len(assessment.unsatisfied_parts),
                         len(assessment.unaddressed_targets),
-                        assessment.verified_parts,
-                        assessment.requested_parts,
                         completion_rejected,
                     )
                     if not completion_rejected:
                         completion_rejected = True
                         observations.append(assessment.observation(step_number))
                         continue
-                    if assessment.target_gap:
-                        # Never report a named target as done when no verified
-                        # action addressed it.
-                        return stopped(
-                            "incomplete",
-                            "Not every requested target was handled: "
-                            + ", ".join(assessment.unaddressed_targets),
-                        )
+                    # Any unresolved requirement - a missing part OR target -
+                    # prevents success, however often completion is claimed.
+                    return stopped(
+                        "incomplete",
+                        "Not every requested part was verified: "
+                        + "; ".join(
+                            (
+                                *assessment.unsatisfied_parts,
+                                *assessment.unaddressed_targets,
+                            )
+                        ),
+                    )
                 payload = self._success_payload(
                     goal=latest,
                     selected=selected,
@@ -786,7 +788,9 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             )
             execute_ms = (time.perf_counter() - execute_started) * 1000
             results.append(result)
-            executed.append((normalized, result))
+            executed.append(
+                goal_completion.ExecutedStep(normalized, result, action.evidence)
+            )
             attempted[action_fingerprint] = bool(result.ok)
             observation = self._observation(
                 normalized,
@@ -811,8 +815,7 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 assessment = goal_completion.assess(latest, executed, targets)
                 if self._planner_free_completion(
                     latest,
-                    normalized,
-                    result,
+                    executed[-1],
                     decision=decision,
                     assessment=assessment,
                 ):
@@ -877,13 +880,10 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             f"Hands exceeded the bounded {_VOICE_MAX_ACTIONS}-action goal loop",
         )
 
-    def _planner_free_completion(
-        self, goal, action, result, *, decision, assessment
-    ) -> bool:
+    def _planner_free_completion(self, goal, step, *, decision, assessment) -> bool:
         return goal_completion.deterministic_terminal(
             goal,
-            action,
-            result,
+            step,
             planner_completes_goal=bool(getattr(decision, "completes_goal", False)),
             assessment=assessment,
         )
@@ -898,11 +898,14 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "status": result.status.value,
                     "verified": bool(result.data.get("verification_passed", result.ok)),
                 }
-                for action, result in executed
+                for action, result, _evidence in (
+                    (step.action, step.result, step.evidence) for step in executed
+                )
             ],
+            "unsatisfied_parts": list(assessment.unsatisfied_parts),
             "unaddressed_targets": list(assessment.unaddressed_targets),
             "execution_outcome": "partial"
-            if any(result.ok for _, result in executed)
+            if any(step.result.ok for step in executed)
             else "not_completed",
         }
 

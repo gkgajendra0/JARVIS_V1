@@ -48,20 +48,18 @@ class LatencyOptimizedVoiceHandsOrchestrator(VoiceHandsOrchestrator):
             return True
         return VoiceHandsOrchestrator._verified_terminal(operation, selected)
 
-    def _planner_free_completion(
-        self, goal, action, result, *, decision, assessment
-    ) -> bool:
+    def _planner_free_completion(self, goal, step, *, decision, assessment) -> bool:
         # The visual task carries the complete canonical USER task; a verified
         # window-scoped Computer Use success covers it, provided every named
-        # target was part of it.
-        if action.operation == "execute_visual_desktop_task":
+        # target was that task's own target.
+        if step.action.operation == "execute_visual_desktop_task":
             return (
-                bool(result.ok)
-                and bool(result.data.get("verification_passed", result.ok))
+                bool(step.result.ok)
+                and bool(step.result.data.get("verification_passed", step.result.ok))
                 and not assessment.target_gap
             )
         return super()._planner_free_completion(
-            goal, action, result, decision=decision, assessment=assessment
+            goal, step, decision=decision, assessment=assessment
         )
 
 

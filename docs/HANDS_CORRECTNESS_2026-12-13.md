@@ -162,3 +162,41 @@ The procedure is unchanged: `-PaidHandsQualification`, with the scripted step (n
 * scripted 27/27 correct, or each miss explained by the recorded diagnostics as a
   model-only variance with a safe outcome (clarify or refuse);
 * ledger checks as before.
+
+## Addendum: independent review of `0d7e1e46` (both findings confirmed)
+
+All three were reproduced on `0d7e1e46` before fixing; each returned
+`ok=True, status=succeeded, planner_confirmed`:
+
+* "Set the volume to thirty percent and then mute it": only the volume was set,
+  and the planner claimed completion twice. A repeated claim with a part gap fell
+  through to success.
+* The same goal with a set-volume and a get-volume step: two verified operations
+  counted as two parts.
+* "Close Calculator and Notepad": a close of Calculator, plus a `list_windows`
+  whose result data merely mentioned Notepad, counted Notepad as addressed.
+
+**Fix (`voice/goal_completion.py`).** Counting is gone. Each requested part
+(clause) is a requirement.
+
+* **Exact requirements** come from the deterministic grammar, including
+  coordinated ellipsis for a bare named app ("… and Notepad", "Calculator aur
+  Notepad band karo") and reference pronouns ("mute it"). Each needs a *distinct*
+  verified action with that operation and parameters. App targets match only the
+  action's own resolved target (entity identity or its `app` parameter), never
+  result data or other parameters.
+* **Semantic requirements** are parts that are not derivable, such as "type hello
+  world". Each needs a verified action whose planner evidence (verbatim from the
+  transcript) addresses that part. Every app the part names must be that action's
+  own target.
+* **Any unsatisfied requirement prevents success.** A completion claim is refused
+  once with the unsatisfied parts and targets. A repeated claim returns
+  `status=incomplete` with `unsatisfied_parts` and `unaddressed_targets`, and both
+  fields reach the voice model.
+* **Planner-free completion** happens only when every requirement is exact and
+  satisfied. A correct compound such as "set volume and mute it" now finishes with
+  no completion inference at all. Otherwise it needs a one-part request with the
+  planner's `completes_goal`.
+
+**Known conservative edge.** A semantic part that the planner's evidence never
+addresses is reported incomplete rather than assumed done. That fails safe.

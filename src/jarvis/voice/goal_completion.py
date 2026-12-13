@@ -1,25 +1,30 @@
 """Whole-goal completion verification for voice Hands goals.
 
-One verified operation is never, by itself, proof that the user's whole request is
-done. Completion is assessed against the canonical transcript:
+One verified operation - or several - is never, by itself, proof that the user's
+request is done. The canonical transcript is split into requested parts (clauses)
+and each part becomes a requirement that must be satisfied by a verified action:
 
-* targets: every installed-app identity the user named must be addressed by a
-  verified successful action (or appear in a verified result) - "Close Calculator
-  and Notepad" is not complete after Calculator alone;
-* parts: the request's clauses (sentence ends / conjunctions) are compared with
-  the number of verified mutating steps; a shortfall is reported back to the
-  planner once before a completion claim is accepted;
-* deterministic (planner-free) completion additionally requires a single-request
-  utterance and either an exact canonical-transcript match or the planner's
-  explicit statement that this one action completes the entire goal.
+* exact requirement: the deterministic grammar derives the part's operation and
+  parameters (including coordinated ellipsis such as "close Calculator and
+  Notepad" -> close Notepad, and reference pronouns such as "mute it"). It is
+  satisfied only by a distinct verified action with that operation and those
+  parameters; an app target must match the action's own resolved target.
+* semantic requirement: the part is not derivable deterministically ("type hello
+  world"). It is satisfied only by a verified action whose planner evidence
+  (verbatim from the transcript) addresses that part, and every app the part names
+  must be that action's own target - never a name merely appearing in result
+  data or in some other parameter.
 
-Generic: nothing here knows any application.
+Any unsatisfied requirement prevents success. Planner-free completion is used only
+when every requirement is exact and satisfied (compound commands finish without an
+extra inference), or for a one-part request whose single verified action the
+planner declared complete. Generic: nothing here knows any application.
 """
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from jarvis.voice.hands_canonical_commands import (
@@ -75,9 +80,19 @@ SELF_CONTAINED_OPERATIONS = frozenset(
         "git_active_branch",
     }
 )
-_UI_MUTATING_STEPS = frozenset(
-    {"focus", "click", "invoke", "send_text", "press_keys", "set_value"}
+_REFERENCE_TOKENS = frozenset(
+    {"it", "that", "this", "them", "isko", "usko", "ise", "use", "इसे", "उसे", "इसको"}
 )
+# Words that carry no requested action or target of their own.
+_FUNCTION_WORDS = frozenset(
+    {
+        "a", "an", "the", "to", "in", "on", "of", "for", "at", "and", "then",
+        "it", "that", "this", "me", "my", "please", "now", "also", "too", "just",
+        "bit", "like", "jarvis", "ok", "okay", "karo", "kar", "do", "dijiye",
+        "ko", "ka", "ki", "ke", "mein", "par", "pe", "phir", "aur", "bhi",
+        "और", "फिर", "को", "में", "करो", "कर", "दो",
+    }
+)  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,47 +102,135 @@ class MentionedTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutedStep:
+    action: Any  # NormalizedAction
+    result: Any  # CapabilityResult
+    evidence: str = ""  # the planner's verbatim evidence phrase
+
+
+@dataclass(frozen=True, slots=True)
+class Requirement:
+    clause: str
+    operation: str | None = None  # None = semantic requirement
+    parameters: dict[str, Any] = field(default_factory=dict)
+    app_ids: tuple[str, ...] = ()
+    app_names: tuple[str, ...] = ()
+
+    @property
+    def exact(self) -> bool:
+        return self.operation is not None
+
+
+@dataclass(frozen=True, slots=True)
 class CompletionAssessment:
     complete: bool
+    unsatisfied_parts: tuple[str, ...] = ()
     unaddressed_targets: tuple[str, ...] = ()
-    requested_parts: int = 1
-    verified_parts: int = 0
-    reasons: tuple[str, ...] = field(default_factory=tuple)
+    all_exact: bool = False
+    requirement_count: int = 0
 
     @property
     def target_gap(self) -> bool:
         return bool(self.unaddressed_targets)
 
-    @property
-    def part_gap(self) -> bool:
-        return self.verified_parts < self.requested_parts
-
     def observation(self, step: int) -> dict[str, Any]:
-        """Content-free feedback to the planner when a completion claim is refused."""
+        """Feedback to the planner when a completion claim is refused."""
 
+        reasons = []
+        if self.unsatisfied_parts:
+            reasons.append(
+                "requested part(s) not yet satisfied by a verified action: "
+                + "; ".join(self.unsatisfied_parts)
+            )
+        if self.unaddressed_targets:
+            reasons.append(
+                "named target(s) not acted on: " + ", ".join(self.unaddressed_targets)
+            )
         return {
             "step": step,
             "operation": "completion_check",
             "status": "rejected",
             "ok": False,
             "verified": False,
-            "reason": "; ".join(self.reasons)
-            or "the whole USER goal is not yet verified",
+            "reason": "; ".join(reasons) or "the whole USER goal is not yet verified",
             "data": {
+                "unsatisfied_parts": list(self.unsatisfied_parts),
                 "unaddressed_targets": list(self.unaddressed_targets),
-                "requested_parts": self.requested_parts,
-                "verified_parts": self.verified_parts,
             },
         }
 
 
-def mentioned_targets(resolver, goal: str) -> tuple[MentionedTarget, ...]:
-    """Installed-app identities the user named in the canonical goal."""
+def _tokens(text: str) -> list[str]:
+    return re.sub(r"[^\w]+", " ", str(text or "").casefold()).split()
+
+
+def _content(text: str) -> set[str]:
+    return {token for token in _tokens(text) if token not in _FUNCTION_WORDS}
+
+
+def _verified(result) -> bool:
+    return bool(result.ok) and bool(result.data.get("verification_passed", result.ok))
+
+
+def _parse(text: str):
+    command = parse_canonical_command(text)
+    return command if command is not None and command.kind == "action" else None
+
+
+def _without_references(clause: str) -> str:
+    return " ".join(t for t in clause.split() if t not in _REFERENCE_TOKENS)
+
+
+def _derive(clauses: tuple[str, ...], names_app) -> list[Any]:
+    """Deterministic command per clause, with references and coordination.
+
+    Coordinated ellipsis applies only to a clause that is a bare app target the
+    user named ("... and Notepad"), never to a clause with its own verb.
+    """
+
+    direct = []
+    for clause in clauses:
+        command = _parse(clause)
+        if command is None:
+            stripped = _without_references(clause)
+            if stripped and stripped != clause:
+                command = _parse(stripped)
+        direct.append(command)
+    derived = list(direct)
+    for index, clause in enumerate(clauses):
+        if (
+            derived[index] is not None
+            or len(_tokens(clause)) > 4
+            or not names_app(clause)
+        ):
+            continue
+        # Coordinated ellipsis: "close Calculator and Notepad" (verb before) or
+        # "Calculator aur Notepad band karo" (verb after) share one verb.
+        for neighbour in (index - 1, index + 1):
+            if not 0 <= neighbour < len(clauses) or direct[neighbour] is None:
+                continue
+            other = direct[neighbour]
+            app = other.parameters.get("app")
+            if not isinstance(app, str) or app not in clauses[neighbour]:
+                continue
+            candidate = _parse(clauses[neighbour].replace(app, clause.strip(), 1))
+            if (
+                candidate is not None
+                and candidate.operation == other.operation
+                and candidate.parameters.get("app") == clause.strip()
+            ):
+                derived[index] = candidate
+                break
+    return derived
+
+
+def mentioned_targets(resolver, text: str) -> tuple[MentionedTarget, ...]:
+    """Installed-app identities named in the text."""
 
     if resolver is None:
         return ()
     try:
-        ranked = resolver._mentioned_apps((goal,))
+        ranked = resolver._mentioned_apps((text,))
     except Exception:  # noqa: BLE001 - assessment must never crash a goal
         return ()
     seen: dict[str, MentionedTarget] = {}
@@ -136,96 +239,160 @@ def mentioned_targets(resolver, goal: str) -> tuple[MentionedTarget, ...]:
     return tuple(seen.values())
 
 
-def _verified(result) -> bool:
-    return bool(result.ok) and bool(result.data.get("verification_passed", result.ok))
+def requirements(goal: str, resolver=None) -> tuple[Requirement, ...]:
+    clauses = request_clauses(goal) or (str(goal).strip(),)
+    mentions = {clause: mentioned_targets(resolver, clause) for clause in clauses}
 
+    def names_app(clause: str) -> bool:
+        if resolver is None:
+            # No catalogue: only a one/two-word bare name can be a coordinated target.
+            return 1 <= len(_tokens(clause)) <= 2
+        return bool(mentions[clause])
 
-def _parts(action, result) -> int:
-    if action.operation == "execute_windows_plan":
-        plan = action.parameters.get("plan") or []
-        return max(
-            1,
-            sum(
-                1
-                for step in plan
-                if isinstance(step, dict)
-                and str(step.get("action", "")).casefold() in _UI_MUTATING_STEPS
-            ),
+    out = []
+    for clause, command in zip(clauses, _derive(clauses, names_app), strict=True):
+        targets = mentions[clause]
+        out.append(
+            Requirement(
+                clause=clause,
+                operation=None if command is None else command.operation,
+                parameters={} if command is None else dict(command.parameters),
+                app_ids=tuple(t.app_id for t in targets),
+                app_names=tuple(t.display_name for t in targets),
+            )
         )
-    return 1
+    return tuple(out)
+
+
+def _acted_on(step: ExecutedStep) -> tuple[set[str], set[str]]:
+    """App identities/names this action itself targeted (never result data)."""
+
+    ids = {
+        str(item["app_id"]) for item in step.action.entity_trace if item.get("app_id")
+    }
+    app = step.action.parameters.get("app")
+    names = {app.casefold().strip()} if isinstance(app, str) else set()
+    return ids, names
+
+
+def _app_matches(requirement: Requirement, step: ExecutedStep, spoken: str) -> bool:
+    ids, names = _acted_on(step)
+    if requirement.app_ids and set(requirement.app_ids) & ids:
+        return True
+    if requirement.app_names and {n.casefold() for n in requirement.app_names} & names:
+        return True
+    return spoken.casefold().strip() in names
+
+
+def _exact_satisfied(requirement: Requirement, step: ExecutedStep) -> bool:
+    if step.action.operation != requirement.operation:
+        return False
+    expected = dict(requirement.parameters)
+    spoken_app = expected.pop("app", None)
+    if spoken_app is not None and not _app_matches(requirement, step, str(spoken_app)):
+        return False
+    if not expected:
+        return True
+    actual = {k: v for k, v in step.action.parameters.items() if k != "app"}
+    template = _parse(requirement.clause) or _parse(
+        _without_references(requirement.clause)
+    )
+    if template is None:
+        return all(actual.get(k) == v for k, v in expected.items())
+    return command_agrees(
+        replace(template, operation=requirement.operation, parameters=expected),
+        step.action.operation,
+        actual,
+    )
+
+
+def _semantic_satisfied(requirement: Requirement, step: ExecutedStep) -> bool:
+    clause_words = _content(requirement.clause)
+    if clause_words and not clause_words & _content(step.evidence):
+        return False
+    ids, names = _acted_on(step)
+    return all(
+        app_id in ids or name.casefold() in names
+        for app_id, name in zip(requirement.app_ids, requirement.app_names, strict=True)
+    )
 
 
 def assess(
     goal: str,
-    executed: list[tuple[Any, Any]],
-    targets: tuple[MentionedTarget, ...],
+    executed: list[ExecutedStep],
+    resolver=None,
 ) -> CompletionAssessment:
-    """``executed`` = [(NormalizedAction, CapabilityResult)] in execution order."""
-
-    verified = [(action, result) for action, result in executed if _verified(result)]
-    addressed_ids: set[str] = set()
-    addressed_text = []
-    for action, result in verified:
-        for item in action.entity_trace:
-            if item.get("app_id"):
-                addressed_ids.add(str(item["app_id"]))
-        addressed_text.append(
-            json.dumps(action.parameters, ensure_ascii=False, default=str).casefold()
+    reqs = requirements(goal, resolver)
+    verified = [step for step in executed if _verified(step.result)]
+    used: set[int] = set()
+    unsatisfied: set[int] = set()
+    # Exact requirements consume distinct actions; semantic ones may share an
+    # action whose evidence spans several parts (one UI plan typing and pressing).
+    for position, requirement in enumerate(reqs):
+        if not requirement.exact:
+            continue
+        match = next(
+            (
+                index
+                for index, step in enumerate(verified)
+                if index not in used and _exact_satisfied(requirement, step)
+            ),
+            None,
         )
-        addressed_text.append(
-            json.dumps(result.data, ensure_ascii=False, default=str).casefold()
-        )
-    haystack = " ".join(addressed_text)
+        if match is None:
+            unsatisfied.add(position)
+        else:
+            used.add(match)
+    for position, requirement in enumerate(reqs):
+        if not requirement.exact and not any(
+            _semantic_satisfied(requirement, step) for step in verified
+        ):
+            unsatisfied.add(position)
+    acted_ids: set[str] = set()
+    acted_names: set[str] = set()
+    for step in verified:
+        ids, names = _acted_on(step)
+        acted_ids |= ids
+        acted_names |= names
     unaddressed = tuple(
-        target.display_name
-        for target in targets
-        if target.app_id not in addressed_ids
-        and target.display_name.casefold() not in haystack
+        dict.fromkeys(
+            name
+            for requirement in reqs
+            for app_id, name in zip(
+                requirement.app_ids, requirement.app_names, strict=True
+            )
+            if app_id not in acted_ids and name.casefold() not in acted_names
+        )
     )
-    requested = max(1, len(request_clauses(goal)))
-    verified_parts = sum(_parts(action, result) for action, result in verified)
-    reasons = []
-    if unaddressed:
-        reasons.append(
-            "named target(s) not yet addressed by a verified action: "
-            + ", ".join(unaddressed)
-        )
-    if verified_parts < requested:
-        reasons.append(
-            f"the request has {requested} parts but only {verified_parts} verified "
-            "action(s); finish every remaining part or say what cannot be done"
-        )
     return CompletionAssessment(
-        complete=bool(verified) and not unaddressed and verified_parts >= requested,
+        complete=bool(verified) and not unsatisfied and not unaddressed,
+        unsatisfied_parts=tuple(
+            req.clause for position, req in enumerate(reqs) if position in unsatisfied
+        ),
         unaddressed_targets=unaddressed,
-        requested_parts=requested,
-        verified_parts=verified_parts,
-        reasons=tuple(reasons),
+        all_exact=all(req.exact for req in reqs),
+        requirement_count=len(reqs),
     )
 
 
 def deterministic_terminal(
     goal: str,
-    action,
-    result,
+    step: ExecutedStep,
     *,
     planner_completes_goal: bool,
     assessment: CompletionAssessment,
 ) -> bool:
-    """Planner-free completion of a one-action request (never for compound goals)."""
+    """Planner-free completion: never while any requirement is unsatisfied."""
 
-    if not _verified(result) or action.operation not in SELF_CONTAINED_OPERATIONS:
+    if not _verified(step.result) or not assessment.complete:
         return False
-    if not is_single_request(goal) or not assessment.complete:
-        return False
-    command = parse_canonical_command(goal)
-    if command is not None and command.kind == "action":
-        return command_agrees(
-            command,
-            action.operation,
-            {
-                key: (str(value).casefold() if isinstance(value, str) else value)
-                for key, value in action.parameters.items()
-            },
-        )
-    return planner_completes_goal
+    if assessment.all_exact:
+        # Every part was derived deterministically and is satisfied by a distinct
+        # verified action: no further inference is needed, compound or not.
+        return True
+    return (
+        assessment.requirement_count == 1
+        and is_single_request(goal)
+        and step.action.operation in SELF_CONTAINED_OPERATIONS
+        and planner_completes_goal
+    )

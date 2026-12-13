@@ -296,6 +296,7 @@ def _compact_voice_result(result: dict[str, object]) -> dict[str, object]:
         # started, and which named targets were not handled. Without these the
         # model only saw the LAST step and over-reported partial work.
         "step_outcomes",
+        "unsatisfied_parts",
         "unaddressed_targets",
     ):
         if key in result and result[key] is not None:
@@ -303,8 +304,8 @@ def _compact_voice_result(result: dict[str, object]) -> dict[str, object]:
     if compact.get("status") == "incomplete" and "guidance" not in compact:
         compact["guidance"] = (
             "Only part of the request was verified. Say exactly which parts in "
-            "step_outcomes succeeded and that the unaddressed targets were NOT "
-            "handled. Do not retry automatically."
+            "step_outcomes succeeded and that the unsatisfied parts and unaddressed "
+            "targets were NOT handled. Do not retry automatically."
         )
     if "guidance" not in compact and compact.get("status") in {"succeeded", "failed"}:
         # An unambiguous terminal outcome keeps the realtime model from re-invoking

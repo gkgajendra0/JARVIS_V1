@@ -100,7 +100,8 @@ async def test_one_close_never_completes_close_a_and_b():
         "Calculator",
         "Notepad",
     ]
-    assert result["completion_mode"] == "planner_confirmed"
+    # Both parts are derived deterministically and verified: no extra inference.
+    assert result["completion_mode"] == "deterministic_verified_terminal"
     assert [step["operation"] for step in result["step_outcomes"]] == [
         "close_app",
         "close_app",
@@ -604,3 +605,172 @@ async def test_stop_during_a_multi_step_goal_prevents_every_further_action():
             session_id="s", goal="Close Calculator and Notepad."
         )
     assert [call.parameters["app"] for call in executor.calls] == ["Calculator"]
+
+
+# ------------------------------------------- semantic part satisfaction (review)
+
+
+class _DataExecutor(RecordingExecutor):
+    """Reports a window list that MENTIONS an app it did not act on."""
+
+    def execute(self, prepared):
+        from jarvis.capabilities.models import CapabilityResult
+
+        result = super().execute(prepared)
+        if prepared.request.operation != "list_windows":
+            return result
+        return CapabilityResult(
+            status=result.status,
+            capability_key=result.capability_key,
+            operation=result.operation,
+            data={"windows": [{"title": "Notepad"}], "verification_passed": True},
+            provenance=result.provenance,
+        )
+
+
+def _claims(n):
+    return [PlannerTurn(goal_complete=True) for _ in range(n)]
+
+
+@pytest.mark.asyncio
+async def test_volume_and_mute_with_only_volume_set_is_never_success():
+    executor = RecordingExecutor(("set_master_volume", "mute_master_volume"))
+    planner = ScriptedPlanner(
+        ("audio",),
+        [
+            act(
+                "set_master_volume", {"percent": 30}, "Set the volume to thirty percent"
+            ),
+            *_claims(2),
+        ],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Set the volume to thirty percent and then mute it."
+    )
+    assert result["ok"] is False and result["status"] == "incomplete"
+    assert result["unsatisfied_parts"] == ["mute it"]
+    assert [call.operation for call in executor.calls] == ["set_master_volume"]
+
+
+@pytest.mark.asyncio
+async def test_several_verified_operations_do_not_satisfy_a_missing_action():
+    executor = RecordingExecutor(
+        ("set_master_volume", "get_master_volume", "mute_master_volume")
+    )
+    planner = ScriptedPlanner(
+        ("audio",),
+        [
+            act(
+                "set_master_volume", {"percent": 30}, "Set the volume to thirty percent"
+            ),
+            # Two verified operations for two parts - but the wrong operation.
+            act("get_master_volume", {}, "mute it"),
+            *_claims(2),
+        ],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Set the volume to thirty percent and then mute it."
+    )
+    assert result["status"] == "incomplete"
+    assert result["unsatisfied_parts"] == ["mute it"]
+
+
+@pytest.mark.asyncio
+async def test_app_named_in_result_data_is_not_an_action_on_that_app():
+    executor = _DataExecutor(("close_app", "list_windows"))
+    planner = ScriptedPlanner(
+        ("app_lifecycle", "windows"),
+        [
+            act("close_app", {"app": "Calculator"}, "Close Calculator"),
+            act("list_windows", {}, "Notepad"),
+            *_claims(2),
+        ],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Close Calculator and Notepad."
+    )
+    assert result["status"] == "incomplete"
+    assert result["unsatisfied_parts"] == ["notepad"]
+    assert result["unaddressed_targets"] == ["Notepad"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_completion_claims_never_override_unresolved_requirements():
+    executor = RecordingExecutor(("open_app", "execute_windows_plan"))
+    planner = ScriptedPlanner(
+        ("app_ui",),
+        [act("open_app", {"app": "Notepad"}, "Open Notepad"), *_claims(3)],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Open Notepad and then type hello world."
+    )
+    assert result["ok"] is False and result["status"] == "incomplete"
+    assert result["unsatisfied_parts"] == ["type hello world"]
+    rejections = [
+        item
+        for batch in planner.observation_history
+        for item in batch
+        if item.get("operation") == "completion_check"
+    ]
+    assert len(rejections) == 1  # rejected once, then reported, never success
+
+
+@pytest.mark.asyncio
+async def test_correct_compound_execution_completes_without_extra_inference():
+    executor = RecordingExecutor(("set_master_volume", "mute_master_volume"))
+    planner = ScriptedPlanner(
+        ("audio",),
+        [
+            act(
+                "set_master_volume", {"percent": 30}, "Set the volume to thirty percent"
+            ),
+            act("mute_master_volume", {}, "mute it"),
+        ],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Set the volume to thirty percent and then mute it."
+    )
+    assert result["ok"] is True
+    assert result["completion_mode"] == "deterministic_verified_terminal"
+    assert len(planner.observation_history) == 2  # no completion round trip
+
+
+@pytest.mark.asyncio
+async def test_semantic_compound_completes_when_every_part_is_evidenced():
+    executor = RecordingExecutor(("open_app", "execute_windows_plan"))
+    planner = ScriptedPlanner(
+        ("app_ui",),
+        [
+            act("open_app", {"app": "Notepad"}, "Open Notepad"),
+            act(
+                "execute_windows_plan",
+                {
+                    "app": "Notepad",
+                    "plan": [{"action": "send_text", "text": "hello world"}],
+                },
+                "type hello world",
+            ),
+            PlannerTurn(goal_complete=True),
+        ],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Open Notepad and then type hello world."
+    )
+    assert result["ok"] is True
+    assert result["completion_mode"] == "planner_confirmed"
+
+
+def test_requirements_derive_coordination_references_and_semantic_parts():
+    from jarvis.voice import goal_completion
+
+    reqs = goal_completion.requirements("Close Calculator and Notepad.")
+    assert [(r.operation, r.parameters) for r in reqs] == [
+        ("close_app", {"app": "calculator"}),
+        ("close_app", {"app": "notepad"}),
+    ]
+    hinglish = goal_completion.requirements("Calculator aur Notepad band karo.")
+    assert [r.operation for r in hinglish] == ["close_app", "close_app"]
+    mute = goal_completion.requirements("Set volume to 30 and mute it.")
+    assert [r.operation for r in mute] == ["set_master_volume", "mute_master_volume"]
+    typed = goal_completion.requirements("Open Notepad and then type hello world.")
+    assert [r.exact for r in typed] == [True, False]
