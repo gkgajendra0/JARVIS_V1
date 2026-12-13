@@ -234,3 +234,41 @@ def write_ledger(config, path: Path) -> dict:
     summary = ledger_summary(config)
     path.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     return summary
+
+
+def write_consolidated_report(
+    *, lab_root: Path, log_path: Path, ledger: dict, out: Path
+) -> Path:
+    """Voice run + latest scripted qualification + paid ledger in one report.
+
+    Called from the lab's own ``finally`` so a normal Ctrl+C still produces it.
+    """
+
+    import practical_acceptance_report as report
+
+    parts = ["# Paid Hands acceptance - consolidated report", ""]
+    if log_path.exists():
+        parts.append(report.render(log_path.name, report.summarise(log_path)))
+        parts.append(report.render_perf(log_path))
+    else:
+        parts.append("(no voice log was written)")
+    scripted = sorted(
+        lab_root.parent.glob("paid-hands-qualification-*.md"),
+        key=lambda item: item.stat().st_mtime,
+    )
+    parts += ["", "## Scripted production-routing qualification", ""]
+    parts.append(
+        scripted[-1].read_text(encoding="utf-8")
+        if scripted
+        else "(no scripted qualification report found)"
+    )
+    parts += [
+        "",
+        "## Paid Hands ledger after the voice run",
+        "",
+        "```json",
+        json.dumps(ledger, indent=2, default=str),
+        "```",
+    ]
+    out.write_text("\n".join(parts), encoding="utf-8")
+    return out

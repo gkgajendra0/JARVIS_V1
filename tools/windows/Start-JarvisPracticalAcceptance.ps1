@@ -207,21 +207,13 @@ try {
     }
     Push-Location $source
     try { & $python @arguments; if ($LASTEXITCODE -ne 0) { throw "Lab run failed; its files are retained." } }
-    finally { Pop-Location }
-    if ($PaidHandsQualification) {
-        Write-Host "STEP 3/3: consolidated report."
-        $logs = @(Get-ChildItem -Path $resolvedLab -Recurse -Filter "acceptance-paid-hands-voice-*.jsonl" | ForEach-Object FullName)
-        $out = Join-Path $resolvedLab ("paid-hands-acceptance-report-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".md")
-        if ($logs.Count -gt 0) { & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_report.py") @logs --out $out }
-        $ledger = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-ledger-*.json" | Sort-Object LastWriteTime | Select-Object -Last 1
-        $scripted = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-qualification-*.md" | Sort-Object LastWriteTime | Select-Object -Last 1
-        if (Test-Path $out) {
-            Add-Content -Path $out -Value "`n## Scripted production-routing qualification`n"
-            if ($scripted) { Add-Content -Path $out -Value (Get-Content $scripted.FullName -Raw) }
-            Add-Content -Path $out -Value "`n## Paid Hands ledger after the voice run`n`n``````json"
-            if ($ledger) { Add-Content -Path $out -Value (Get-Content $ledger.FullName -Raw) }
-            Add-Content -Path $out -Value "``````"
-            Write-Host "Consolidated report: $out"; Start-Process $out
+    finally {
+        Pop-Location
+        if ($PaidHandsQualification) {
+            # STEP 3/3 is written by the lab process itself (also after Ctrl+C).
+            $report = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-acceptance-report-*.md" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($report) { Write-Host "STEP 3/3 consolidated report: $($report.FullName)"; Start-Process $report.FullName }
+            else { Write-Warning "No consolidated report was written; see the lab folder." }
         }
     }
 } finally {

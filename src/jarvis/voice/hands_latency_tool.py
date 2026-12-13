@@ -48,6 +48,22 @@ class LatencyOptimizedVoiceHandsOrchestrator(VoiceHandsOrchestrator):
             return True
         return VoiceHandsOrchestrator._verified_terminal(operation, selected)
 
+    def _planner_free_completion(
+        self, goal, action, result, *, decision, assessment
+    ) -> bool:
+        # The visual task carries the complete canonical USER task; a verified
+        # window-scoped Computer Use success covers it, provided every named
+        # target was part of it.
+        if action.operation == "execute_visual_desktop_task":
+            return (
+                bool(result.ok)
+                and bool(result.data.get("verification_passed", result.ok))
+                and not assessment.target_gap
+            )
+        return super()._planner_free_completion(
+            goal, action, result, decision=decision, assessment=assessment
+        )
+
 
 class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
     """Expose one governed Hands tool with an explicit fast/planner mode decision."""

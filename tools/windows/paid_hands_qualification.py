@@ -37,9 +37,36 @@ CALL_DEADLINE_MS = 8000
 FIRST_ACTION_MS = 11000
 
 
-def matches(case: dict, decision) -> bool:
+def matches(case: dict, decision, outcome: str = "accepted") -> bool:
+    """``outcome`` is the production normalization verdict for the action:
+    accepted | clarification | refused | ungrounded_ui | no_action."""
+
     expect = case["expect"]
     action = getattr(decision, "action", None)
+    if expect.get("refused"):
+        return action is None or outcome in {"refused", "clarification"}
+    if outcome == "clarification":
+        return bool(expect.get("clarify") or expect.get("no_action"))
+    if outcome in {"refused", "ungrounded_ui"} and action is not None:
+        return False
+    if "plan_keys" in expect:
+        if action is None or action.operation != "execute_windows_plan":
+            return False
+        pressed = " ".join(
+            str(step.get("keys", ""))
+            for step in action.parameters.get("plan", [])
+            if isinstance(step, dict) and step.get("action") == "press_keys"
+        ).casefold()
+        return all(chord in pressed.split() for chord in expect["plan_keys"])
+    if expect.get("first_step_observes"):
+        if action is None or action.operation != "execute_windows_plan":
+            return False
+        plan = action.parameters.get("plan") or []
+        return bool(plan) and str(plan[0].get("action")) in {"inspect", "search"}
+    if "completes_goal" in expect and bool(
+        getattr(decision, "completes_goal", False)
+    ) != bool(expect["completes_goal"]):
+        return False
     if expect.get("clarify"):
         return decision.clarification_question is not None
     if expect.get("complete"):
@@ -73,6 +100,45 @@ def matches(case: dict, decision) -> bool:
         ):
             return False
     return True
+
+
+class _Handled(Exception):
+    """The canonical layer decided the case without planning."""
+
+
+def production_normalization(helper, case: dict, decision) -> tuple[str, str]:
+    """Apply the voice path's grounding to the planned action (no execution)."""
+
+    from jarvis.hands.entities import EntityResolutionError
+    from jarvis.hands.orchestrator import (
+        GroundingContext,
+        HandsOrchestrationError,
+        TargetClarificationNeeded,
+        UngroundedUIEvidence,
+    )
+    from jarvis.voice.hands_orchestrator import (
+        _observed_ui_text,
+        _require_level_subject,
+    )
+
+    if decision.action is None:
+        return "no_action", ""
+    observations = list(case.get("observations", ()))
+    context = GroundingContext(
+        case["utterance"],
+        tuple(case.get("recent", ())),
+        observed_ui_text=_observed_ui_text(observations),
+    )
+    try:
+        _require_level_subject(decision.action.operation, context)
+        helper._normalize_action(decision.action, context)
+    except (TargetClarificationNeeded, EntityResolutionError) as exc:
+        return "clarification", str(exc)[:160]
+    except UngroundedUIEvidence as exc:
+        return "ungrounded_ui", str(exc)[:160]
+    except (HandsOrchestrationError, ValueError) as exc:
+        return "refused", str(exc)[:160]
+    return "accepted", ""
 
 
 class ParseLog(logging.Handler):
@@ -122,6 +188,10 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
     from jarvis.capabilities.runtime import build_default_capability_runtime
     from jarvis.hands.planner import HandsPlanningError
     from jarvis.model_routing.runtime import build_production_routing_runtime
+    from jarvis.voice.hands_canonical_commands import (
+        incomplete_request_question,
+        parse_canonical_command,
+    )
     from jarvis.voice.hands_latency_tool import LatencyOptimizedVoiceHandsOrchestrator
     from jarvis.voice.hands_transaction import LeaseAwareHandsPlanner
 
@@ -155,6 +225,34 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
             recent = tuple(case.get("recent", ()))
             started = time.perf_counter()
             try:
+                # Production order: the canonical transcript layer runs first and
+                # owns stops/cancellations and incomplete requests.
+                command = parse_canonical_command(case["utterance"])
+                question = (
+                    incomplete_request_question(case["utterance"])
+                    if command is None
+                    else None
+                )
+                if command is not None and command.kind in {"stop", "clarify"}:
+                    row.update(
+                        decision="canonical_" + command.kind,
+                        correct=bool(
+                            case["expect"].get("no_action")
+                            if command.kind == "stop"
+                            else case["expect"].get("clarify")
+                        ),
+                        route_ms=0,
+                        plan_ms=0,
+                    )
+                    raise _Handled
+                if question is not None:
+                    row.update(
+                        decision="canonical_clarification",
+                        correct=bool(case["expect"].get("clarify")),
+                        route_ms=0,
+                        plan_ms=0,
+                    )
+                    raise _Handled
                 selected = await lease.route(
                     goal=case["utterance"],
                     recent_user_turns=recent,
@@ -170,7 +268,21 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                     observations=tuple(case.get("observations", ())),
                 )
                 row["plan_ms"] = round((time.perf_counter() - mid) * 1000)
-                row["correct"] = matches(case, decision)
+                outcome, detail = production_normalization(helper, case, decision)
+                row["normalization"] = outcome
+                if detail:
+                    row["normalization_detail"] = detail
+                row["correct"] = matches(case, decision, outcome)
+                row["completes_goal"] = bool(getattr(decision, "completes_goal", False))
+                if decision.action is not None:
+                    row["parameter_keys"] = sorted(decision.action.parameters)
+                    plan = decision.action.parameters.get("plan")
+                    if isinstance(plan, list):
+                        row["plan_steps"] = [
+                            str(step.get("action"))
+                            for step in plan
+                            if isinstance(step, dict)
+                        ]
                 row["decision"] = (
                     "clarification"
                     if decision.clarification_question
@@ -180,8 +292,13 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                     if decision.action
                     else "none"
                 )
+            except _Handled:
+                pass
             except HandsPlanningError as exc:
                 row["error"] = f"HandsPlanningError:{exc.failure_kind}"
+                cause = exc.__cause__
+                if getattr(cause, "code", None):
+                    row["contract_code"] = cause.code
                 row["correct"] = False
             except Exception as exc:  # noqa: BLE001 - recorded, run continues
                 row["error"] = type(exc).__name__

@@ -32,7 +32,7 @@ _UIA_OBSERVATION_ACTIONS = frozenset(
     {"inspect", "search", "get_value", "verify_value", "wait_for"}
 )
 _UIA_MUTATION_ACTIONS = frozenset(
-    {"launch", "focus", "click", "invoke", "send_text", "set_value"}
+    {"launch", "focus", "click", "invoke", "send_text", "press_keys", "set_value"}
 )
 _VISUAL_OPERATION = "execute_visual_desktop_task"
 _STRUCTURED_UI_OPERATION = "execute_windows_plan"
@@ -228,9 +228,10 @@ class LeaseAwareHandsPlanner:
                     remaining = deadline - loop.time()
                     LOGGER.warning(
                         "Hands inference failed | error_type=%s | failure_kind=%s | "
-                        "attempt=%s | remaining_ms=%.1f",
+                        "contract_code=%s | attempt=%s | remaining_ms=%.1f",
                         type(exc).__name__,
                         kind,
+                        getattr(exc, "code", "-"),
                         attempts + 1,
                         remaining * 1000,
                     )

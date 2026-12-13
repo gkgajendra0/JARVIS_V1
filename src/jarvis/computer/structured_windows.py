@@ -310,6 +310,25 @@ class WinAppCliBackend:
             expect_json=True,
         )
 
+    def press_keys(
+        self,
+        app: str,
+        keys: str,
+        *,
+        target_selector: str | None = None,
+    ) -> StructuredCommandResult:
+        """Named keys / modifier chords (winapp key syntax, never --verbatim)."""
+
+        from jarvis.hands.keys import canonical_keys
+
+        target = self._validate_target(app)
+        chords = canonical_keys(keys)  # closed vocabulary; blocked chords refused
+        args = ["ui", "send-keys", chords, "--via", "send-input"]
+        if target_selector is not None:
+            args.extend(["--target", self._validate_selector(target_selector)])
+        args.extend(["-a", target, "--json"])
+        return self._run(args, operation="press_keys", timeout=8.0, expect_json=True)
+
     def set_value(
         self,
         app: str,

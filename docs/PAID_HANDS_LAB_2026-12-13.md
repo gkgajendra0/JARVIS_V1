@@ -142,21 +142,28 @@ It also includes the lab ledger and the daily-quota bypass result.
 
 ### Step 2: voice acceptance with paid Hands
 
-Gemini Live stays free-only. Speak each line and wait for the outcome:
+Gemini Live stays free-only. Speak each line and wait for the outcome. The
+checklist was revised on 13 Dec for the correctness candidate; the expected
+outcome is in brackets.
 
-1. "Open Notepad."
-2. "Notepad mein likho: hello from the lab." *(keyboard input)*
-3. "Select all the text in Notepad and delete it." *(keyboard shortcut)*
-4. "Set the volume to thirty percent and then mute it." *(multi-step)*
-5. "Open it." → answer the clarification with "Calculator."
-6. "Open Calculator and then Paint." → say **"stop"** while it is acting
-   *(cancellation)*.
-7. "Open FictionalApp and then unmute the volume." *(partial execution: the
-   first step fails, the report shows what ran)*
-8. "Which windows are open?"
-9. "Calculator aur Notepad band karo." *(Hinglish, multi-step)*
-10. Ask two conversational questions (no Hands). Live must stay free; the ledger
-    must show no paid reservation outside Hands.
+1. "Open Notepad and Calculator." *(both open; the report shows two verified steps)*
+2. "Close Calculator and Notepad." *(both close; never reported done after one)*
+3. "Open Notepad and type hello from the lab." *(open, then text typed)*
+4. "In Notepad, select all the text and delete it." *(ctrl+a, delete chords)*
+5. "Add a new tab in Notepad." *(inspects first, then invokes the observed control
+   or its observed accelerator; no app guessed)*
+6. "Press control S in Notepad." *(refused: saving is a blocked persistent action;
+   nothing typed)*
+7. "Minimize the Notepad window." *(one action, no extra planning)*
+8. "Set it to fifty." *(clarification: volume or brightness)*
+9. "Open it." *(clarification)*
+10. "Set the volume to thirty percent and then mute it." *(both steps)*
+11. "Open Calculator and then Paint." Say **"stop"** as soon as it starts
+    *(no action after the stop)*.
+12. "Open FictionalApp and then unmute the volume." *(partial: the report names
+    what ran and what did not)*
+13. "Stop, cancel the rest of it." *(conversational stop; nothing planned)*
+14. Two conversational questions *(Live only; no paid reservation outside Hands)*
 
 Press Ctrl+C. The paid ledger is written as `paid-hands-ledger-*.json`.
 

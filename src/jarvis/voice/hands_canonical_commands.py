@@ -186,6 +186,44 @@ _CANCEL_STOPS = frozenset(
         "रहने दो",
         "छोड़ो",
         "जाने दो",
+        # Cancelling JARVIS's own (remaining) work - never a media "stop".
+        "cancel the rest",
+        "cancel the rest of it",
+        "cancel everything",
+        "cancel all",
+        "cancel all of it",
+        "stop everything",
+        "stop all of it",
+        "stop the rest",
+        "don't do anything",
+        "dont do anything",
+        "do nothing",
+        "don't do that",
+        "dont do that",
+        "don't do it",
+        "dont do it",
+        "kuch mat karo",
+        "mat karo",
+        "baaki rehne do",
+        "baki rehne do",
+        "कुछ मत करो",
+        "मत करो",
+        "बाकी रहने दो",
+    }
+)
+# Spoken retractions that only introduce a cancellation ("actually no, cancel that").
+_RETRACTION_MARKERS = frozenset(
+    {
+        "actually",
+        "actually no",
+        "no",
+        "wait",
+        "no wait",
+        "oh no",
+        "nahi",
+        "nahin",
+        "नहीं",
+        "अरे नहीं",
     }
 )
 _STOP_CONNECTORS = frozenset({"and", "then", "aur", "phir", "fir", ",", "और", "फिर"})
@@ -630,6 +668,50 @@ def _parse_single(tokens: list[str]) -> CanonicalCommand | None:
     return _match_app(text)
 
 
+def _segments(clauses: list[list[str]]) -> list[list[str]]:
+    segments: list[list[str]] = []
+    for clause in clauses:
+        current: list[str] = []
+        for token in clause:
+            if token == ",":
+                if current:
+                    segments.append(current)
+                current = []
+            else:
+                current.append(token)
+        if current:
+            segments.append(current)
+    return segments
+
+
+def _cancellation_kind(clauses: list[list[str]]) -> StopKind | None:
+    """Whole-utterance cancellation: every segment is a stop/cancel phrase or a
+    retraction marker ("Stop, cancel the rest of it"), or the utterance ends with
+    a cancellation of what was just said ("Open X. Actually no, cancel that").
+    Such an utterance must never reach planning (it was mapped to stop_media)."""
+
+    segments = [
+        core for core in (_core(segment) for segment in _segments(clauses)) if core
+    ]
+    if not segments:
+        return None
+    kinds = []
+    for segment in segments:
+        text = " ".join(segment)
+        if text in _RETRACTION_MARKERS:
+            kinds.append("retraction")
+            continue
+        kind = _stop_kind(segment)
+        kinds.append(kind)
+    if all(kind is not None for kind in kinds) and any(
+        kind in {"speech", "cancel"} for kind in kinds
+    ):
+        return "cancel" if "cancel" in kinds else "speech"
+    if len(kinds) >= 2 and kinds[-1] == "cancel":
+        return "cancel"
+    return None
+
+
 def _split_leading_stop(
     clauses: list[list[str]],
 ) -> tuple[StopKind | None, list[list[str]]]:
@@ -696,6 +778,12 @@ def _parse(text: str) -> CanonicalCommand | None:
         kind = _stop_kind(clauses[0])
         if kind is not None:
             return CanonicalCommand(kind="stop", stop_kind=kind, normalized=normalized)
+
+    cancellation = _cancellation_kind(clauses)
+    if cancellation is not None:
+        return CanonicalCommand(
+            kind="stop", stop_kind=cancellation, normalized=normalized
+        )
 
     stop, remainder = _split_leading_stop(clauses)
     if stop is not None:

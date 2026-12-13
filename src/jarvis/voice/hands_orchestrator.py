@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import unicodedata
 from dataclasses import replace
@@ -20,17 +21,74 @@ from typing import Any
 from jarvis.authority.types import ActionOrigin
 from jarvis.capabilities.models import CapabilityStatus
 from jarvis.hands.contracts import PlannedAction
+from jarvis.hands.entities import EntityResolutionError
 from jarvis.hands.orchestrator import (
     GroundingContext,
     HandsOrchestrationError,
     HandsOrchestrator,
+    TargetClarificationNeeded,
+    UngroundedUIEvidence,
 )
 from jarvis.hands.planner import HandsRouteGroup
+from jarvis.voice import goal_completion
 from jarvis.voice.atomic_worker import run_atomic_worker
 
 LOGGER = logging.getLogger(__name__)
 
 _VOICE_MAX_ACTIONS = 8
+_TARGET_QUESTION = "Which app or item do you mean?"
+_MAX_OBSERVED_UI_CHARS = 24_000
+
+
+# What a bare level ("set it to fifty") refers to must be named - in the latest
+# turn, or in a recent turn the latest one explicitly refers back to. Generic
+# quantity words (not application vocabulary).
+_LEVEL_SUBJECTS = {
+    "set_master_volume": re.compile(
+        r"volume|valium|sound|audio|loud|quiet|mute|awaaz|aawaz|awaz|avaz|आवाज|आवाज़|"
+        r"वॉल्यूम|वॉल्युम|والیم|آواز",
+        re.IGNORECASE,
+    ),
+    "set_display_brightness": re.compile(
+        r"bright|dim|dark|screen|display|monitor|ब्राइटनेस|स्क्रीन|रोशनी",
+        re.IGNORECASE,
+    ),
+}
+_LEVEL_QUESTION = "Do you mean the volume or the screen brightness, and to what level?"
+
+
+def _require_level_subject(operation: str, context: GroundingContext) -> None:
+    from jarvis.hands.multilingual import has_contextual_reference, romanize
+
+    pattern = _LEVEL_SUBJECTS.get(operation)
+    if pattern is None:
+        return
+    latest = context.latest_user_text
+    if pattern.search(latest) or pattern.search(romanize(latest)):
+        return
+    if has_contextual_reference(context.latest_user_text) and any(
+        pattern.search(text) for text in context.recent_user_texts[-2:]
+    ):
+        return
+    raise TargetClarificationNeeded(
+        _LEVEL_QUESTION,
+        "the level's target (volume or brightness) is not named by the user",
+    )
+
+
+def _observed_ui_text(observations: list[dict[str, Any]]) -> str:
+    """Live UI evidence of this goal for selector/accelerator grounding."""
+
+    import json
+
+    parts = [
+        json.dumps(item.get("data"), ensure_ascii=False, default=str)
+        for item in observations
+        if item.get("operation") in {"execute_windows_plan", "list_windows"}
+    ]
+    return " ".join(parts)[-_MAX_OBSERVED_UI_CHARS:]
+
+
 _UIA_UNVERIFIED_BEFORE_VISUAL = 2
 
 
@@ -378,6 +436,10 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             "entity_trace": entity_trace,
             "observations": observations,
             "completion_mode": completion_mode,
+            "step_outcomes": [
+                {"operation": item.operation, "status": item.status.value}
+                for item in results
+            ],
         }
 
     @staticmethod
@@ -457,10 +519,30 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
 
         observations: list[dict[str, Any]] = []
         results = []
+        executed: list[tuple[Any, Any]] = []
         entity_trace: list[dict[str, str]] = []
-        attempted: set[str] = set()
+        attempted: dict[str, bool] = {}
         unverified_uia = 0
         structured_stagnation_escalated = False
+        ungrounded_ui = 0
+        completion_rejected = False
+        targets = goal_completion.mentioned_targets(
+            getattr(self, "_app_resolver", None), latest
+        )
+
+        def stopped(status: str, reason: str, *, failed_operation: str | None = None):
+            return self._stopped_payload(
+                status=status,
+                goal=latest,
+                selected=selected,
+                executed=executed,
+                results=results,
+                entity_trace=entity_trace,
+                observations=observations,
+                targets=targets,
+                reason=reason,
+                failed_operation=failed_operation,
+            )
 
         for step_number in range(1, _VOICE_MAX_ACTIONS + 1):
             plan_started = time.perf_counter()
@@ -501,7 +583,7 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 )
                 continue
             if decision.clarification_question is not None:
-                return {
+                payload = {
                     "ok": False,
                     "status": "clarification_required",
                     "goal": latest,
@@ -510,17 +592,49 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "route_groups": list(selected),
                     "observations": observations,
                 }
+                if results:
+                    payload.update(self._step_report(executed, targets, latest))
+                return payload
             if decision.goal_complete:
                 if not results:
                     raise HandsOrchestrationError(
                         "planner claimed goal completion without any verified execution"
                     )
                 latest_result = results[-1]
-                latest_observation = observations[-1]
+                latest_observation = next(
+                    (
+                        item
+                        for item in reversed(observations)
+                        if item.get("operation") != "completion_check"
+                    ),
+                    observations[-1],
+                )
                 if not latest_result.ok or not bool(latest_observation.get("verified")):
                     raise HandsOrchestrationError(
                         "planner claimed goal completion without a successful latest execution"
                     )
+                assessment = goal_completion.assess(latest, executed, targets)
+                if not assessment.complete:
+                    LOGGER.info(
+                        "Hands completion claim checked | accepted=False | "
+                        "unaddressed_targets=%s | parts=%s/%s | already_rejected=%s",
+                        len(assessment.unaddressed_targets),
+                        assessment.verified_parts,
+                        assessment.requested_parts,
+                        completion_rejected,
+                    )
+                    if not completion_rejected:
+                        completion_rejected = True
+                        observations.append(assessment.observation(step_number))
+                        continue
+                    if assessment.target_gap:
+                        # Never report a named target as done when no verified
+                        # action addressed it.
+                        return stopped(
+                            "incomplete",
+                            "Not every requested target was handled: "
+                            + ", ".join(assessment.unaddressed_targets),
+                        )
                 payload = self._success_payload(
                     goal=latest,
                     selected=selected,
@@ -542,11 +656,75 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "planner returned neither an action, clarification, nor completion"
                 )
 
-            normalized = await asyncio.to_thread(
-                self._normalize_action,
-                action,
-                context,
+            step_context = GroundingContext(
+                context.latest_user_text,
+                context.recent_user_texts,
+                observed_ui_text=_observed_ui_text(observations),
             )
+            try:
+                # Planner path only: transcript-derived and verified-context paths
+                # carry their own subject; a planner may guess one.
+                _require_level_subject(action.operation, step_context)
+                normalized = await asyncio.to_thread(
+                    self._normalize_action,
+                    action,
+                    step_context,
+                )
+            except UngroundedUIEvidence as exc:
+                ungrounded_ui += 1
+                LOGGER.info(
+                    "Hands UI evidence missing; planner must observe first | "
+                    "operation=%s | count=%s",
+                    action.operation,
+                    ungrounded_ui,
+                )
+                if ungrounded_ui >= 2:
+                    return stopped(
+                        "failed",
+                        "the planner kept proposing UI targets that were never "
+                        "observed; nothing unverified was executed",
+                        failed_operation=action.operation,
+                    )
+                observations.append(
+                    {
+                        "step": step_number,
+                        "operation": action.operation,
+                        "status": "invalid",
+                        "ok": False,
+                        "verified": False,
+                        "reason": str(exc),
+                        "data": {},
+                    }
+                )
+                continue
+            except TargetClarificationNeeded as exc:
+                payload = {
+                    "ok": False,
+                    "status": "clarification_required",
+                    "goal": latest,
+                    "clarification_question": exc.question,
+                    "reason": str(exc),
+                    "completed_steps": len(results),
+                    "route_groups": list(selected),
+                }
+                if results:
+                    payload.update(self._step_report(executed, targets, latest))
+                return payload
+            except EntityResolutionError as exc:
+                # Ambiguous or conflicting target: ask, never guess.
+                LOGGER.info("Hands target not uniquely grounded; clarifying | %s", exc)
+                payload = {
+                    "ok": False,
+                    "status": "clarification_required",
+                    "goal": latest,
+                    "clarification_question": _TARGET_QUESTION,
+                    "reason": str(exc),
+                    "completed_steps": len(results),
+                    "route_groups": list(selected),
+                }
+                if results:
+                    payload.update(self._step_report(executed, targets, latest))
+                return payload
             action_fingerprint = self._action_fingerprint(
                 normalized.operation, normalized.parameters
             )
@@ -574,18 +752,28 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                             "structured_ui_removed=True | visual_fallback=True"
                         )
                         continue
-                raise HandsOrchestrationError(
-                    "planner repeated an identical action instead of making progress"
+                previously_ok = attempted[action_fingerprint]
+                LOGGER.info(
+                    "Hands repeated action refused | operation=%s | previous_ok=%s",
+                    normalized.operation,
+                    previously_ok,
                 )
-            attempted.add(action_fingerprint)
+                return stopped(
+                    "failed",
+                    "the same action was proposed again after it "
+                    + ("already ran" if previously_ok else "failed")
+                    + "; it was not repeated",
+                    failed_operation=normalized.operation,
+                )
             entity_trace.extend(normalized.entity_trace)
             LOGGER.info(
                 "Hands planned action | step=%s | operation=%s | parameter_keys=%s | "
-                "entity_refs=%s",
+                "entity_refs=%s | completes_goal=%s",
                 step_number,
                 normalized.operation,
                 ",".join(sorted(normalized.parameters)),
                 len(normalized.entity_trace),
+                decision.completes_goal,
             )
 
             execute_started = time.perf_counter()
@@ -598,6 +786,8 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             )
             execute_ms = (time.perf_counter() - execute_started) * 1000
             results.append(result)
+            executed.append((normalized, result))
+            attempted[action_fingerprint] = bool(result.ok)
             observation = self._observation(
                 normalized,
                 result,
@@ -617,26 +807,30 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 execute_ms,
             )
 
-            if (
-                result.ok
-                and verified
-                and self._verified_terminal(normalized.operation, selected)
-            ):
-                payload = self._success_payload(
-                    goal=latest,
-                    selected=selected,
-                    results=results,
-                    entity_trace=entity_trace,
-                    observations=observations,
-                    completion_mode="deterministic_verified_terminal",
-                )
-                LOGGER.info(
-                    "Hands goal latency | completion=deterministic_verified_terminal | "
-                    "steps=%s | total_ms=%.1f",
-                    len(results),
-                    (time.perf_counter() - total_started) * 1000,
-                )
-                return payload
+            if result.ok and verified:
+                assessment = goal_completion.assess(latest, executed, targets)
+                if self._planner_free_completion(
+                    latest,
+                    normalized,
+                    result,
+                    decision=decision,
+                    assessment=assessment,
+                ):
+                    payload = self._success_payload(
+                        goal=latest,
+                        selected=selected,
+                        results=results,
+                        entity_trace=entity_trace,
+                        observations=observations,
+                        completion_mode="deterministic_verified_terminal",
+                    )
+                    LOGGER.info(
+                        "Hands goal latency | completion=deterministic_verified_terminal | "
+                        "steps=%s | total_ms=%.1f",
+                        len(results),
+                        (time.perf_counter() - total_started) * 1000,
+                    )
+                    return payload
 
             if normalized.operation == "execute_windows_plan":
                 if verified:
@@ -672,30 +866,74 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 if "app_ui" in selected:
                     candidates = self._with_visual_candidate(candidates, route_groups)
                 continue
-            return {
-                "ok": False,
-                "status": "failed",
-                "goal": latest,
-                "completed_steps": sum(item.ok for item in results),
-                "failed_operation": normalized.operation,
-                "reason": result.reason or result.status.value,
-                "route_groups": list(selected),
-                "results": [self._result_payload(item) for item in results],
-                "entity_trace": entity_trace,
-                "observations": observations,
-            }
+            return stopped(
+                "failed",
+                result.reason or result.status.value,
+                failed_operation=normalized.operation,
+            )
 
+        return stopped(
+            "max_steps_exceeded",
+            f"Hands exceeded the bounded {_VOICE_MAX_ACTIONS}-action goal loop",
+        )
+
+    def _planner_free_completion(
+        self, goal, action, result, *, decision, assessment
+    ) -> bool:
+        return goal_completion.deterministic_terminal(
+            goal,
+            action,
+            result,
+            planner_completes_goal=bool(getattr(decision, "completes_goal", False)),
+            assessment=assessment,
+        )
+
+    @staticmethod
+    def _step_report(executed, targets, goal) -> dict[str, object]:
+        assessment = goal_completion.assess(goal, executed, targets)
         return {
+            "step_outcomes": [
+                {
+                    "operation": action.operation,
+                    "status": result.status.value,
+                    "verified": bool(result.data.get("verification_passed", result.ok)),
+                }
+                for action, result in executed
+            ],
+            "unaddressed_targets": list(assessment.unaddressed_targets),
+            "execution_outcome": "partial"
+            if any(result.ok for _, result in executed)
+            else "not_completed",
+        }
+
+    def _stopped_payload(
+        self,
+        *,
+        status,
+        goal,
+        selected,
+        executed,
+        results,
+        entity_trace,
+        observations,
+        targets,
+        reason,
+        failed_operation=None,
+    ) -> dict[str, object]:
+        payload = {
             "ok": False,
-            "status": "max_steps_exceeded",
-            "goal": latest,
+            "status": status,
+            "goal": goal,
             "completed_steps": sum(item.ok for item in results),
-            "reason": f"Hands exceeded the bounded {_VOICE_MAX_ACTIONS}-action goal loop",
+            "failed_operation": failed_operation,
+            "reason": reason,
             "route_groups": list(selected),
             "results": [self._result_payload(item) for item in results],
             "entity_trace": entity_trace,
             "observations": observations,
         }
+        payload.update(self._step_report(executed, targets, goal))
+        return payload
 
     @staticmethod
     def _action_fingerprint(operation: str, parameters: dict[str, Any]) -> str:

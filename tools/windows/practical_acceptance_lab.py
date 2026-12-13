@@ -256,14 +256,38 @@ def main() -> None:
         print("Press Ctrl+C to stop.")
         try:
             asyncio.run(run(config))
+        except KeyboardInterrupt:
+            # Ctrl+C is the normal way to end a voice acceptance run.
+            print("Voice run stopped by the owner (Ctrl+C).")
         finally:
             if paid_lab is not None:
+                import time as _time
+
                 import paid_hands_lab
 
                 ledger = profile.parent / f"paid-hands-ledger-{args.run_label}.json"
-                summary = paid_hands_lab.write_ledger(config, ledger)
-                print("Paid Hands ledger:", ledger)
-                print(json.dumps(summary, indent=2, default=str))
+                summary = {}
+                try:
+                    summary = paid_hands_lab.write_ledger(config, ledger)
+                    print("Paid Hands ledger:", ledger)
+                    print(json.dumps(summary, indent=2, default=str))
+                except Exception as exc:  # noqa: BLE001 - report what we can
+                    print("Paid Hands ledger unavailable:", type(exc).__name__, exc)
+                out = profile.parent.parent / (
+                    "paid-hands-acceptance-report-"
+                    + _time.strftime("%Y%m%d-%H%M%S")
+                    + ".md"
+                )
+                try:
+                    paid_hands_lab.write_consolidated_report(
+                        lab_root=profile.parent,
+                        log_path=log_path,
+                        ledger=summary,
+                        out=out,
+                    )
+                    print("Consolidated report:", out)
+                except Exception as exc:  # noqa: BLE001 - never mask the run
+                    print("Consolidated report failed:", type(exc).__name__, exc)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ _ALLOWED_STRUCTURED_ACTIONS = {
     "click",
     "invoke",
     "send_text",
+    "press_keys",
     "set_value",
     "wait_for",
 }
@@ -57,6 +58,7 @@ _MUTATING_STRUCTURED_ACTIONS = {
     "click",
     "invoke",
     "send_text",
+    "press_keys",
     "set_value",
 }
 _READ_STRUCTURED_ACTIONS = {
@@ -214,11 +216,15 @@ def _normalize_plan(raw: object) -> tuple[dict[str, Any], ...]:
             "click",
             "invoke",
             "send_text",
+            "press_keys",
             "set_value",
             "wait_for",
         }:
             selector = item.get("selector")
-            if action in {"inspect", "send_text"} and selector in {None, ""}:
+            if action in {"inspect", "send_text", "press_keys"} and selector in {
+                None,
+                "",
+            }:
                 step["selector"] = None
             else:
                 step["selector"] = _bounded_string(
@@ -242,6 +248,13 @@ def _normalize_plan(raw: object) -> tuple[dict[str, Any], ...]:
             if not 1 <= max_results <= 25:
                 raise ValueError("search max_results must be between 1 and 25")
             step["max_results"] = max_results
+        elif action == "press_keys":
+            from jarvis.hands.keys import KeyChordError, canonical_keys
+
+            try:
+                step["keys"] = canonical_keys(item.get("keys"))
+            except KeyChordError as exc:
+                raise ValueError(str(exc)) from exc
         elif action == "verify_value":
             step["expected"] = _bounded_string(
                 item.get("expected"),
@@ -582,6 +595,13 @@ class WindowsStructuredControlExecutor:
             return ui.send_text(
                 app,
                 str(step["text"]),
+                target_selector=str(selector) if selector is not None else None,
+            )
+        if action == "press_keys":
+            selector = step.get("selector")
+            return ui.press_keys(
+                app,
+                str(step["keys"]),
                 target_selector=str(selector) if selector is not None else None,
             )
         if action == "set_value":

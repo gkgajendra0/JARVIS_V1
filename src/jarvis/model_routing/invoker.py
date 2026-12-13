@@ -142,9 +142,23 @@ class FreeAttemptDeadlineExceeded(RuntimeError):
         super().__init__(f"free attempt deadline exceeded after {seconds:.1f}s")
 
 
+_PLANNING_FAILURE_KINDS = {
+    "timeout": "timeout",
+    "rate_limited": "rate_limited",
+    "quota_exhausted": "rate_limited",
+    "service_unavailable": "unavailable",
+    "provider_server_error": "unavailable",
+    "connection_lost": "unavailable",
+    "response_contract_invalid": "invalid_response",
+    "request_rejected": "rejected",
+}
+
+
 class RoutedInferenceFailure(RuntimeError):
     def __init__(self, failure):
         self.failure = failure
+        # Content-free classification the Hands planner reports and logs.
+        self.failure_kind = _PLANNING_FAILURE_KINDS.get(failure.kind.value, "failed")
         super().__init__(f"Routed inference unavailable: {failure.kind.value}")
 
 
@@ -776,6 +790,15 @@ class ModelInvoker:
                     store.disable_paid_credential(
                         failure=failure, now_epoch=float(self._clock())
                     )
+                elif (
+                    request.scope_kind == "hands"
+                    and failure.kind is ProviderFailureKind.RESPONSE_CONTRACT_INVALID
+                ):
+                    # One structurally invalid planning answer is about this
+                    # request, not target health: no cooldown (a paid cooldown
+                    # after one bad answer left Hands with no target at all -
+                    # RoutingUnavailableError on the next request).
+                    health_action = None
                 elif isinstance(exc, Exception) and not isinstance(
                     exc, PaidBudgetDenied
                 ):
