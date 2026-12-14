@@ -63,9 +63,10 @@ def matches(case: dict, decision, outcome: str = "accepted") -> bool:
             return False
         plan = action.parameters.get("plan") or []
         return bool(plan) and str(plan[0].get("action")) in {"inspect", "search"}
-    if "completes_goal" in expect and bool(
-        getattr(decision, "completes_goal", False)
-    ) != bool(expect["completes_goal"]):
+    if "ledger_operations" in expect and [
+        requirement["operation"]
+        for requirement in getattr(decision, "requirements", ())
+    ] != list(expect["ledger_operations"]):
         return False
     if expect.get("clarify"):
         return decision.clarification_question is not None
@@ -139,6 +140,28 @@ def production_normalization(helper, case: dict, decision) -> tuple[str, str]:
     except (HandsOrchestrationError, ValueError) as exc:
         return "refused", str(exc)[:160]
     return "accepted", ""
+
+
+def ledger_verdict(helper, case: dict, decision) -> str:
+    """Validate the planner's requirement ledger exactly as production does."""
+
+    from jarvis.voice import goal_completion
+
+    raw = list(getattr(decision, "requirements", ()) or ())
+    if not raw:
+        return "missing"
+    try:
+        ledger = goal_completion.build_ledger(
+            case["utterance"],
+            raw,
+            candidate_operations={
+                item.operation for item in helper._available_operations()
+            },
+            resolver=getattr(helper, "_app_resolver", None),
+        )
+    except goal_completion.LedgerError as exc:
+        return "rejected:" + exc.code
+    return "valid:" + ",".join(r.operation for r in ledger)
 
 
 class ParseLog(logging.Handler):
@@ -273,7 +296,7 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                 if detail:
                     row["normalization_detail"] = detail
                 row["correct"] = matches(case, decision, outcome)
-                row["completes_goal"] = bool(getattr(decision, "completes_goal", False))
+                row["ledger"] = ledger_verdict(helper, case, decision)
                 if decision.action is not None:
                     row["parameter_keys"] = sorted(decision.action.parameters)
                     plan = decision.action.parameters.get("plan")

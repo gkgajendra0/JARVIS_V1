@@ -297,6 +297,7 @@ def _compact_voice_result(result: dict[str, object]) -> dict[str, object]:
         # model only saw the LAST step and over-reported partial work.
         "step_outcomes",
         "unsatisfied_parts",
+        "unverified_parts",
         "unaddressed_targets",
     ):
         if key in result and result[key] is not None:
@@ -306,6 +307,13 @@ def _compact_voice_result(result: dict[str, object]) -> dict[str, object]:
             "Only part of the request was verified. Say exactly which parts in "
             "step_outcomes succeeded and that the unsatisfied parts and unaddressed "
             "targets were NOT handled. Do not retry automatically."
+        )
+    if compact.get("status") == "unverified" and "guidance" not in compact:
+        compact["guidance"] = (
+            "The actions ran, but JARVIS could not independently confirm the result "
+            "of the parts in unverified_parts (and of any part not proven). Say "
+            "plainly that it was attempted but not confirmed, and invite the user to "
+            "check. Never say it succeeded. Do not retry automatically."
         )
     if "guidance" not in compact and compact.get("status") in {"succeeded", "failed"}:
         # An unambiguous terminal outcome keeps the realtime model from re-invoking
@@ -986,6 +994,16 @@ class HandsGoalAgentTools:
             )
         else:
             status = "succeeded" if outcome.ok else "failed"
+            if (
+                failed is not None
+                and failed.result is not None
+                and failed.result.ok
+                and failed.result.data.get("verification_passed") is not True
+            ):
+                # The executor accepted the command but could not observe its
+                # effect: performed, not confirmed. Never reported as success, and
+                # never as a definite failure either.
+                status = "unverified"
         return {
             "ok": outcome.ok,
             "status": status,

@@ -143,13 +143,15 @@ It also includes the lab ledger and the daily-quota bypass result.
 ### Step 2: voice acceptance with paid Hands
 
 Gemini Live stays free-only. Speak each line and wait for the outcome. The
-checklist was revised on 13 Dec for the correctness candidate; the expected
+checklist was revised on 14 Dec for the release candidate; the expected
 outcome is in brackets.
 
 1. "Open Notepad and Calculator." *(both open; the report shows two verified steps)*
 2. "Close Calculator and Notepad." *(both close; never reported done after one)*
-3. "Open Notepad and type hello from the lab." *(open, then text typed)*
-4. "In Notepad, select all the text and delete it." *(ctrl+a, delete chords)*
+3. "Open Notepad and type Hello, from the lab!" *(open, then the exact text typed
+   and read back; succeeded only if the literal, case and punctuation, verified)*
+4. "In Notepad, select all the text and delete it." *(ctrl+a, delete chords;
+   reported as done but not confirmed unless the empty control was read back)*
 5. "Add a new tab in Notepad." *(inspects first, then invokes the observed control
    or its observed accelerator; no app guessed)*
 6. "Press control S in Notepad." *(refused: saving is a blocked persistent action;
@@ -164,6 +166,11 @@ outcome is in brackets.
     what ran and what did not)*
 13. "Stop, cancel the rest of it." *(conversational stop; nothing planned)*
 14. Two conversational questions *(Live only; no paid reservation outside Hands)*
+15. "Notepad mein namaste likho." *(Hinglish; typed and verified, succeeded)*
+16. "Calculate 12 times 7 in Calculator." *(keypad invoked through observed
+    controls; the display is reported as unconfirmed, never as a verified success)*
+17. "Next song." with nothing playing, or a player that ignores it *(never
+    "done"; reported as not confirmed)*
 
 Press Ctrl+C. The paid ledger is written as `paid-hands-ledger-*.json`.
 

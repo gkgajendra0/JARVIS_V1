@@ -393,9 +393,10 @@ class PlannerTurn:
     action: PlannedAction | None = None
     goal_complete: bool = False
     clarification_question: str | None = None
-    # The planner's own statement that this one action, once verified, satisfies
-    # the ENTIRE goal. JARVIS still verifies targets/parts before trusting it.
-    completes_goal: bool = False
+    # The planner's decomposition of the latest USER goal (requirement ledger).
+    # JARVIS validates it against the transcript and proves each requirement
+    # from executed effects; the planner never decides completion by itself.
+    requirements: tuple[dict[str, Any], ...] = ()
 
 
 class PlannerResponseError(ValueError):
@@ -453,21 +454,63 @@ def build_action_response_model(
         action_type = reduce(operator.or_, call_models)
 
     digest = hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:10]
-    return create_model(
-        f"HandsPlannerTurn_{digest}",
+    requirement_model = create_model(
+        f"HandsRequirement_{digest}",
         __base__=StrictContract,
-        actions=(list[action_type], Field(default_factory=list, max_length=1)),
-        goal_complete=(bool, False),
-        completes_goal=(
+        span=(
+            str,
+            Field(
+                min_length=1,
+                max_length=400,
+                description="verbatim part of the latest USER turn this requirement covers",
+            ),
+        ),
+        operation=(Literal[names], ...),
+        kind=(
+            Literal["change", "read"],
+            Field(default="change", description="change state, or only read/answer"),
+        ),
+        target=(
+            str | None,
+            Field(
+                default=None,
+                max_length=160,
+                description="verbatim target words from the span (app, window, device)",
+            ),
+        ),
+        text=(
+            str | None,
+            Field(
+                default=None,
+                max_length=2000,
+                description="exact literal to enter, verbatim from the span",
+            ),
+        ),
+        keys=(
+            str | None,
+            Field(
+                default=None,
+                max_length=120,
+                description="key chords the user named, e.g. 'ctrl+a delete'",
+            ),
+        ),
+        order_free=(
             bool,
             Field(
                 default=False,
-                description=(
-                    "true only if this ONE action, once verified, satisfies the "
-                    "ENTIRE latest USER goal (every requested action and target)"
-                ),
+                description="true when this part may happen before the previous part",
             ),
         ),
+    )
+    return create_model(
+        f"HandsPlannerTurn_{digest}",
+        __base__=StrictContract,
+        goal_requirements=(
+            list[requirement_model],
+            Field(default_factory=list, max_length=8),
+        ),
+        actions=(list[action_type], Field(default_factory=list, max_length=1)),
+        goal_complete=(bool, False),
         clarification_question=(
             str | None,
             Field(default=None, min_length=1, max_length=400),
@@ -483,6 +526,11 @@ def materialize_planner_response(response: BaseModel) -> PlannerTurn:
         raise PlannerResponseError(
             "planner actions must be a list", code="actions_not_a_list"
         )
+    requirements = tuple(
+        item.model_dump(exclude_none=True)
+        for item in (getattr(response, "goal_requirements", None) or ())
+        if isinstance(item, BaseModel)
+    )
     if clarification:
         if actions or goal_complete:
             raise PlannerResponseError(
@@ -496,7 +544,7 @@ def materialize_planner_response(response: BaseModel) -> PlannerTurn:
                 "planner completion cannot be combined with another action",
                 code="completion_with_action",
             )
-        return PlannerTurn(goal_complete=True)
+        return PlannerTurn(goal_complete=True, requirements=requirements)
     if len(actions) != 1:
         raise PlannerResponseError(
             "planner must return exactly one action, completion, or clarification",
@@ -516,5 +564,5 @@ def materialize_planner_response(response: BaseModel) -> PlannerTurn:
             parameters=parameters_model.model_dump(exclude_none=True),
             evidence=str(action.evidence),
         ),
-        completes_goal=bool(getattr(response, "completes_goal", False)),
+        requirements=requirements,
     )

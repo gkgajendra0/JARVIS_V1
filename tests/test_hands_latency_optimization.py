@@ -191,7 +191,9 @@ async def test_unverified_fast_execution_returns_failure_without_fallback_replay
 
     assert result is not None
     assert result["ok"] is False
-    assert result["status"] == "failed"
+    # Executed but not confirmed: truthfully "unverified" (not a definite
+    # failure), never success, and never replayed.
+    assert result["status"] == "unverified"
     assert result["failed_operation"] == "set_master_volume"
     assert len(runtime.calls) == 1
 

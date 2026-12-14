@@ -383,9 +383,22 @@ class MediaPlaybackExecutor:
         try:
             operation = prepared.request.operation
             accepted = True
+            before: dict[str, Any] = {}
             if operation != "get_current_media":
+                before = dict(self._backend.current())
                 accepted = self._backend.control(self._ACTIONS[operation])
             state = self._backend.current()
+            # Sessions apply transport commands asynchronously: poll briefly for
+            # the independently observable effect instead of asserting it.
+            deadline = time.monotonic() + self._settle_seconds
+            while (
+                accepted
+                and operation != "get_current_media"
+                and not self._effect_observed(operation, before, state)
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.1)
+                state = self._backend.current()
         except (NativeWindowsError, OSError, RuntimeError) as exc:
             return _result(
                 prepared,
@@ -403,21 +416,60 @@ class MediaPlaybackExecutor:
                 reason="Windows media session rejected the requested control",
                 provenance=("Windows Global System Media Transport Controls",),
             )
-        expected = {
-            "pause_media": "paused",
-            "play_media": "playing",
-            "stop_media": "stopped",
-        }.get(operation)
-        status = str(state.get("playback_status", "")).casefold()
-        verified = expected is None or expected in status
+        if operation == "get_current_media":
+            return _result(
+                prepared,
+                CapabilityStatus.SUCCEEDED,
+                started,
+                data={"state": state, "verification_passed": True},
+                provenance=("Windows Global System Media Transport Controls",),
+            )
+        verified = self._effect_observed(operation, before, state)
+        if operation in self._EXPECTED_STATUS:
+            return _result(
+                prepared,
+                CapabilityStatus.SUCCEEDED if verified else CapabilityStatus.FAILED,
+                started,
+                data={"state": state, "verification_passed": verified},
+                reason=None if verified else "post-action media verification failed",
+                provenance=("Windows Global System Media Transport Controls",),
+            )
+        # next/previous/toggle: the session accepted the command; success is only
+        # claimed when the change (track or playback state) was observed.
         return _result(
             prepared,
-            CapabilityStatus.SUCCEEDED if verified else CapabilityStatus.FAILED,
+            CapabilityStatus.SUCCEEDED,
             started,
             data={"state": state, "verification_passed": verified},
-            reason=None if verified else "post-action media verification failed",
+            reason=None
+            if verified
+            else "media command accepted but no change was observed",
             provenance=("Windows Global System Media Transport Controls",),
         )
+
+    _EXPECTED_STATUS: ClassVar[dict[str, str]] = {
+        "pause_media": "paused",
+        "play_media": "playing",
+        "stop_media": "stopped",
+    }
+    _settle_seconds = 1.0
+
+    @classmethod
+    def _effect_observed(
+        cls, operation: str, before: dict[str, Any], state: dict[str, Any]
+    ) -> bool:
+        status = str(state.get("playback_status", "")).casefold()
+        expected = cls._EXPECTED_STATUS.get(operation)
+        if expected is not None:
+            return expected in status
+        if operation == "toggle_media_playback":
+            return status != str(before.get("playback_status", "")).casefold()
+        if operation in {"next_media", "previous_media"}:
+            identity = ("title", "artist", "album_title")
+            return any(
+                str(state.get(key, "")) != str(before.get(key, "")) for key in identity
+            )
+        return False
 
 
 class ClipboardBackend(Protocol):

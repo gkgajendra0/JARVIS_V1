@@ -1,5 +1,8 @@
 # Focused semantic completion correction
 
+> **Superseded** by `docs/HANDS_RELEASE_QUALIFICATION_2026-12-14.md`: the English
+> verb-table approach described here was replaced by the validated requirement ledger.
+
 Base: `8d97a23c8aab9290a3e76a6fe7c154d329844cef`. No provider, authority, policy, budget or execution changes.
 
 - Semantic proof requires full meaningful evidence coverage, the action's own target, and a relevant verified effect.

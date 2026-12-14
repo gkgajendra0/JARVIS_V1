@@ -354,7 +354,9 @@ async def execute_fast_hint(
     # It never falls through to a second planner-driven execution of the same utterance.
     return {
         "ok": success,
-        "status": "succeeded" if success else "failed",
+        # Accepted by the executor but its effect not observed: performed, not
+        # confirmed. Distinct from a definite failure and never a success.
+        "status": "succeeded" if success else "unverified" if result.ok else "failed",
         "goal": latest,
         "completed_steps": 1 if success else 0,
         "failed_operation": None if success else normalized.operation,

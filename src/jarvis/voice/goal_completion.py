@@ -1,100 +1,70 @@
-"""Whole-goal completion verification for voice Hands goals.
+"""Whole-goal completion for voice Hands goals: a verified requirement ledger.
 
-One verified operation - or several - is never, by itself, proof that the user's
-request is done. The canonical transcript is split into requested parts (clauses)
-and each part becomes a requirement that must be satisfied by a verified action:
+Architecture (14 Dec 2026 release audit)
+---------------------------------------
+Understanding WHAT the user asked for is the planner's job; proving that it HAPPENED
+is JARVIS's job. The two are kept apart:
 
-* exact requirement: the deterministic grammar derives the part's operation and
-  parameters (including coordinated ellipsis such as "close Calculator and
-  Notepad" -> close Notepad, and reference pronouns such as "mute it"). It is
-  satisfied only by a distinct verified action with that operation and those
-  parameters; an app target must match the action's own resolved target.
-* semantic requirement: the part is not derivable deterministically ("type hello
-  world"). It is satisfied only by a verified action whose planner evidence
-  (verbatim from the transcript) covers that part and an independently relevant
-  verified effect matches it. Every app the part names
-  must be that action's own target - never a name merely appearing in result
-  data or in some other parameter.
+1. Requirement ledger. On its first turn the planner decomposes the latest USER
+   goal into requirements: a verbatim ``span`` of the transcript, the typed
+   ``operation`` that fulfils it, and - only where the user stated them - a
+   verbatim ``target``, the verbatim literal ``text`` to enter, the ``keys`` the
+   user named, and whether order relative to the previous part does not matter.
+   JARVIS validates the ledger mechanically and language-agnostically: spans and
+   literals must be verbatim (literals case- and punctuation-exact), every
+   requested clause of the transcript must be covered, targets must resolve to
+   one installed identity, keys must be named, and every part the deterministic
+   grammar can derive must agree with the ledger (the planner cannot drop "mute
+   it"). When the planner gives no valid ledger, a ledger derived entirely from the
+   deterministic grammar is used if every clause derives; otherwise no requirement
+   set exists and success can never be reported.
 
-Requirements are matched in execution order without reusing effects.
-Any unsatisfied requirement prevents success. Planner-free completion is used only
-when every requirement is exact and satisfied (compound commands finish without an
-extra inference), or for a one-part request whose single verified action the
-planner declared complete. Generic: nothing here knows any application.
+2. Effect evidence. Each requirement is matched against what EXECUTED, never
+   against what the planner claimed: the same operation, the action's own resolved
+   target, the exact literal in an executed step, the named chords in executed
+   key steps, at a distinct position, in spoken order unless marked order-free.
+   UI plans are judged from the executor's per-step records, not from a plan-level
+   flag; a mere post-mutation inspection is not proof. Levels:
+
+   * verified - the executor independently confirmed the postcondition (native
+     verification, or a later successful ``verify_value`` of the requested
+     literal / state);
+   * performed - executed successfully, effect not independently confirmed.
+
+   All requirements verified -> success (no further inference). All satisfied but
+   some only performed -> ``unverified`` (truthfully reported, never success). Any
+   unsatisfied requirement -> never success.
+
+Nothing here knows an application, and no natural-language vocabulary is used to
+decide whether an effect happened.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+import unicodedata
+from dataclasses import dataclass, replace
 from typing import Any
 
-from jarvis.voice.hands_canonical_commands import (
-    command_agrees,
-    is_single_request,
-    parse_canonical_command,
-)
+from jarvis.voice.hands_canonical_commands import parse_canonical_command
 from jarvis.voice.hands_proposals import request_clauses
 
-# Operations whose verified result is the complete effect of a one-part request.
-SELF_CONTAINED_OPERATIONS = frozenset(
-    {
-        "system_status",
-        "list_processes",
-        "get_master_volume",
-        "set_master_volume",
-        "mute_master_volume",
-        "unmute_master_volume",
-        "get_current_media",
-        "play_media",
-        "pause_media",
-        "toggle_media_playback",
-        "next_media",
-        "previous_media",
-        "stop_media",
-        "get_clipboard_text",
-        "set_clipboard_text",
-        "clear_clipboard",
-        "open_app",
-        "close_app",
-        "open_chrome_tab",
-        "list_windows",
-        "focus_window",
-        "maximize_window",
-        "minimize_window",
-        "restore_window",
-        "move_window_to_next_monitor",
-        "file_info",
-        "list_directory",
-        "list_project_files",
-        "read_file",
-        "read_document",
-        "search_project",
-        "list_displays",
-        "get_display_brightness",
-        "set_display_brightness",
-        "list_bluetooth_devices",
-        "pair_bluetooth_device",
-        "unpair_bluetooth_device",
-        "search_software",
-        "list_installed_software",
-        "git_status",
-        "git_active_branch",
-    }
-)
+MAX_REQUIREMENTS = 8
+_UI_PLAN = "execute_windows_plan"
+_VISUAL_TASK = "execute_visual_desktop_task"
+_UI_EFFECT_STEPS = frozenset({"focus", "click", "invoke", "set_value", "press_keys"})
+_TEXT_STEPS = frozenset({"send_text", "set_value"})
 _REFERENCE_TOKENS = frozenset(
     {"it", "that", "this", "them", "isko", "usko", "ise", "use", "इसे", "उसे", "इसको"}
 )
-# Words that carry no requested action or target of their own.
-_FUNCTION_WORDS = frozenset(
-    {
-        "a", "an", "the", "to", "in", "on", "of", "for", "at", "and", "then",
-        "it", "that", "this", "me", "my", "please", "now", "also", "too", "just",
-        "bit", "like", "jarvis", "ok", "okay", "karo", "kar", "do", "dijiye",
-        "ko", "ka", "ki", "ke", "mein", "par", "pe", "phir", "aur", "bhi",
-        "और", "फिर", "को", "में", "करो", "कर", "दो",
-    }
-)  # fmt: skip
+
+
+class LedgerError(ValueError):
+    """The planner's requirement ledger failed validation (``code`` is content-free)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,31 +74,39 @@ class MentionedTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class ExecutedStep:
-    action: Any  # NormalizedAction
-    result: Any  # CapabilityResult
-    evidence: str = ""  # the planner's verbatim evidence phrase
+class LedgerRequirement:
+    index: int
+    span: str
+    start: int
+    operation: str
+    target: str | None = None
+    text: str | None = None
+    keys: tuple[str, ...] = ()
+    order_free: bool = False
+    kind: str = "change"  # "change" (state mutation) or "read" (information)
+    app_ids: tuple[str, ...] = ()
+    app_names: tuple[str, ...] = ()
+    source: str = "planner"
+    # Parameters the deterministic grammar derived for this part (e.g. a level).
+    parameters: tuple[tuple[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class Requirement:
-    clause: str
-    operation: str | None = None  # None = semantic requirement
-    parameters: dict[str, Any] = field(default_factory=dict)
-    app_ids: tuple[str, ...] = ()
-    app_names: tuple[str, ...] = ()
-
-    @property
-    def exact(self) -> bool:
-        return self.operation is not None
+class ExecutedStep:
+    action: Any  # NormalizedAction
+    result: Any  # CapabilityResult
+    evidence: str = ""  # retained for diagnostics only; never used as proof
+    read_only: bool = False  # from the governed executor's side-effect profile
 
 
 @dataclass(frozen=True, slots=True)
 class CompletionAssessment:
     complete: bool
+    verified: bool
+    has_ledger: bool
     unsatisfied_parts: tuple[str, ...] = ()
+    unverified_parts: tuple[str, ...] = ()
     unaddressed_targets: tuple[str, ...] = ()
-    all_exact: bool = False
     requirement_count: int = 0
 
     @property
@@ -139,9 +117,13 @@ class CompletionAssessment:
         """Feedback to the planner when a completion claim is refused."""
 
         reasons = []
+        if not self.has_ledger:
+            reasons.append(
+                "no valid requirement ledger was given; return goal_requirements"
+            )
         if self.unsatisfied_parts:
             reasons.append(
-                "requested part(s) not yet satisfied by a verified action: "
+                "requested part(s) without a matching executed effect: "
                 + "; ".join(self.unsatisfied_parts)
             )
         if self.unaddressed_targets:
@@ -162,16 +144,24 @@ class CompletionAssessment:
         }
 
 
-def _tokens(text: str) -> list[str]:
-    return re.sub(r"[^\w]+", " ", str(text or "").casefold()).split()
+# ----------------------------------------------------------------- text helpers
 
 
-def _content(text: str) -> set[str]:
-    return {token for token in _tokens(text) if token not in _FUNCTION_WORDS}
+def _norm(text: object) -> str:
+    """NFKC, whitespace collapsed, case and punctuation preserved."""
+
+    return " ".join(unicodedata.normalize("NFKC", str(text or "")).split())
 
 
-def _verified(result) -> bool:
-    return bool(result.ok) and bool(result.data.get("verification_passed", result.ok))
+def _fold(text: object) -> str:
+    return _norm(text).lower()
+
+
+def _tokens(text: object) -> list[str]:
+    return re.sub(r"[^\w]+", " ", _fold(text)).split()
+
+
+# ------------------------------------------------- deterministic grammar parts
 
 
 def _parse(text: str):
@@ -181,6 +171,21 @@ def _parse(text: str):
 
 def _without_references(clause: str) -> str:
     return " ".join(t for t in clause.split() if t not in _REFERENCE_TOKENS)
+
+
+def mentioned_targets(resolver, text: str) -> tuple[MentionedTarget, ...]:
+    """Installed-app identities named in the text."""
+
+    if resolver is None:
+        return ()
+    try:
+        ranked = resolver._mentioned_apps((text,))
+    except Exception:  # noqa: BLE001 - assessment must never crash a goal
+        return ()
+    seen: dict[str, MentionedTarget] = {}
+    for _score, app, _text in ranked:
+        seen.setdefault(app.app_id, MentionedTarget(app.app_id, app.display_name))
+    return tuple(seen.values())
 
 
 def _derive(clauses: tuple[str, ...], names_app) -> list[Any]:
@@ -200,14 +205,10 @@ def _derive(clauses: tuple[str, ...], names_app) -> list[Any]:
         direct.append(command)
     derived = list(direct)
     for index, clause in enumerate(clauses):
-        if (
-            derived[index] is not None
-            or len(_tokens(clause)) > 4
-            or not names_app(clause)
-        ):
+        if derived[index] is not None or len(_tokens(clause)) > 4:
             continue
-        # Coordinated ellipsis: "close Calculator and Notepad" (verb before) or
-        # "Calculator aur Notepad band karo" (verb after) share one verb.
+        if not names_app(clause):
+            continue
         for neighbour in (index - 1, index + 1):
             if not 0 <= neighbour < len(clauses) or direct[neighbour] is None:
                 continue
@@ -226,288 +227,484 @@ def _derive(clauses: tuple[str, ...], names_app) -> list[Any]:
     return derived
 
 
-def mentioned_targets(resolver, text: str) -> tuple[MentionedTarget, ...]:
-    """Installed-app identities named in the text."""
-
-    if resolver is None:
-        return ()
-    try:
-        ranked = resolver._mentioned_apps((text,))
-    except Exception:  # noqa: BLE001 - assessment must never crash a goal
-        return ()
-    seen: dict[str, MentionedTarget] = {}
-    for _score, app, _text in ranked:
-        seen.setdefault(app.app_id, MentionedTarget(app.app_id, app.display_name))
-    return tuple(seen.values())
+def _clauses(goal: str) -> tuple[str, ...]:
+    return tuple(request_clauses(goal)) or (_fold(goal),)
 
 
-def requirements(goal: str, resolver=None) -> tuple[Requirement, ...]:
-    clauses = request_clauses(goal) or (str(goal).strip(),)
-    mentions = {clause: mentioned_targets(resolver, clause) for clause in clauses}
-
+def _names_app(resolver):
     def names_app(clause: str) -> bool:
         if resolver is None:
-            # No catalogue: only a one/two-word bare name can be a coordinated target.
             return 1 <= len(_tokens(clause)) <= 2
-        return bool(mentions[clause])
+        return bool(mentioned_targets(resolver, clause))
 
-    out = []
-    for clause, command in zip(clauses, _derive(clauses, names_app), strict=True):
-        targets = mentions[clause]
-        out.append(
-            Requirement(
-                clause=clause,
-                operation=None if command is None else command.operation,
-                parameters={} if command is None else dict(command.parameters),
-                app_ids=tuple(t.app_id for t in targets),
-                app_names=tuple(t.display_name for t in targets),
+    return names_app
+
+
+def _derived_parameters(command) -> tuple[tuple[str, Any], ...]:
+    return tuple(sorted((k, v) for k, v in command.parameters.items() if k != "app"))
+
+
+def transcript_ledger(goal: str, resolver=None) -> tuple[LedgerRequirement, ...] | None:
+    """A ledger derived entirely from the deterministic grammar, or ``None``."""
+
+    clauses = _clauses(goal)
+    derived = _derive(clauses, _names_app(resolver))
+    if any(command is None for command in derived):
+        return None
+    folded = _fold(goal)
+    ledger = []
+    cursor = 0
+    for index, (clause, command) in enumerate(zip(clauses, derived, strict=True)):
+        start = folded.find(clause, cursor)
+        start = cursor if start < 0 else start
+        cursor = start + len(clause)
+        app = command.parameters.get("app")
+        targets = mentioned_targets(resolver, str(app)) if app else ()
+        ledger.append(
+            LedgerRequirement(
+                index=index,
+                span=clause,
+                start=start,
+                operation=command.operation,
+                target=str(app) if app else None,
+                app_ids=tuple(t.app_id for t in targets[:1]),
+                app_names=tuple(t.display_name for t in targets[:1]),
+                source="transcript",
+                parameters=_derived_parameters(command),
             )
         )
-    return tuple(out)
+    # Order is a property of dependence, not of wording: requirements that act on
+    # pairwise-distinct named targets reach the same end state in any order
+    # ("close Calculator and Notepad"). Anything sharing a target or acting on an
+    # unnamed device ("set the volume ... and mute it") keeps the spoken order.
+    targets = [
+        item.app_ids or ((item.target,) if item.target else ()) for item in ledger
+    ]
+    independent = (
+        len(ledger) > 1
+        and all(targets)
+        and len({key for group in targets for key in group})
+        == sum(len(group) for group in targets)
+    )
+    if independent:
+        ledger = [replace(item, order_free=True) for item in ledger]
+    return tuple(ledger)
 
 
-def _acted_on(step: ExecutedStep) -> tuple[set[str], set[str]]:
-    """App identities/names this action itself targeted (never result data)."""
+# ---------------------------------------------------------------- the ledger
 
+
+def build_ledger(
+    goal: str,
+    raw: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    candidate_operations: frozenset[str] | set[str],
+    resolver=None,
+) -> tuple[LedgerRequirement, ...]:
+    """Validate the planner's requirement ledger against the transcript."""
+
+    from jarvis.hands.keys import KeyChordError, canonical_keys, parse_chords, spoken_in
+
+    if not raw:
+        raise LedgerError("missing", "no requirements were given")
+    if len(raw) > MAX_REQUIREMENTS:
+        raise LedgerError("too_many", "too many requirements")
+    norm_goal = _norm(goal)
+    fold_goal = norm_goal.lower()
+    located = []
+    for item in raw:
+        span = _norm(item.get("span"))
+        if not span:
+            raise LedgerError("empty_span")
+        start = fold_goal.find(span.lower())
+        if start < 0:
+            raise LedgerError("span_not_verbatim", "a span is not in the USER goal")
+        located.append((start, span, item))
+    located.sort(key=lambda entry: entry[0])
+    previous_end = -1
+    ledger: list[LedgerRequirement] = []
+    for index, (start, span, item) in enumerate(located):
+        if start < previous_end:
+            raise LedgerError("overlapping_spans")
+        previous_end = start + len(span)
+        operation = str(item.get("operation") or "").strip()
+        if operation not in candidate_operations:
+            raise LedgerError("unknown_operation")
+        target = _norm(item.get("target")) or None
+        if target is not None and target.lower() not in span.lower():
+            raise LedgerError("target_not_in_span")
+        text = _norm(item.get("text")) or None
+        if text is not None and text not in norm_goal[start : start + len(span)]:
+            # Literals are exact: case and punctuation as spoken/transcribed.
+            raise LedgerError("text_not_verbatim")
+        keys: tuple[str, ...] = ()
+        if item.get("keys"):
+            try:
+                keys = tuple(canonical_keys(item.get("keys")).split())
+            except KeyChordError as exc:
+                raise LedgerError("invalid_keys", str(exc)) from exc
+            for chord in parse_chords(" ".join(keys)):
+                if not spoken_in(chord, span):
+                    raise LedgerError("keys_not_named")
+        app_ids: tuple[str, ...] = ()
+        app_names: tuple[str, ...] = ()
+        if target is not None:
+            targets = mentioned_targets(resolver, target)
+            if len(targets) > 1:
+                raise LedgerError("ambiguous_target")
+            app_ids = tuple(t.app_id for t in targets)
+            app_names = tuple(t.display_name for t in targets)
+        ledger.append(
+            LedgerRequirement(
+                index=index,
+                span=span,
+                start=start,
+                operation=operation,
+                target=target,
+                text=text,
+                keys=keys,
+                order_free=bool(item.get("order_free", False)),
+                kind="read" if item.get("kind") == "read" else "change",
+                app_ids=app_ids,
+                app_names=app_names,
+            )
+        )
+    return _cross_check(goal, tuple(ledger), resolver)
+
+
+def _overlaps(clause: str, requirement: LedgerRequirement) -> bool:
+    return bool(set(_tokens(clause)) & set(_tokens(requirement.span)))
+
+
+def _cross_check(
+    goal: str, ledger: tuple[LedgerRequirement, ...], resolver
+) -> tuple[LedgerRequirement, ...]:
+    """Every clause covered; every derivable part agrees (and lends its derived
+    parameters to the agreeing planner requirement)."""
+
+    from dataclasses import replace
+
+    enriched = list(ledger)
+    clauses = _clauses(goal)
+    for clause in clauses:
+        if _tokens(clause) and not any(_overlaps(clause, r) for r in ledger):
+            raise LedgerError(
+                "uncovered_part", "a requested part of the goal has no requirement"
+            )
+    for clause, command in zip(
+        clauses, _derive(clauses, _names_app(resolver)), strict=True
+    ):
+        if command is None:
+            continue
+        app = command.parameters.get("app")
+        app_ids = (
+            {t.app_id for t in mentioned_targets(resolver, str(app))} if app else set()
+        )
+        agreeing = [
+            r
+            for r in ledger
+            if r.operation == command.operation
+            and _overlaps(clause, r)
+            and (
+                app is None
+                or (app_ids and set(r.app_ids) & app_ids)
+                or _fold(r.target) == _fold(app)
+            )
+        ]
+        if not agreeing:
+            raise LedgerError(
+                "contradicts_transcript",
+                "a deterministically understood part is missing or different",
+            )
+        parameters = _derived_parameters(command)
+        if parameters:
+            chosen = agreeing[0]
+            if chosen.parameters and chosen.parameters != parameters:
+                raise LedgerError("contradicts_transcript")
+            enriched[chosen.index] = replace(chosen, parameters=parameters)
+    return tuple(enriched)
+
+
+# ------------------------------------------------------------- effect evidence
+
+
+def _step_record_ok(record: Any) -> bool:
+    if not isinstance(record, dict):
+        return False
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        code = payload.get("exit_code")
+        if isinstance(code, int) and code != 0:
+            return False
+    return True
+
+
+def _executed_plan_steps(step: ExecutedStep) -> list[tuple[int, dict[str, Any], dict]]:
+    """(index, planned step, executor record) for steps the executor reports run."""
+
+    plan = step.action.parameters.get("plan")
+    records = step.result.data.get("steps")
+    if not isinstance(plan, list) or not isinstance(records, list):
+        return []
+    by_index = {
+        record.get("index"): record for record in records if isinstance(record, dict)
+    }
+    out = []
+    for index, planned in enumerate(plan, start=1):
+        record = by_index.get(index)
+        if (
+            isinstance(planned, dict)
+            and record is not None
+            and record.get("action") == planned.get("action")
+            and _step_record_ok(record)
+        ):
+            out.append((index, planned, record))
+    return out
+
+
+def _identity(step: ExecutedStep) -> tuple[set[str], set[str]]:
     ids = {
-        str(item["app_id"]) for item in step.action.entity_trace if item.get("app_id")
+        str(item["app_id"])
+        for item in getattr(step.action, "entity_trace", ())
+        if isinstance(item, dict) and item.get("app_id")
     }
     app = step.action.parameters.get("app")
-    names = {app.casefold().strip()} if isinstance(app, str) else set()
+    names = {_fold(app)} if isinstance(app, str) else set()
     return ids, names
 
 
-def _app_matches(requirement: Requirement, step: ExecutedStep, spoken: str) -> bool:
-    ids, names = _acted_on(step)
-    if requirement.app_ids and set(requirement.app_ids) & ids:
+def _target_matches(requirement: LedgerRequirement, step: ExecutedStep) -> bool:
+    if requirement.target is None:
         return True
-    if requirement.app_names and {n.casefold() for n in requirement.app_names} & names:
-        return True
-    return spoken.casefold().strip() in names
+    ids, names = _identity(step)
+    if requirement.app_ids:
+        return bool(set(requirement.app_ids) & ids) or bool(
+            {_fold(name) for name in requirement.app_names} & names
+        )
+    wanted = set(_tokens(requirement.target))
+    values = [
+        value
+        for key, value in step.action.parameters.items()
+        if isinstance(value, str) and key not in {"text", "task"}
+    ]
+    return any(wanted <= set(_tokens(value)) for value in values)
 
 
-def _exact_satisfied(requirement: Requirement, step: ExecutedStep) -> bool:
-    if step.action.operation != requirement.operation:
-        return False
-    expected = dict(requirement.parameters)
-    spoken_app = expected.pop("app", None)
-    if spoken_app is not None and not _app_matches(requirement, step, str(spoken_app)):
-        return False
-    if not expected:
-        return True
+def _parameters_agree(requirement: LedgerRequirement, step: ExecutedStep) -> bool:
+    from jarvis.voice.hands_canonical_commands import CanonicalCommand, command_agrees
+
     actual = {k: v for k, v in step.action.parameters.items() if k != "app"}
-    template = _parse(requirement.clause) or _parse(
-        _without_references(requirement.clause)
-    )
-    if template is None:
-        return all(actual.get(k) == v for k, v in expected.items())
     return command_agrees(
-        replace(template, operation=requirement.operation, parameters=expected),
+        CanonicalCommand(
+            kind="action",
+            operation=requirement.operation,
+            parameters=dict(requirement.parameters),
+        ),
         step.action.operation,
         actual,
     )
 
 
-def _semantic_positions(
-    requirement: Requirement, step: ExecutedStep
-) -> tuple[int, ...]:
-    """Positions of relevant effects, not merely quoted intent.
+def _verified_by_check(
+    executed: list[tuple[int, dict[str, Any], dict]],
+    after: int,
+    literal: str | None,
+) -> bool:
+    for index, planned, record in executed:
+        if index <= after or planned.get("action") != "verify_value":
+            continue
+        if record.get("verified") is not True:
+            continue
+        if literal is None or _norm(planned.get("expected")) == literal:
+            return True
+    return False
 
-    Unknown semantic effects remain incomplete. UI plans can satisfy multiple
-    clauses only through distinct, ordered primitives in a verified execution.
-    """
 
-    clause_words = _content(requirement.clause)
-    if not clause_words or not clause_words <= _content(step.evidence):
-        return ()
-    if step.result.data.get("verification_passed") is not True:
-        return ()
-    ids, names = _acted_on(step)
-    if not all(
-        app_id in ids or name.casefold() in names
-        for app_id, name in zip(requirement.app_ids, requirement.app_names, strict=True)
-    ):
-        return ()
+def _candidate_positions(
+    requirement: LedgerRequirement,
+    order: int,
+    step: ExecutedStep,
+) -> list[tuple[tuple[int, int], str]]:
+    """Positions in the execution at which this step fulfils the requirement."""
 
-    clause = " ".join(_tokens(requirement.clause))
-    # Window-management verbs denote native, independently verified effects.
-    window_verbs = {
-        "minimize_window": ("minimize", "minimise"),
-        "maximize_window": ("maximize", "maximise"),
-        "restore_window": ("restore",),
-        "focus_window": ("focus",),
-    }
-    verbs = window_verbs.get(step.action.operation, ())
-    if verbs and requirement.app_names and any(
-        re.match(rf"^(?:please |now )?{verb}\b", clause) for verb in verbs
-    ):
-        return (0,)
-    if step.action.operation != "execute_windows_plan":
-        return ()
+    operation = step.action.operation
+    if not step.result.ok or not _target_matches(requirement, step):
+        return []
+    if operation == _VISUAL_TASK and requirement.operation in {_UI_PLAN, _VISUAL_TASK}:
+        task = _norm(step.action.parameters.get("task"))
+        if requirement.text is not None and requirement.text not in task:
+            return []
+        level = (
+            "verified"
+            if step.result.data.get("verification_passed") is True
+            else "performed"
+        )
+        return [((order, 0), level)]
+    if operation != requirement.operation:
+        return []
+    if operation != _UI_PLAN:
+        if requirement.parameters and not _parameters_agree(requirement, step):
+            return []
+        if requirement.text is not None and not any(
+            isinstance(value, str) and _norm(value) == requirement.text
+            for value in step.action.parameters.values()
+        ):
+            return []
+        verification = step.result.data.get("verification_passed")
+        if verification is True or (verification is None and step.read_only):
+            return [((order, 0), "verified")]
+        return [((order, 0), "performed")]
+
+    executed = _executed_plan_steps(step)
+    if requirement.text is not None:
+        return [
+            (
+                (order, index * 100),
+                "verified"
+                if _verified_by_check(executed, index, requirement.text)
+                else "performed",
+            )
+            for index, planned, _record in executed
+            if planned.get("action") in _TEXT_STEPS
+            and _norm(planned.get("text")) == requirement.text
+        ]
+    if requirement.keys:
+        # One position per chord: "ctrl+a delete" in one step fulfils two
+        # ordered requirements, never one requirement twice.
+        pressed = [
+            (index * 100 + offset, chord)
+            for index, planned, _record in executed
+            if planned.get("action") == "press_keys"
+            for offset, chord in enumerate(str(planned.get("keys", "")).split())
+        ]
+        wanted = list(requirement.keys)
+        found = []
+        for start in range(len(pressed)):
+            if pressed[start][1] != wanted[0]:
+                continue
+            matched = []
+            cursor = start
+            for chord in wanted:
+                while cursor < len(pressed) and pressed[cursor][1] != chord:
+                    cursor += 1
+                if cursor == len(pressed):
+                    break
+                matched.append(pressed[cursor][0])
+                cursor += 1
+            if len(matched) == len(wanted):
+                found.append(
+                    (
+                        (order, matched[0]),
+                        "verified"
+                        if _verified_by_check(executed, matched[-1] // 100, None)
+                        else "performed",
+                    )
+                )
+        return found
+    # A UI effect without literal or keys: each executed mutating step is a
+    # distinct candidate position; reads alone never fulfil a mutation.
+    if requirement.kind == "read":
+        return _read_only_plan(step, executed, order)
+    return [
+        (
+            (order, index * 100),
+            "verified" if _verified_by_check(executed, index, None) else "performed",
+        )
+        for index, planned, _record in executed
+        if planned.get("action") in _UI_EFFECT_STEPS
+    ]
+
+
+def _read_only_plan(step, executed, order) -> list[tuple[tuple[int, int], str]]:
+    """A fully executed, purely observational plan answers a read request."""
 
     plan = step.action.parameters.get("plan") or []
-    if not isinstance(plan, list):
-        return ()
-    # Strip only an explicit app-location suffix from the requested literal.
-    literal_match = re.search(r"\b(?:type|write|input|enter) (.+)$", clause)
-    literal = literal_match.group(1) if literal_match else ""
-    for app_name in (*requirement.app_names, *sorted(names)):
-        suffix = " ".join(_tokens(app_name))
-        if suffix:
-            literal = re.sub(
-                rf" (?:in|into|on) (?:the )?{re.escape(suffix)}(?: window)?$",
-                "",
-                literal,
-            )
-
-    from jarvis.hands.keys import KeyChordError, parse_chords, spoken_in
-
-    # Explicit control requests require the actual selector to match.
-    control = re.search(r"\b(?:click|invoke|add|create|open|select) (.+)$", clause)
-    control_words = _content(control.group(1)) if control else set()
-    for app_name in (*requirement.app_names, *sorted(names)):
-        control_words -= set(_tokens(app_name))
-    control_words -= {"window", "button", "control"}
-    positions = []
-    records = step.result.data.get("steps")
-    for index, item in enumerate(plan, start=1):
-        if not isinstance(item, dict):
-            continue
-        kind = item.get("action")
-        # Production structured execution returns its actual step records.
-        if isinstance(records, list) and not any(
-            isinstance(record, dict)
-            and record.get("index") == index
-            and record.get("action") == kind
-            for record in records
-        ):
-            continue
-        if kind in {"send_text", "set_value"} and literal:
-            if _tokens(item.get("text", "")) != _tokens(literal):
-                continue
-            # An unrelated value verification cannot prove typing. Require a
-            # later successful check of the requested material on that control.
-            if isinstance(records, list) and not any(
-                isinstance(check, dict)
-                and check.get("action") == "verify_value"
-                and _tokens(literal) == _tokens(check.get("expected", ""))
-                and (
-                    not item.get("selector")
-                    or item.get("selector") == check.get("selector")
-                )
-                and any(
-                    isinstance(record, dict)
-                    and record.get("index") == check_index
-                    and record.get("action") == "verify_value"
-                    and record.get("verified") is True
-                    for record in records
-                )
-                for check_index, check in enumerate(plan, start=1)
-                if check_index > index
-            ):
-                continue
-            positions.append(index * 10)
-        elif kind == "press_keys":
-            try:
-                chords = parse_chords(item.get("keys"))
-            except KeyChordError:
-                continue
-            if not literal and re.search(
-                r"\b(?:press|select|delete|copy|cut|paste|undo|redo)\b", clause
-            ):
-                positions.extend(
-                    index * 10 + offset
-                    for offset, chord in enumerate(chords)
-                    if spoken_in(chord, clause)
-                )
-        elif (
-            kind in {"click", "invoke"}
-            and control_words
-            and control_words <= set(_tokens(item.get("selector", "")))
-        ):
-            positions.append(index * 10)
-    return tuple(positions)
+    if (
+        executed
+        and len(executed) == len(plan)
+        and all(
+            planned.get("action") in {"inspect", "search", "get_value", "verify_value"}
+            for _index, planned, _record in executed
+        )
+    ):
+        return [((order, executed[-1][0] * 100), "verified")]
+    return []
 
 
 def assess(
-    goal: str,
+    ledger: tuple[LedgerRequirement, ...] | None,
     executed: list[ExecutedStep],
-    resolver=None,
 ) -> CompletionAssessment:
-    reqs = requirements(goal, resolver)
-    verified = [step for step in executed if _verified(step.result)]
-    unsatisfied: set[int] = set()
-    cursor = (-1, -1)
-    # Match requirements in spoken order. Exact operations consume the entire
-    # execution step; semantic UI primitives have distinct positions.
-    for position, requirement in enumerate(reqs):
-        match = None
-        for index, step in enumerate(verified):
-            if requirement.exact:
-                if index > cursor[0] and _exact_satisfied(requirement, step):
-                    match = (index, 0)
+    if not ledger:
+        return CompletionAssessment(complete=False, verified=False, has_ledger=False)
+    used: set[tuple[int, int]] = set()
+    previous: tuple[int, int] = (-1, -1)
+    unsatisfied: list[LedgerRequirement] = []
+    unverified: list[LedgerRequirement] = []
+    for requirement in sorted(ledger, key=lambda item: item.start):
+        best = None
+        for order, step in enumerate(executed):
+            for position, level in _candidate_positions(requirement, order, step):
+                if position in used:
+                    continue
+                if not requirement.order_free and position <= previous:
+                    continue
+                if best is None or (level == "verified" and best[1] != "verified"):
+                    best = (position, level)
+                if level == "verified":
                     break
-            else:
-                match = next(
-                    (
-                        (index, substep)
-                        for substep in _semantic_positions(requirement, step)
-                        if (index, substep) > cursor
-                        and not (index == cursor[0] and cursor[1] == 0)
-                    ),
-                    None,
-                )
-                if match is not None:
-                    break
-        if match is None:
-            unsatisfied.add(position)
-        else:
-            cursor = match
-    acted_ids: set[str] = set()
-    acted_names: set[str] = set()
-    for step in verified:
-        ids, names = _acted_on(step)
-        acted_ids |= ids
-        acted_names |= names
+            if best is not None and best[1] == "verified":
+                break
+        if best is None:
+            unsatisfied.append(requirement)
+            continue
+        used.add(best[0])
+        if not requirement.order_free:
+            previous = best[0]
+        if best[1] != "verified":
+            unverified.append(requirement)
     unaddressed = tuple(
         dict.fromkeys(
-            name
-            for requirement in reqs
-            for app_id, name in zip(
-                requirement.app_ids, requirement.app_names, strict=True
-            )
-            if app_id not in acted_ids and name.casefold() not in acted_names
+            name for requirement in unsatisfied for name in requirement.app_names
         )
     )
     return CompletionAssessment(
-        complete=bool(verified) and not unsatisfied and not unaddressed,
-        unsatisfied_parts=tuple(
-            req.clause for position, req in enumerate(reqs) if position in unsatisfied
-        ),
+        complete=not unsatisfied,
+        verified=not unsatisfied and not unverified,
+        has_ledger=True,
+        unsatisfied_parts=tuple(r.span for r in unsatisfied),
+        unverified_parts=tuple(r.span for r in unverified),
         unaddressed_targets=unaddressed,
-        all_exact=all(req.exact for req in reqs),
-        requirement_count=len(reqs),
+        requirement_count=len(ledger),
     )
 
 
-def deterministic_terminal(
-    goal: str,
-    step: ExecutedStep,
-    *,
-    planner_completes_goal: bool,
-    assessment: CompletionAssessment,
-) -> bool:
-    """Planner-free completion: never while any requirement is unsatisfied."""
+def ledger_summary(
+    ledger: tuple[LedgerRequirement, ...] | None,
+) -> list[dict[str, Any]]:
+    """Content-light view for logs/reports (operations and flags, no literals)."""
 
-    if not _verified(step.result) or not assessment.complete:
-        return False
-    if assessment.all_exact:
-        # Every part was derived deterministically and is satisfied by a distinct
-        # verified action: no further inference is needed, compound or not.
-        return True
-    return (
-        assessment.requirement_count == 1
-        and is_single_request(goal)
-        and step.action.operation in SELF_CONTAINED_OPERATIONS
-        and planner_completes_goal
-    )
+    return [
+        {
+            "operation": r.operation,
+            "has_target": r.target is not None,
+            "has_text": r.text is not None,
+            "keys": list(r.keys),
+            "order_free": r.order_free,
+            "source": r.source,
+        }
+        for r in ledger or ()
+    ]
+
+
+__all__ = [
+    "CompletionAssessment",
+    "ExecutedStep",
+    "LedgerError",
+    "LedgerRequirement",
+    "assess",
+    "build_ledger",
+    "ledger_summary",
+    "mentioned_targets",
+    "transcript_ledger",
+]

@@ -124,11 +124,27 @@ Rules:
 - A goal can contain several requested actions and several targets ("close A and B",
   "open X and then type Y"). Handle every part, in the spoken order, one semantic
   action at a time. Never treat one finished part as completion of the whole goal.
-- Set ``completes_goal=true`` on an action only when that ONE action, once verified,
-  satisfies the ENTIRE goal - every requested action and every named target.
-  Otherwise leave it false.
-- A ``completion_check`` observation means JARVIS rejected a completion claim; act on
-  the listed unaddressed targets/parts, or ask/report what cannot be done.
+- On your FIRST turn for a goal (no observations yet) also return
+  ``goal_requirements``: the requested parts of the latest USER turn, in spoken
+  order. Each has a verbatim ``span`` of the USER's words (cover every requested
+  part; filler may be included), the candidate ``operation`` that fulfils it,
+  ``kind`` ("change" or "read"), and only when the USER stated them: ``target``
+  (verbatim target words), ``text`` (the exact literal to type or enter, copied
+  character for character - keep case and punctuation, and keep words such as
+  "and" that belong to the dictated text) and ``keys`` (chords the USER named).
+  Set ``order_free=true`` only when that part may happen before the previous one.
+  Never invent parts, merge two targets into one part, or drop a part. JARVIS
+  checks every requirement against what actually executed; you never decide
+  completion by yourself.
+- When typing, put a ``verify_value`` of the same literal after ``send_text`` in the
+  same plan whenever the control can be read; otherwise the result can only be
+  reported as unconfirmed. A ``verify_value`` may only expect words the USER said;
+  never expect a value you computed or only saw on screen (it is refused). When no
+  spoken value can confirm the outcome, finish and let JARVIS report the observed
+  result as unconfirmed.
+- A ``completion_check`` or ``requirement_check`` observation means JARVIS refused a
+  claim or a ledger; act on the listed parts, return a corrected
+  ``goal_requirements``, or ask/report what cannot be done.
 - Before operating controls inside an application, make sure it is running: if the
   goal or observations do not show it open, open it first with app lifecycle.
 - Never repeat an action whose observation failed. Continue with the remaining

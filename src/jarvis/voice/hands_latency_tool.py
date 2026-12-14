@@ -37,30 +37,8 @@ def _ignore_task_result(task: asyncio.Task) -> None:
 
 
 class LatencyOptimizedVoiceHandsOrchestrator(VoiceHandsOrchestrator):
-    """Voice orchestrator with deterministic completion for full-goal visual work."""
-
-    @staticmethod
-    def _verified_terminal(operation: str, selected: tuple[str, ...]) -> bool:
-        # execute_visual_desktop_task always receives the complete canonical USER task,
-        # not a planner-created subtask. If its window-scoped Computer Use loop returns
-        # a verified success, asking the planner to confirm completion is redundant.
-        if operation == "execute_visual_desktop_task":
-            return True
-        return VoiceHandsOrchestrator._verified_terminal(operation, selected)
-
-    def _planner_free_completion(self, goal, step, *, decision, assessment) -> bool:
-        # The visual task carries the complete canonical USER task; a verified
-        # window-scoped Computer Use success covers it, provided every named
-        # target was that task's own target.
-        if step.action.operation == "execute_visual_desktop_task":
-            return (
-                bool(step.result.ok)
-                and bool(step.result.data.get("verification_passed", step.result.ok))
-                and not assessment.target_gap
-            )
-        return super()._planner_free_completion(
-            goal, step, decision=decision, assessment=assessment
-        )
+    """Voice orchestrator; a verified full-task visual run satisfies UI requirements
+    through the requirement ledger (goal_completion), not a terminal shortcut."""
 
 
 class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):

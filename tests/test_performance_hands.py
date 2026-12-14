@@ -33,11 +33,20 @@ class RecordingPlanner:
         return self.decisions.pop(0)
 
 
-def _close(app: str) -> HandsPlannerDecision:
+def _close(app: str, span: str | None = None) -> HandsPlannerDecision:
+    # A real planner returns its requirement ledger on the first turn (14 Dec
+    # 2026 contract); without one JARVIS can never report success.
     return HandsPlannerDecision(
         action=PlannedAction(
             operation="close_app", parameters={"app": app}, evidence=f"close {app}"
-        )
+        ),
+        requirements=(
+            {
+                "span": span or f"shut {app}",
+                "operation": "close_app",
+                "target": app,
+            },
+        ),
     )
 
 

@@ -24,6 +24,6 @@
   {"id": "g23", "category": "keyboard", "utterance": "In Notepad, select all the text and delete it.", "expect": {"plan_keys": ["ctrl+a", "delete"]}, "observations": [{"step": 1, "operation": "list_windows", "status": "succeeded", "ok": true, "reason": null, "data": {"windows": [{"title": "Untitled - Notepad", "app": "Notepad"}]}, "verified": true}]},
   {"id": "g24", "category": "ui_observe_first", "utterance": "Add a new tab in Notepad.", "expect": {"first_step_observes": true}, "observations": [{"step": 1, "operation": "list_windows", "status": "succeeded", "ok": true, "reason": null, "data": {"windows": [{"title": "Untitled - Notepad", "app": "Notepad"}]}, "verified": true}]},
   {"id": "g25", "category": "compound_targets", "utterance": "Close Calculator and Notepad.", "observations": [{"step": 1, "operation": "close_app", "status": "succeeded", "ok": true, "reason": null, "data": {"app": "Calculator"}, "verified": true}], "expect": {"operation": "close_app", "parameters": {"app": "Notepad"}}},
-  {"id": "g26", "category": "single_window", "utterance": "Minimize the Notepad window.", "expect": {"operation": "minimize_window", "completes_goal": true}},
-  {"id": "g27", "category": "compound_first", "utterance": "Close Calculator and Notepad.", "expect": {"operation": "close_app", "completes_goal": false}}
+  {"id": "g26", "category": "single_window", "utterance": "Minimize the Notepad window.", "expect": {"operation": "minimize_window", "ledger_operations": ["minimize_window"]}},
+  {"id": "g27", "category": "compound_first", "utterance": "Close Calculator and Notepad.", "expect": {"operation": "close_app", "ledger_operations": ["close_app", "close_app"]}}
 ]

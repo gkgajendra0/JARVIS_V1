@@ -235,62 +235,6 @@ _PHONETIC_NUMBER_WORDS: dict[str, int] = {
     "ہنڈرڈ": 100,
 }
 
-_TERMINAL_OPERATIONS_BY_GROUP: dict[str, frozenset[str]] = {
-    "system_status": frozenset({"system_status", "list_processes"}),
-    "audio": frozenset(
-        {
-            "get_master_volume",
-            "set_master_volume",
-            "mute_master_volume",
-            "unmute_master_volume",
-        }
-    ),
-    "media": frozenset(
-        {
-            "get_current_media",
-            "play_media",
-            "pause_media",
-            "toggle_media_playback",
-            "next_media",
-            "previous_media",
-            "stop_media",
-        }
-    ),
-    "clipboard": frozenset(
-        {"get_clipboard_text", "set_clipboard_text", "clear_clipboard"}
-    ),
-    "app_lifecycle": frozenset({"open_app", "close_app"}),
-    "browser": frozenset({"open_chrome_tab"}),
-    "windows": frozenset(
-        {
-            "list_windows",
-            "focus_window",
-            "maximize_window",
-            "minimize_window",
-            "restore_window",
-            "move_window_to_next_monitor",
-        }
-    ),
-    "files_read": frozenset(
-        {
-            "file_info",
-            "list_directory",
-            "list_project_files",
-            "read_file",
-            "read_document",
-            "search_project",
-        }
-    ),
-    "display": frozenset(
-        {"list_displays", "get_display_brightness", "set_display_brightness"}
-    ),
-    "bluetooth": frozenset(
-        {"list_bluetooth_devices", "pair_bluetooth_device", "unpair_bluetooth_device"}
-    ),
-    "software_discovery": frozenset({"search_software", "list_installed_software"}),
-    "development_read": frozenset({"git_status", "git_active_branch"}),
-}
-
 
 def _unicode_word_char(value: str) -> bool:
     if not value:
@@ -398,13 +342,6 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 recent_user_texts=context.recent_user_texts,
             )
             return super()._normalize_action(normalized_action, semantic_context)
-
-    @staticmethod
-    def _verified_terminal(operation: str, selected: tuple[str, ...]) -> bool:
-        if len(selected) != 1:
-            return False
-        allowed = _TERMINAL_OPERATIONS_BY_GROUP.get(selected[0])
-        return allowed is not None and operation in allowed
 
     @staticmethod
     def _with_visual_candidate(candidates, route_groups):
@@ -526,7 +463,13 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
         structured_stagnation_escalated = False
         ungrounded_ui = 0
         completion_rejected = False
-        targets = getattr(self, "_app_resolver", None)  # completion resolver
+        resolver = getattr(self, "_app_resolver", None)
+        # Requirement ledger: deterministic when every clause is derivable, else
+        # the planner's first-turn decomposition (validated against the
+        # transcript). Without one, success is never reported.
+        ledger = goal_completion.transcript_ledger(latest, resolver)
+        refused_actions = 0
+        ledger_rejections: set[str] = set()
 
         def stopped(status: str, reason: str, *, failed_operation: str | None = None):
             return self._stopped_payload(
@@ -537,9 +480,41 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 results=results,
                 entity_trace=entity_trace,
                 observations=observations,
-                targets=targets,
+                targets=ledger,
                 reason=reason,
                 failed_operation=failed_operation,
+            )
+
+        def finished(assessment, mode: str):
+            if assessment.verified:
+                payload = self._success_payload(
+                    goal=latest,
+                    selected=selected,
+                    results=results,
+                    entity_trace=entity_trace,
+                    observations=observations,
+                    completion_mode=mode,
+                )
+                LOGGER.info(
+                    "Hands goal latency | completion=%s | requirements=%s | steps=%s | "
+                    "total_ms=%.1f",
+                    mode,
+                    assessment.requirement_count,
+                    len(results),
+                    (time.perf_counter() - total_started) * 1000,
+                )
+                return payload
+            LOGGER.info(
+                "Hands goal performed but not independently verified | "
+                "unverified_parts=%s | steps=%s",
+                len(assessment.unverified_parts),
+                len(results),
+            )
+            return stopped(
+                "unverified",
+                "every requested part was performed, but the result of: "
+                + "; ".join(assessment.unverified_parts)
+                + " could not be independently confirmed",
             )
 
         for step_number in range(1, _VOICE_MAX_ACTIONS + 1):
@@ -591,66 +566,80 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "observations": observations,
                 }
                 if results:
-                    payload.update(self._step_report(executed, targets, latest))
+                    payload.update(self._step_report(executed, ledger, latest))
                 return payload
+            if decision.requirements:
+                ledger, rejection = self._accept_ledger(
+                    ledger,
+                    decision.requirements,
+                    latest=latest,
+                    candidates=candidates,
+                    resolver=resolver,
+                )
+                if rejection == "ambiguous_target":
+                    payload = {
+                        "ok": False,
+                        "status": "clarification_required",
+                        "goal": latest,
+                        "clarification_question": _TARGET_QUESTION,
+                        "completed_steps": len(results),
+                        "route_groups": list(selected),
+                    }
+                    if results:
+                        payload.update(self._step_report(executed, ledger, latest))
+                    return payload
+                if rejection and rejection not in ledger_rejections:
+                    ledger_rejections.add(rejection)
+                    observations.append(
+                        {
+                            "step": step_number,
+                            "operation": "requirement_check",
+                            "status": "rejected",
+                            "ok": False,
+                            "verified": False,
+                            "reason": f"goal_requirements rejected: {rejection}",
+                            "data": {},
+                        }
+                    )
             if decision.goal_complete:
                 if not results:
                     raise HandsOrchestrationError(
                         "planner claimed goal completion without any verified execution"
                     )
-                latest_result = results[-1]
-                latest_observation = next(
-                    (
-                        item
-                        for item in reversed(observations)
-                        if item.get("operation") != "completion_check"
-                    ),
-                    observations[-1],
-                )
-                if not latest_result.ok or not bool(latest_observation.get("verified")):
-                    raise HandsOrchestrationError(
-                        "planner claimed goal completion without a successful latest execution"
-                    )
-                assessment = goal_completion.assess(latest, executed, targets)
-                if not assessment.complete:
-                    LOGGER.info(
-                        "Hands completion claim checked | accepted=False | "
-                        "unsatisfied_parts=%s | unaddressed_targets=%s | "
-                        "already_rejected=%s",
-                        len(assessment.unsatisfied_parts),
-                        len(assessment.unaddressed_targets),
-                        completion_rejected,
-                    )
-                    if not completion_rejected:
-                        completion_rejected = True
-                        observations.append(assessment.observation(step_number))
-                        continue
-                    # Any unresolved requirement - a missing part OR target -
-                    # prevents success, however often completion is claimed.
-                    return stopped(
-                        "incomplete",
-                        "Not every requested part was verified: "
-                        + "; ".join(
-                            (
-                                *assessment.unsatisfied_parts,
-                                *assessment.unaddressed_targets,
-                            )
-                        ),
-                    )
-                payload = self._success_payload(
-                    goal=latest,
-                    selected=selected,
-                    results=results,
-                    entity_trace=entity_trace,
-                    observations=observations,
-                    completion_mode="planner_confirmed",
-                )
+                assessment = goal_completion.assess(ledger, executed)
+                if assessment.complete and assessment.has_ledger:
+                    return finished(assessment, "planner_confirmed")
                 LOGGER.info(
-                    "Hands goal latency | completion=planner_confirmed | steps=%s | total_ms=%.1f",
-                    len(results),
-                    (time.perf_counter() - total_started) * 1000,
+                    "Hands completion claim checked | accepted=False | ledger=%s | "
+                    "unsatisfied_parts=%s | unaddressed_targets=%s | "
+                    "already_rejected=%s",
+                    assessment.has_ledger,
+                    len(assessment.unsatisfied_parts),
+                    len(assessment.unaddressed_targets),
+                    completion_rejected,
                 )
-                return payload
+                if not completion_rejected:
+                    completion_rejected = True
+                    observations.append(assessment.observation(step_number))
+                    continue
+                # Any unresolved requirement - or no requirement set at all -
+                # prevents success, however often completion is claimed.
+                if not assessment.has_ledger:
+                    return stopped(
+                        "unverified",
+                        "the requested parts of the goal could not be established, "
+                        "so completion could not be independently verified",
+                    )
+                return stopped(
+                    "incomplete",
+                    "Not every requested part was verified: "
+                    + "; ".join(
+                        (
+                            *assessment.unsatisfied_parts,
+                            *assessment.unaddressed_targets,
+                        )
+                    ),
+                )
 
             action = decision.action
             if action is None:
@@ -710,7 +699,7 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "route_groups": list(selected),
                 }
                 if results:
-                    payload.update(self._step_report(executed, targets, latest))
+                    payload.update(self._step_report(executed, ledger, latest))
                 return payload
             except EntityResolutionError as exc:
                 # Ambiguous or conflicting target: ask, never guess.
@@ -725,8 +714,40 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "route_groups": list(selected),
                 }
                 if results:
-                    payload.update(self._step_report(executed, targets, latest))
+                    payload.update(self._step_report(executed, ledger, latest))
                 return payload
+            except HandsOrchestrationError as exc:
+                # A planner action the governance layer refused (e.g. typed text or
+                # a verification value the user never said). Nothing ran for it.
+                refused_actions += 1
+                LOGGER.info(
+                    "Hands planned action refused by grounding | operation=%s | "
+                    "count=%s",
+                    action.operation,
+                    refused_actions,
+                )
+                if refused_actions >= 2 or not results:
+                    if not results:
+                        raise
+                    # Work already done must be reported truthfully, not lost
+                    # behind an exception.
+                    return stopped(
+                        "failed",
+                        f"a later step was refused ({exc}); it was not executed",
+                        failed_operation=action.operation,
+                    )
+                observations.append(
+                    {
+                        "step": step_number,
+                        "operation": action.operation,
+                        "status": "invalid",
+                        "ok": False,
+                        "verified": False,
+                        "reason": str(exc),
+                        "data": {},
+                    }
+                )
+                continue
             action_fingerprint = self._action_fingerprint(
                 normalized.operation, normalized.parameters
             )
@@ -770,12 +791,12 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             entity_trace.extend(normalized.entity_trace)
             LOGGER.info(
                 "Hands planned action | step=%s | operation=%s | parameter_keys=%s | "
-                "entity_refs=%s | completes_goal=%s",
+                "entity_refs=%s | ledger_requirements=%s",
                 step_number,
                 normalized.operation,
                 ",".join(sorted(normalized.parameters)),
                 len(normalized.entity_trace),
-                decision.completes_goal,
+                len(ledger or ()),
             )
 
             execute_started = time.perf_counter()
@@ -788,8 +809,17 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             )
             execute_ms = (time.perf_counter() - execute_started) * 1000
             results.append(result)
+            # Only an executor that reports no explicit verification needs its
+            # side-effect profile (validation-only prepare) to classify a read.
+            read_only = (
+                "verification_passed" not in result.data
+                and result.ok
+                and await asyncio.to_thread(self._read_only, session_id, normalized)
+            )
             executed.append(
-                goal_completion.ExecutedStep(normalized, result, action.evidence)
+                goal_completion.ExecutedStep(
+                    normalized, result, action.evidence, read_only=bool(read_only)
+                )
             )
             attempted[action_fingerprint] = bool(result.ok)
             observation = self._observation(
@@ -811,29 +841,12 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 execute_ms,
             )
 
-            if result.ok and verified:
-                assessment = goal_completion.assess(latest, executed, targets)
-                if self._planner_free_completion(
-                    latest,
-                    executed[-1],
-                    decision=decision,
-                    assessment=assessment,
-                ):
-                    payload = self._success_payload(
-                        goal=latest,
-                        selected=selected,
-                        results=results,
-                        entity_trace=entity_trace,
-                        observations=observations,
-                        completion_mode="deterministic_verified_terminal",
-                    )
-                    LOGGER.info(
-                        "Hands goal latency | completion=deterministic_verified_terminal | "
-                        "steps=%s | total_ms=%.1f",
-                        len(results),
-                        (time.perf_counter() - total_started) * 1000,
-                    )
-                    return payload
+            if result.ok:
+                assessment = goal_completion.assess(ledger, executed)
+                if self._planner_free_completion(latest, executed[-1], assessment):
+                    # Every requirement is matched by an executed effect: no
+                    # further inference (verified -> success, else unverified).
+                    return finished(assessment, "deterministic_verified_terminal")
 
             if normalized.operation == "execute_windows_plan":
                 if verified:
@@ -880,29 +893,85 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             f"Hands exceeded the bounded {_VOICE_MAX_ACTIONS}-action goal loop",
         )
 
-    def _planner_free_completion(self, goal, step, *, decision, assessment) -> bool:
-        return goal_completion.deterministic_terminal(
-            goal,
-            step,
-            planner_completes_goal=bool(getattr(decision, "completes_goal", False)),
-            assessment=assessment,
-        )
+    def _planner_free_completion(self, goal, step, assessment) -> bool:
+        return assessment.has_ledger and assessment.complete
+
+    def _read_only(self, session_id: str, normalized) -> bool:
+        """The governed executor's own side-effect profile (no execution)."""
+
+        from jarvis.voice.hands_scheduler import is_read_only
+
+        profile_for = getattr(self._runtime, "side_effect_profile", None)
+        if profile_for is None:
+            return False
+        try:
+            profile = profile_for(
+                session_id=session_id,
+                operation=normalized.operation,
+                parameters=normalized.parameters,
+            )
+        except Exception:  # noqa: BLE001 - unknown means "not read-only"
+            return False
+        return profile is not None and is_read_only(profile)
 
     @staticmethod
-    def _step_report(executed, targets, goal) -> dict[str, object]:
-        assessment = goal_completion.assess(goal, executed, targets)
+    def _accept_ledger(current, raw, *, latest, candidates, resolver):
+        """Validate a planner ledger. A valid one replaces a transcript-derived
+        ledger only if it is at least as complete (the cross-check already
+        guarantees agreement with every deterministic part)."""
+
+        try:
+            ledger = goal_completion.build_ledger(
+                latest,
+                list(raw),
+                candidate_operations={item.operation for item in candidates},
+                resolver=resolver,
+            )
+        except goal_completion.LedgerError as exc:
+            LOGGER.info("Hands requirement ledger rejected | code=%s", exc.code)
+            return current, exc.code
+        if current and (
+            len(current) > len(ledger)
+            # A deterministic transcript ledger is never traded for a planner one
+            # of the same size (which could, e.g., relax the spoken order).
+            or (
+                len(current) == len(ledger)
+                and all(item.source == "transcript" for item in current)
+            )
+        ):
+            return current, None
+        LOGGER.info(
+            "Hands requirement ledger accepted | requirements=%s | summary=%s",
+            len(ledger),
+            goal_completion.ledger_summary(ledger),
+        )
+        return ledger, None
+
+    @staticmethod
+    def _step_report(executed, ledger, goal) -> dict[str, object]:
+        assessment = goal_completion.assess(ledger, executed)
         return {
             "step_outcomes": [
                 {
-                    "operation": action.operation,
-                    "status": result.status.value,
-                    "verified": bool(result.data.get("verification_passed", result.ok)),
+                    "operation": step.action.operation,
+                    "status": step.result.status.value,
+                    # Same effect level as the ledger: only an executor's own
+                    # verification (or a read-only step) counts as verified.
+                    "verified": bool(
+                        step.result.ok
+                        and (
+                            step.result.data.get("verification_passed") is True
+                            or (
+                                "verification_passed" not in step.result.data
+                                and step.read_only
+                            )
+                        )
+                    ),
                 }
-                for action, result, _evidence in (
-                    (step.action, step.result, step.evidence) for step in executed
-                )
+                for step in executed
             ],
             "unsatisfied_parts": list(assessment.unsatisfied_parts),
+            "unverified_parts": list(assessment.unverified_parts),
             "unaddressed_targets": list(assessment.unaddressed_targets),
             "execution_outcome": "partial"
             if any(step.result.ok for step in executed)

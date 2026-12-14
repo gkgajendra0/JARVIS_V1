@@ -58,11 +58,51 @@ class Catalog:
 APPS = ("Calculator", "Notepad", "Paint")
 
 
-def act(operation, parameters, evidence, *, completes_goal=False):
+def act(operation, parameters, evidence, *, requirements=()):
     return PlannerTurn(
         action=PlannedAction(operation, parameters, evidence),
-        completes_goal=completes_goal,
+        requirements=tuple(requirements),
     )
+
+
+class UIExecutor(RecordingExecutor):
+    """Returns step records shaped like the real structured executor: one record
+    per executed step, verify_value checked against what was typed."""
+
+    def __init__(self, operations, **kwargs):
+        super().__init__(operations, **kwargs)
+        self.value = ""
+
+    def execute(self, prepared):
+        from jarvis.capabilities.models import CapabilityResult
+
+        result = super().execute(prepared)
+        if prepared.request.operation != "execute_windows_plan" or not result.ok:
+            return result
+        records = []
+        for index, step in enumerate(prepared.request.parameters["plan"], start=1):
+            record = {
+                "index": index,
+                "action": step["action"],
+                "payload": {"exit_code": 0},
+            }
+            if step["action"] == "send_text":
+                self.value += step["text"]
+            if step["action"] == "verify_value":
+                record["verified"] = step["expected"] in self.value
+            records.append(record)
+        checks = [r for r in records if r["action"] == "verify_value"]
+        return CapabilityResult(
+            status=result.status,
+            capability_key=result.capability_key,
+            operation=result.operation,
+            data={
+                "steps": records,
+                "verification_passed": bool(checks)
+                and all(r["verified"] for r in checks),
+            },
+            provenance=result.provenance,
+        )
 
 
 def voice(executor, planner):
@@ -86,7 +126,6 @@ async def test_one_close_never_completes_close_a_and_b():
                 "close_app",
                 {"app": "Calculator"},
                 "Close Calculator",
-                completes_goal=True,
             ),
             act("close_app", {"app": "Notepad"}, "Notepad"),
             PlannerTurn(goal_complete=True),
@@ -158,7 +197,13 @@ async def test_planner_declared_single_action_completes_minimize_without_replann
                 "minimize_window",
                 {"app": "Notepad"},
                 "Minimize the Notepad window",
-                completes_goal=True,
+                requirements=[
+                    {
+                        "span": "Minimize the Notepad window",
+                        "operation": "minimize_window",
+                        "target": "Notepad",
+                    }
+                ],
             )
         ],
     )
@@ -173,17 +218,34 @@ async def test_planner_declared_single_action_completes_minimize_without_replann
 @pytest.mark.asyncio
 async def test_single_clause_goal_is_not_completed_by_a_first_preparatory_step():
     # "Type hello in Notepad": opening Notepad is verified but is not the goal.
-    executor = RecordingExecutor(("open_app", "execute_windows_plan"))
+    executor = UIExecutor(("open_app", "execute_windows_plan"))
     planner = ScriptedPlanner(
         ("app_ui",),
         [
-            act("open_app", {"app": "Notepad"}, "Notepad"),
+            act(
+                "open_app",
+                {"app": "Notepad"},
+                "Notepad",
+                requirements=[
+                    {
+                        "span": "Type hello in Notepad",
+                        "operation": "execute_windows_plan",
+                        "target": "Notepad",
+                        "text": "hello",
+                    }
+                ],
+            ),
             act(
                 "execute_windows_plan",
-                {"app": "Notepad", "plan": [{"action": "send_text", "text": "hello"}]},
+                {
+                    "app": "Notepad",
+                    "plan": [
+                        {"action": "send_text", "text": "hello"},
+                        {"action": "verify_value", "expected": "hello"},
+                    ],
+                },
                 "Type hello in Notepad",
             ),
-            PlannerTurn(goal_complete=True),
         ],
     )
     result = await voice(executor, planner).execute_goal(
@@ -193,7 +255,9 @@ async def test_single_clause_goal_is_not_completed_by_a_first_preparatory_step()
         "open_app",
         "execute_windows_plan",
     ]
-    assert result["completion_mode"] == "planner_confirmed"
+    # Proven by the verified literal: no completion inference needed.
+    assert result["ok"] is True
+    assert result["completion_mode"] == "deterministic_verified_terminal"
 
 
 # ------------------------------------------------------- partial / failure reporting
@@ -255,7 +319,13 @@ def test_key_chords_are_parsed_blocked_and_grounded_generically():
 
 @pytest.mark.asyncio
 async def test_fabricated_selector_is_refused_until_observed():
-    executor = RecordingExecutor(("execute_windows_plan",))
+    ledger = [
+        {
+            "span": "Add a new tab in Notepad",
+            "operation": "execute_windows_plan",
+            "target": "Notepad",
+        }
+    ]
     planner = ScriptedPlanner(
         ("app_ui",),
         [
@@ -266,6 +336,7 @@ async def test_fabricated_selector_is_refused_until_observed():
                     "plan": [{"action": "invoke", "selector": "btn-new-tab-7"}],
                 },
                 "Add a new tab in Notepad",
+                requirements=ledger,
             ),
             act(
                 "execute_windows_plan",
@@ -280,11 +351,10 @@ async def test_fabricated_selector_is_refused_until_observed():
                 },
                 "Add a new tab in Notepad",
             ),
-            PlannerTurn(goal_complete=True),
         ],
     )
 
-    class Observing(RecordingExecutor):
+    class Observing(UIExecutor):
         def execute(self, prepared):
             result = super().execute(prepared)
             plan = prepared.request.parameters.get("plan", [])
@@ -292,6 +362,7 @@ async def test_fabricated_selector_is_refused_until_observed():
                 data = dict(result.data)
                 data["steps"] = [
                     {
+                        "index": 1,
                         "action": "inspect",
                         "payload": {
                             "tree": [{"id": "btn-new-tab-7", "name": "Add New Tab"}]
@@ -314,8 +385,10 @@ async def test_fabricated_selector_is_refused_until_observed():
     # The unobserved selector never reached execution; after inspection it did.
     plans = [call.parameters["plan"][0]["action"] for call in observing.calls]
     assert plans == ["inspect", "invoke"]
-    assert result["ok"] is True
-    assert executor.calls == []
+    # The click happened, but nothing independently confirmed a new tab: the
+    # truthful outcome is "performed, unconfirmed", never success.
+    assert result["ok"] is False and result["status"] == "unverified"
+    assert result["unverified_parts"] == ["Add a new tab in Notepad"]
 
 
 @pytest.mark.asyncio
@@ -373,7 +446,7 @@ def test_executor_plan_normalization_accepts_press_keys_and_blocks_save():
         _normalize_plan([{"action": "press_keys", "keys": "ctrl+s"}])
 
 
-def test_planner_schema_offers_press_keys_and_completes_goal():
+def test_planner_schema_offers_press_keys_and_the_requirement_ledger():
     model = build_action_response_model(("execute_windows_plan",))
     parsed = model.model_validate(
         {
@@ -387,11 +460,17 @@ def test_planner_schema_offers_press_keys_and_completes_goal():
                     "evidence": "select all",
                 }
             ],
-            "completes_goal": True,
+            "goal_requirements": [
+                {
+                    "span": "select all",
+                    "operation": "execute_windows_plan",
+                    "keys": "ctrl+a",
+                }
+            ],
         }
     )
     turn = materialize_planner_response(parsed)
-    assert turn.completes_goal is True
+    assert turn.requirements[0]["keys"] == "ctrl+a"
     assert turn.action.parameters["plan"][0]["action"] == "press_keys"
 
 
@@ -564,10 +643,12 @@ def test_qualification_applies_canonical_and_production_grounding():
     outcome, detail = qual.production_normalization(helper, cases["g11"], save)
     assert outcome == "refused" and "blocked" in detail
     assert qual.matches(cases["g11"], save, outcome)
-    # g27: the first close of two targets must not claim to complete the goal.
+    # g27: a ledger that merges two targets into one part is not accepted.
     first = PlannerTurn(
         action=PlannedAction("close_app", {"app": "Calculator"}, "Close Calculator"),
-        completes_goal=True,
+        requirements=(
+            {"span": "Close Calculator and Notepad", "operation": "close_app"},
+        ),
     )
     assert not qual.matches(cases["g27"], first, "accepted")
 
@@ -696,10 +777,29 @@ async def test_app_named_in_result_data_is_not_an_action_on_that_app():
 
 @pytest.mark.asyncio
 async def test_repeated_completion_claims_never_override_unresolved_requirements():
-    executor = RecordingExecutor(("open_app", "execute_windows_plan"))
+    executor = UIExecutor(("open_app", "execute_windows_plan"))
     planner = ScriptedPlanner(
         ("app_ui",),
-        [act("open_app", {"app": "Notepad"}, "Open Notepad"), *_claims(3)],
+        [
+            act(
+                "open_app",
+                {"app": "Notepad"},
+                "Open Notepad",
+                requirements=[
+                    {
+                        "span": "Open Notepad",
+                        "operation": "open_app",
+                        "target": "Notepad",
+                    },
+                    {
+                        "span": "type hello world",
+                        "operation": "execute_windows_plan",
+                        "text": "hello world",
+                    },
+                ],
+            ),
+            *_claims(3),
+        ],
     )
     result = await voice(executor, planner).execute_goal(
         session_id="s", goal="Open Notepad and then type hello world."
@@ -713,6 +813,19 @@ async def test_repeated_completion_claims_never_override_unresolved_requirements
         if item.get("operation") == "completion_check"
     ]
     assert len(rejections) == 1  # rejected once, then reported, never success
+
+
+@pytest.mark.asyncio
+async def test_without_a_requirement_ledger_success_is_never_reported():
+    executor = UIExecutor(("open_app", "execute_windows_plan"))
+    planner = ScriptedPlanner(
+        ("app_ui",),
+        [act("open_app", {"app": "Notepad"}, "Open Notepad"), *_claims(2)],
+    )
+    result = await voice(executor, planner).execute_goal(
+        session_id="s", goal="Open Notepad and then type hello world."
+    )
+    assert result["ok"] is False and result["status"] == "unverified"
 
 
 @pytest.mark.asyncio
@@ -736,41 +849,64 @@ async def test_correct_compound_execution_completes_without_extra_inference():
 
 
 @pytest.mark.asyncio
-async def test_semantic_compound_completes_when_every_part_is_evidenced():
-    executor = RecordingExecutor(("open_app", "execute_windows_plan"))
+async def test_semantic_compound_completes_when_every_part_is_proven():
+    executor = UIExecutor(("open_app", "execute_windows_plan"))
     planner = ScriptedPlanner(
         ("app_ui",),
         [
-            act("open_app", {"app": "Notepad"}, "Open Notepad"),
+            act(
+                "open_app",
+                {"app": "Notepad"},
+                "Open Notepad",
+                requirements=[
+                    {
+                        "span": "Open Notepad",
+                        "operation": "open_app",
+                        "target": "Notepad",
+                    },
+                    {
+                        "span": "type hello world",
+                        "operation": "execute_windows_plan",
+                        "text": "hello world",
+                    },
+                ],
+            ),
             act(
                 "execute_windows_plan",
                 {
                     "app": "Notepad",
-                    "plan": [{"action": "send_text", "text": "hello world"}],
+                    "plan": [
+                        {"action": "send_text", "text": "hello world"},
+                        {"action": "verify_value", "expected": "hello world"},
+                    ],
                 },
                 "type hello world",
             ),
-            PlannerTurn(goal_complete=True),
         ],
     )
     result = await voice(executor, planner).execute_goal(
         session_id="s", goal="Open Notepad and then type hello world."
     )
     assert result["ok"] is True
-    assert result["completion_mode"] == "planner_confirmed"
+    assert result["completion_mode"] == "deterministic_verified_terminal"
+    assert len(planner.observation_history) == 2  # no completion inference
 
 
 def test_requirements_derive_coordination_references_and_semantic_parts():
     from jarvis.voice import goal_completion
 
-    reqs = goal_completion.requirements("Close Calculator and Notepad.")
-    assert [(r.operation, r.parameters) for r in reqs] == [
-        ("close_app", {"app": "calculator"}),
-        ("close_app", {"app": "notepad"}),
+    reqs = goal_completion.transcript_ledger("Close Calculator and Notepad.")
+    assert [(r.operation, r.target) for r in reqs] == [
+        ("close_app", "calculator"),
+        ("close_app", "notepad"),
     ]
-    hinglish = goal_completion.requirements("Calculator aur Notepad band karo.")
+    hinglish = goal_completion.transcript_ledger("Calculator aur Notepad band karo.")
     assert [r.operation for r in hinglish] == ["close_app", "close_app"]
-    mute = goal_completion.requirements("Set volume to 30 and mute it.")
+    mute = goal_completion.transcript_ledger("Set volume to 30 and mute it.")
     assert [r.operation for r in mute] == ["set_master_volume", "mute_master_volume"]
-    typed = goal_completion.requirements("Open Notepad and then type hello world.")
-    assert [r.exact for r in typed] == [True, False]
+    assert dict(mute[0].parameters) == {"percent": 30.0}
+    # A part the grammar cannot derive means no deterministic ledger at all.
+    assert (
+        goal_completion.transcript_ledger("Open Notepad and then type hello world.")
+        is None
+    )
