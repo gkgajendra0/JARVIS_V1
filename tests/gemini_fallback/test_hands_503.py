@@ -70,7 +70,42 @@ def test_hands_paid_503_stops_without_retry_or_replay(tmp_path, monkeypatch):
     ]
 
 
-def test_recorded_hands_502_does_not_admit_direct_paid_call(tmp_path, monkeypatch):
+def test_hands_502_admits_one_paid_attempt_without_free_cooldown(tmp_path, monkeypatch):
+    # 13 Dec 2026 policy (docs/PAID_HANDS_LAB_2026-12-13.md): any free 5xx for
+    # Hands is a one-shot paid trigger like 503. Previously a 502 was retried on
+    # free and, after two, put free into a non-quota cooldown in which Hands had
+    # no usable target at all.
+    runtime, env = shared(
+        tmp_path,
+        monkeypatch,
+        {"free-private-canary": [APIError(502, {})]},
+    )
+    client = client_for(runtime)
+    result = asyncio.run(
+        client.parse(
+            system_prompt="answer",
+            input_payload={},
+            response_model=Answer,
+            scope_id="hands-test",
+            operation_id="once",
+        )
+    )
+    assert result.answer == "ok"
+    assert [key for key, _, _ in env[3]] == [
+        "free-private-canary",
+        "paid-private-canary",
+    ]
+    request_id = (
+        "inference:" + hashlib.sha256(b"hands|hands-test|once|hands").hexdigest()
+    )
+    saved = runtime.store.find_scoped_decision_by_request(request_id)
+    attempts = runtime.store.list_scoped_attempts(saved.decision.decision_id)
+    assert attempts[0].failure_class == "hands_free_service_unavailable"
+    free = client.router.target_registry.all()[0]
+    assert runtime.store.get_health(free.target_id) is None
+
+
+def test_recorded_hands_400_does_not_admit_direct_paid_call(tmp_path, monkeypatch):
     from jarvis.model_routing.budget import PaidBudgetDenied
     from jarvis.model_routing.invoker import ScopedModelInvocationContext
     from jarvis.model_routing.pricing import PaidExposure
@@ -78,9 +113,7 @@ def test_recorded_hands_502_does_not_admit_direct_paid_call(tmp_path, monkeypatc
     runtime, env = shared(
         tmp_path,
         monkeypatch,
-        {
-            "free-private-canary": [APIError(502, {}), APIError(502, {})],
-        },
+        {"free-private-canary": [APIError(400, {})]},
     )
     client = client_for(runtime)
     with pytest.raises(RoutedInferenceFailure):
@@ -98,7 +131,7 @@ def test_recorded_hands_502_does_not_admit_direct_paid_call(tmp_path, monkeypatc
     )
     saved = runtime.store.find_scoped_decision_by_request(request_id)
     attempts = runtime.store.list_scoped_attempts(saved.decision.decision_id)
-    assert attempts[-1].failure_class == "service_unavailable"
+    assert attempts[-1].failure_class == "request_rejected"
     attempt_id = f"{saved.decision.decision_id}:{len(attempts) + 1}"
     context = ScopedModelInvocationContext(
         "hands",
@@ -124,7 +157,7 @@ def test_recorded_hands_502_does_not_admit_direct_paid_call(tmp_path, monkeypatc
                 ),
             )
         )
-    assert [key for key, _, _ in env[3]] == ["free-private-canary"] * 2
+    assert [key for key, _, _ in env[3]] == ["free-private-canary"]
 
 
 def test_hands_503_with_fallback_disabled_keeps_free_retry(tmp_path, monkeypatch):

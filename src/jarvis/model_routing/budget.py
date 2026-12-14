@@ -16,6 +16,29 @@ from jarvis.model_routing.pricing import (
 from jarvis.model_routing.store import ModelRoutingStore
 
 
+def _period_caps(config, now: float):
+    """Optional local-calendar spending periods (day/month) on top of the ceiling.
+
+    Usage in a period is settled cost, or the full reservation while a paid
+    request is still outstanding (conservative: never under-counts in flight).
+    """
+
+    from datetime import UTC, datetime
+
+    # Aware conversion: a naive fromtimestamp(...).astimezone() probes one day
+    # earlier and raises OSError on Windows for small timestamps (test clocks).
+    local = datetime.fromtimestamp(now, tz=UTC).astimezone()
+    day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    caps = []
+    if getattr(config, "daily_cap_inr_minor", None) is not None:
+        caps.append((config.daily_cap_inr_minor, day.timestamp(), "daily"))
+    if getattr(config, "monthly_cap_inr_minor", None) is not None:
+        caps.append(
+            (config.monthly_cap_inr_minor, day.replace(day=1).timestamp(), "monthly")
+        )
+    return caps
+
+
 class PaidBudgetDenied(RuntimeError):
     pass
 
@@ -301,6 +324,16 @@ class PaidBudgetGovernor:
             ).fetchone()[0]
             if budget["spent_minor"] + pending + amount > budget["ceiling_minor"]:
                 raise PaidBudgetDenied("Paid fallback internal ceiling exhausted")
+            for cap, since, label in _period_caps(self.config, now):
+                used = connection.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN state='settled' THEN accounted_minor "
+                    "WHEN state='cancelled' THEN accounted_minor "
+                    "ELSE MAX(reserved_minor,accounted_minor) END),0) "
+                    "FROM paid_fallback_reservations WHERE budget_id=? AND reserved_at>=?",
+                    (self.config.budget_id, since),
+                ).fetchone()[0]
+                if used + amount > cap:
+                    raise PaidBudgetDenied(f"Paid fallback {label} cap exhausted")
             rid = "paid-reservation-" + _digest([self.config.budget_id, invocation_id])
             connection.execute(
                 """INSERT INTO paid_fallback_reservations (

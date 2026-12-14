@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -212,6 +214,46 @@ def _status_for_evidence(
     return ResearchStatus.WEB_RESEARCHED, None
 
 
+class ResearchSuperseded(RuntimeError):
+    """The request lost admission before its provider worker sent anything."""
+
+
+class _ProviderDispatchGate:
+    """Single-shot admission at the provider worker's entry.
+
+    The worker thread decides, under one lock, whether the external request is
+    sent. Revocation before that point guarantees nothing is sent; after it,
+    the request is already with the provider and cannot be retracted (the
+    caller may discard the result, and the provider may still bill).
+    """
+
+    def __init__(self, admission: Callable[[], bool]) -> None:
+        self._admission = admission
+        self._lock = threading.Lock()
+        self._state = "queued"
+
+    @property
+    def dispatched(self) -> bool:
+        return self._state == "dispatched"
+
+    def enter(self) -> bool:
+        with self._lock:
+            if self._state != "queued":
+                return False
+            try:
+                admitted = self._admission() is True
+            except Exception:
+                LOGGER.exception("Research admission check failed")
+                admitted = False
+            self._state = "dispatched" if admitted else "revoked"
+            return admitted
+
+    def revoke(self) -> None:
+        with self._lock:
+            if self._state == "queued":
+                self._state = "revoked"
+
+
 class CurrentResearchService:
     """Retrieve live-web evidence while leaving research reasoning to the active brain."""
 
@@ -252,7 +294,15 @@ class CurrentResearchService:
         query: str,
         *,
         mode: ResearchMode = ResearchMode.CURRENT,
+        admission: Callable[[], bool] | None = None,
     ) -> ResearchResult:
+        """Run one provider request.
+
+        ``admission`` is evaluated inside the provider worker, immediately
+        before the external request, so work queued behind a busy executor or
+        scheduled just before supersession never dispatches. A lost admission
+        raises ``ResearchSuperseded``.
+        """
         if not isinstance(query, str):
             raise TypeError("research query must be a string")
         normalized_query = query.strip()
@@ -264,14 +314,32 @@ class CurrentResearchService:
             )
 
         researched_at = utc_now()
+        gate = _ProviderDispatchGate(admission) if admission is not None else None
+
+        def provider_worker() -> ProviderResearchEvidence:
+            if gate is not None and not gate.enter():
+                raise ResearchSuperseded("research request superseded before dispatch")
+            return self._provider.research(normalized_query, mode)
+
         try:
             evidence = await asyncio.wait_for(
-                asyncio.to_thread(self._provider.research, normalized_query, mode),
+                asyncio.to_thread(provider_worker),
                 timeout=self._timeout_seconds,
             )
         except asyncio.CancelledError:
+            if gate is not None:
+                gate.revoke()
+                LOGGER.info(
+                    "Web research cancelled | provider=%s | external_request_sent=%s",
+                    self.provider_name,
+                    gate.dispatched,
+                )
+            raise
+        except ResearchSuperseded:
             raise
         except TimeoutError:
+            if gate is not None:
+                gate.revoke()
             LOGGER.warning(
                 "Web research timed out | provider=%s",
                 self.provider_name,

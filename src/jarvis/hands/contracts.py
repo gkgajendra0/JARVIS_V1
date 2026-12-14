@@ -246,6 +246,18 @@ class WindowsSendText(StrictContract):
     text: str = Field(min_length=1, max_length=500)
 
 
+class WindowsPressKeys(StrictContract):
+    """Keyboard chords, e.g. "ctrl+a delete" or "enter" (named keys + modifiers).
+
+    Only when the user names the keys/command, or live UI evidence shows the
+    accelerator. Text to type belongs to ``send_text``.
+    """
+
+    action: Literal["press_keys"]
+    keys: str = Field(min_length=1, max_length=120)
+    selector: str | None = Field(default=None, max_length=300)
+
+
 class WindowsSetValue(WindowsSelectorAction):
     action: Literal["set_value"]
     text: str = Field(min_length=1, max_length=500)
@@ -271,6 +283,7 @@ WindowsAction = (
     | WindowsClick
     | WindowsInvoke
     | WindowsSendText
+    | WindowsPressKeys
     | WindowsSetValue
     | WindowsWaitFor
     | WindowsWaitUntilRunning
@@ -329,6 +342,7 @@ _OPERATION_PARAMETER_MODELS: dict[str, type[BaseModel]] = {
     "create_pptx": PptxParams,
     "add_pptx_text_slide": PptxParams,
     "execute_browser_plan": BrowserPlanParams,
+    "open_chrome_tab": EmptyParams,
     "list_displays": EmptyParams,
     "get_display_brightness": DisplayReadParams,
     "set_display_brightness": DisplaySetParams,
@@ -379,10 +393,23 @@ class PlannerTurn:
     action: PlannedAction | None = None
     goal_complete: bool = False
     clarification_question: str | None = None
+    # The planner's decomposition of the latest USER goal (requirement ledger).
+    # JARVIS validates it against the transcript and proves each requirement
+    # from executed effects; the planner never decides completion by itself.
+    requirements: tuple[dict[str, Any], ...] = ()
 
 
 class PlannerResponseError(ValueError):
-    pass
+    """The planner's turn violates the response contract.
+
+    ``code`` names the exact rejected condition (content-free, safe to log).
+    """
+
+    failure_kind = "invalid_response"
+
+    def __init__(self, message: str, *, code: str = "invalid_turn") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def build_action_response_model(
@@ -427,9 +454,61 @@ def build_action_response_model(
         action_type = reduce(operator.or_, call_models)
 
     digest = hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:10]
+    requirement_model = create_model(
+        f"HandsRequirement_{digest}",
+        __base__=StrictContract,
+        span=(
+            str,
+            Field(
+                min_length=1,
+                max_length=400,
+                description="verbatim part of the latest USER turn this requirement covers",
+            ),
+        ),
+        operation=(Literal[names], ...),
+        kind=(
+            Literal["change", "read"],
+            Field(default="change", description="change state, or only read/answer"),
+        ),
+        target=(
+            str | None,
+            Field(
+                default=None,
+                max_length=160,
+                description="verbatim target words from the span (app, window, device)",
+            ),
+        ),
+        text=(
+            str | None,
+            Field(
+                default=None,
+                max_length=2000,
+                description="exact literal to enter, verbatim from the span",
+            ),
+        ),
+        keys=(
+            str | None,
+            Field(
+                default=None,
+                max_length=120,
+                description="key chords the user named, e.g. 'ctrl+a delete'",
+            ),
+        ),
+        order_free=(
+            bool,
+            Field(
+                default=False,
+                description="true when this part may happen before the previous part",
+            ),
+        ),
+    )
     return create_model(
         f"HandsPlannerTurn_{digest}",
         __base__=StrictContract,
+        goal_requirements=(
+            list[requirement_model],
+            Field(default_factory=list, max_length=8),
+        ),
         actions=(list[action_type], Field(default_factory=list, max_length=1)),
         goal_complete=(bool, False),
         clarification_question=(
@@ -444,31 +523,46 @@ def materialize_planner_response(response: BaseModel) -> PlannerTurn:
     clarification = getattr(response, "clarification_question", None)
     goal_complete = bool(getattr(response, "goal_complete", False))
     if not isinstance(actions, list):
-        raise PlannerResponseError("planner actions must be a list")
+        raise PlannerResponseError(
+            "planner actions must be a list", code="actions_not_a_list"
+        )
+    requirements = tuple(
+        item.model_dump(exclude_none=True)
+        for item in (getattr(response, "goal_requirements", None) or ())
+        if isinstance(item, BaseModel)
+    )
     if clarification:
         if actions or goal_complete:
             raise PlannerResponseError(
-                "planner clarification cannot be combined with action/completion"
+                "planner clarification cannot be combined with action/completion",
+                code="clarification_with_action_or_completion",
             )
         return PlannerTurn(clarification_question=str(clarification))
     if goal_complete:
         if actions:
             raise PlannerResponseError(
-                "planner completion cannot be combined with another action"
+                "planner completion cannot be combined with another action",
+                code="completion_with_action",
             )
-        return PlannerTurn(goal_complete=True)
+        return PlannerTurn(goal_complete=True, requirements=requirements)
     if len(actions) != 1:
         raise PlannerResponseError(
-            "planner must return exactly one action, completion, or clarification"
+            "planner must return exactly one action, completion, or clarification",
+            code="no_action_completion_or_clarification"
+            if not actions
+            else "multiple_actions",
         )
     action = actions[0]
     parameters_model = getattr(action, "parameters", None)
     if not isinstance(parameters_model, BaseModel):
-        raise PlannerResponseError("planner action parameters were not typed")
+        raise PlannerResponseError(
+            "planner action parameters were not typed", code="untyped_parameters"
+        )
     return PlannerTurn(
         action=PlannedAction(
             operation=str(action.operation),
             parameters=parameters_model.model_dump(exclude_none=True),
             evidence=str(action.evidence),
-        )
+        ),
+        requirements=requirements,
     )
