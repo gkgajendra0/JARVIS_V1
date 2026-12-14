@@ -195,7 +195,10 @@ def test_stalled_free_attempt_is_bounded_and_paid_answers(tmp_path, monkeypatch)
     assert keys(env) == ["free-private-canary", "paid-private-canary"]
     free = client.router.target_registry.all()[0]
     # A timeout is not quota pressure: no persistent free cooldown.
-    assert runtime.store.get_health(free.target_id) is None
+    # One bounded free failure only marks free degraded (15 Dec): it is still
+    # tried first next time; a second consecutive failure starts a cooldown.
+    health = runtime.store.get_health(free.target_id)
+    assert health.state.value == "degraded" and health.cooldown_until_epoch is None
 
 
 def test_free_attempt_is_not_bounded_without_a_pending_paid_target(

@@ -464,7 +464,11 @@ def test_planner_schema_offers_press_keys_and_the_requirement_ledger():
                 {
                     "span": "select all",
                     "operation": "execute_windows_plan",
+                    "kind": "change",
+                    "target": None,
+                    "text": None,
                     "keys": "ctrl+a",
+                    "order_free": False,
                 }
             ],
         }
@@ -488,9 +492,23 @@ def test_response_contract_errors_name_the_rejected_condition():
             "goal_complete": True,
         }
     )
+    # 15 Dec (g07): "this action completes the goal" is not a contract violation.
+    # The claim is dropped (completion is proven from verified effects only) and
+    # the action is executed and validated normally.
+    turn = materialize_planner_response(both)
+    assert turn.goal_complete is False
+    assert turn.action.operation == "open_app"
+    clarify_and_act = model.model_validate(
+        {
+            "actions": [
+                {"operation": "open_app", "parameters": {"app": "X"}, "evidence": "x"}
+            ],
+            "clarification_question": "Which one?",
+        }
+    )
     with pytest.raises(PlannerResponseError) as caught:
-        materialize_planner_response(both)
-    assert caught.value.code == "completion_with_action"
+        materialize_planner_response(clarify_and_act)
+    assert caught.value.code == "clarification_with_action_or_completion"
 
 
 # ---------------------------------------------------------------- entity grounding

@@ -537,3 +537,59 @@ def test_free_in_non_quota_cooldown_does_not_leave_hands_without_a_target(
     )
     assert parse(client, "first").answer == "ok"
     assert keys(env) == ["paid-private-canary"]
+
+
+# ---------------------------------------------- 15 Dec: early stop, targeting
+
+
+def _routing(blocked_reason=None, credential_blocked=False):
+    from types import SimpleNamespace as NS
+
+    return NS(
+        paid_budget=NS(status=lambda: NS(blocked_reason=blocked_reason)),
+        store=NS(credential_blocked=lambda ref: credential_blocked),
+    )
+
+
+def test_qualification_stops_when_planning_is_globally_blocked():
+    import paid_hands_qualification as q
+
+    ok = {"attempts": [{"slot": "paid", "failure": None}]}
+    denied = {
+        "attempts": [
+            {"slot": "free", "failure": "hands_free_service_unavailable"},
+            {"slot": "paid", "failure": "paid_admission_denied"},
+        ]
+    }
+    assert q.planning_block(_routing(), [ok, ok]) is None
+    assert "unknown_usage" in q.planning_block(_routing("unknown_usage"), [ok])
+    assert "credential" in q.planning_block(_routing(credential_blocked=True), [ok])
+    # Exhausted caps etc.: three cases in a row with no answer and paid denied.
+    assert q.planning_block(_routing(), [ok, denied, denied]) is None
+    assert q.planning_block(_routing(), [denied, denied, denied]) is not None
+
+
+def test_targeted_qualification_selects_only_the_named_cases():
+    import json
+
+    import paid_hands_qualification as q
+
+    cases = json.loads(q.CASES_PATH.read_text(encoding="utf-8"))
+    picked = q.select_cases(cases, "g07,g08,g09")
+    assert [c["id"] for c in picked] == ["g07", "g08", "g09"]
+    assert q.select_cases(cases, "") == cases
+    with pytest.raises(SystemExit):
+        q.select_cases(cases, "g07,nope")
+
+
+def test_launcher_targeted_run_never_starts_voice_and_blocked_exit_stops():
+    from pathlib import Path
+
+    text = (
+        Path(__file__).resolve().parents[1]
+        / "tools"
+        / "windows"
+        / "Start-JarvisPracticalAcceptance.ps1"
+    ).read_text(encoding="utf-8")
+    assert '"--paid-hands-cases", $PaidHandsCases); $SkipVoice = $true' in text
+    assert "$LASTEXITCODE -eq 4" in text

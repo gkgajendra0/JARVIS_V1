@@ -179,6 +179,46 @@ class ParseLog(logging.Handler):
             self.records.append(dict(self.pattern.findall(message)))
 
 
+class ProviderErrorLog(logging.Handler):
+    """Sanitized received-HTTP provider errors (status, provider status, schema)."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.records: list[dict[str, Any]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        detail = getattr(record, "provider_error", None)
+        if isinstance(detail, dict):
+            self.records.append(dict(detail))
+
+
+# Consecutive cases whose paid admission was denied with no provider answer at
+# all before the run is treated as globally blocked (covers exhausted caps).
+DENIED_STREAK_LIMIT = 3
+
+
+def planning_block(routing, rows: list[dict[str, Any]]) -> str | None:
+    """Why planning can no longer proceed for ANY case, or None."""
+
+    status = routing.paid_budget.status()
+    if status.blocked_reason is not None:
+        return f"paid budget blocked ({status.blocked_reason})"
+    if routing.store.credential_blocked("JARVIS_GEMINI_PAID_API_KEY"):
+        return "paid credential blocked"
+    recent = rows[-DENIED_STREAK_LIMIT:]
+    if len(recent) == DENIED_STREAK_LIMIT and all(
+        r.get("attempts")
+        and all(a.get("failure") for a in r["attempts"])
+        and any(a.get("failure") == "paid_admission_denied" for a in r["attempts"])
+        for r in recent
+    ):
+        return (
+            f"{DENIED_STREAK_LIMIT} consecutive cases had no provider answer and "
+            "paid admission denied"
+        )
+    return None
+
+
 def _attempts_since(store, seen: set[str]) -> list[dict[str, Any]]:
     out = []
     with store.work_store.extension_transaction() as connection:
@@ -231,7 +271,11 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
     parse_log = ParseLog()
     logging.getLogger("jarvis.hands.provider_adapters").addHandler(parse_log)
     logging.getLogger("jarvis.hands.provider_adapters").setLevel(logging.INFO)
+    error_log = ProviderErrorLog()
+    logging.getLogger("jarvis.model_routing.invoker").addHandler(error_log)
+    logging.getLogger("jarvis.model_routing.invoker").setLevel(logging.INFO)
     rows: list[dict[str, Any]] = []
+    stopped: str | None = None
     seen: set[str] = set()
     warmed = False
     try:
@@ -245,6 +289,7 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
             lease = LeaseAwareHandsPlanner(planner, lambda: True)
             row: dict[str, Any] = {"id": case["id"], "category": case["category"]}
             logs_before = len(parse_log.records)
+            errors_before = len(error_log.records)
             recent = tuple(case.get("recent", ()))
             started = time.perf_counter()
             try:
@@ -283,6 +328,11 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                 )
                 row["route_ms"] = round((time.perf_counter() - started) * 1000)
                 candidates = helper._candidate_operations(selected, groups)
+                from jarvis.hands.contracts import build_action_response_model
+
+                row["schema"] = build_action_response_model(
+                    tuple(item.operation for item in candidates)
+                ).__name__
                 mid = time.perf_counter()
                 decision = await lease.next_action(
                     goal=case["utterance"],
@@ -343,6 +393,7 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                 }
                 for r in parse_log.records[logs_before:]
             ]
+            row["provider_errors"] = error_log.records[errors_before:]
             rows.append(row)
             slots = "+".join(
                 a["slot"] + (f"({a['failure']})" if a["failure"] else "")
@@ -354,13 +405,44 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                 f"route={row.get('route_ms', '-')} plan={row.get('plan_ms', '-')} ms via {slots or '-'}",
                 flush=True,
             )
+            for detail in row["provider_errors"]:
+                print(
+                    f"    provider {detail.get('slot')} HTTP {detail.get('http_status')} "
+                    f"{detail.get('provider_status', '-')} schema={detail.get('schema')}: "
+                    f"{detail.get('message', '-')}",
+                    flush=True,
+                )
+            stopped = planning_block(routing, rows)
+            if stopped is not None:
+                print(
+                    f"PLANNING GLOBALLY BLOCKED after {case['id']}: {stopped}. "
+                    f"Stopping; {len(cases) - index} case(s) not run, voice not started.",
+                    flush=True,
+                )
+                for remaining in cases[index:]:
+                    rows.append(
+                        {
+                            "id": remaining["id"],
+                            "category": remaining["category"],
+                            "decision": "not_run",
+                            "error": "not_run_planning_blocked",
+                            "correct": False,
+                            "within_deadlines": False,
+                            "total_ms": 0,
+                            "attempts": [],
+                            "provider_calls": [],
+                            "provider_errors": [],
+                        }
+                    )
+                break
             if index < len(cases):
                 await asyncio.sleep(interval)
     finally:
+        logging.getLogger("jarvis.model_routing.invoker").removeHandler(error_log)
         logging.getLogger("jarvis.hands.provider_adapters").removeHandler(parse_log)
         runtime.close()
         await routing.aclose()
-    return {"rows": rows, "warmed": warmed}
+    return {"rows": rows, "warmed": warmed, "stopped": stopped}
 
 
 def free_quota_hold(rows: list[dict]) -> dict[str, Any]:
@@ -419,6 +501,11 @@ def summarize(rows: list[dict], ledger: dict) -> dict[str, Any]:
             "false": sum(1 for c in new_conn if c["new_connection"] == "False"),
         },
         "free_daily_quota": free_quota_hold(rows),
+        "provider_http_errors": Counter(
+            f"{d.get('slot')}:{d.get('http_status')}:{d.get('provider_status', '-')}"
+            for r in rows
+            for d in r.get("provider_errors", [])
+        ),
         "paid_live_available": ledger.get("status", {}).get("live_paid_available"),
         "paid_live_reason": ledger.get("status", {}).get("live_paid_reason"),
     }
@@ -458,6 +545,15 @@ def report(summary: dict, rows: list[dict], ledger: dict, lab: dict) -> str:
             f"{r.get('plan_ms', '-')} | {r['total_ms']} | "
             f"{'ok' if r['within_deadlines'] else 'MISSED'} | {path or '-'} | {conns or '-'} |"
         )
+    errors = [(r["id"], d) for r in rows for d in r.get("provider_errors", [])]
+    if errors:
+        lines += ["", "## Provider HTTP errors (sanitized)", ""]
+        lines += [
+            f"- {case}: {d.get('slot')} HTTP {d.get('http_status')} "
+            f"{d.get('provider_status', '-')} schema={d.get('schema')}: "
+            f"{d.get('message', '-')}"
+            for case, d in errors
+        ]
     lines += [
         "",
         "## Lab ledger",
@@ -469,11 +565,29 @@ def report(summary: dict, rows: list[dict], ledger: dict, lab: dict) -> str:
     return "\n".join(lines)
 
 
+def select_cases(cases: list[dict], only: str) -> list[dict]:
+    """All cases, or exactly the requested ids in file order (unknown ids refused)."""
+
+    if not only:
+        return cases
+    wanted = [item.strip() for item in only.split(",") if item.strip()]
+    known = {case["id"] for case in cases}
+    unknown = [item for item in wanted if item not in known]
+    if unknown:
+        raise SystemExit(f"unknown case id(s): {', '.join(unknown)}")
+    return [case for case in cases if case["id"] in wanted]
+
+
 def main(argv: list[str] | None = None, *, config=None, lab_summary=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--cases", type=Path, default=CASES_PATH)
     parser.add_argument("--interval", type=float, default=8.0)
+    parser.add_argument(
+        "--only",
+        default="",
+        help="comma-separated case ids (targeted qualification, e.g. g07,g08,g09)",
+    )
     args = parser.parse_args(argv)
     if not 2.0 <= args.interval <= 60:
         raise SystemExit("--interval must be 2-60 s")
@@ -483,13 +597,15 @@ def main(argv: list[str] | None = None, *, config=None, lab_summary=None) -> int
         )
     import paid_hands_lab
 
-    cases = json.loads(args.cases.read_text(encoding="utf-8"))
+    cases = select_cases(json.loads(args.cases.read_text(encoding="utf-8")), args.only)
     if not 1 <= len(cases) <= 40:
         raise SystemExit("1-40 cases")
     result = asyncio.run(run_cases(config, cases, args.interval))
     ledger = paid_hands_lab.ledger_summary(config)
     summary = summarize(result["rows"], ledger)
     summary["connection_warmed_before_first_case"] = result["warmed"]
+    summary["stopped_early"] = result.get("stopped")
+    summary["targeted_cases"] = args.only or None
     stamp = time.strftime("%Y%m%d-%H%M%S")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     out = args.out_dir / f"paid-hands-qualification-{stamp}.md"
@@ -511,4 +627,5 @@ def main(argv: list[str] | None = None, *, config=None, lab_summary=None) -> int
     )
     print(out)
     print(json.dumps(summary, indent=2, default=str))
-    return 0
+    # Non-zero stops the launcher before the voice step (planning is blocked).
+    return 4 if result.get("stopped") else 0

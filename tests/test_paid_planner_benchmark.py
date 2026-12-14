@@ -176,9 +176,10 @@ def test_approved_run_reports_cost_latency_and_recommends(tmp_path, fake):
     from jarvis.model_routing.runtime import _reviewed_prices
 
     path = tmp_path / "paid-planner-pricing-candidate.json"
-    prices, error = _reviewed_prices(
-        path, dt.datetime(2026, 12, 14, tzinfo=dt.UTC).timestamp()
-    )
+    # Validate at the candidate's own start (it begins on the run's date); a
+    # fixed date here failed from 15 Dec 2026 onwards.
+    start = json.loads(path.read_text())["prices"][0]["profile"]["effective_from_epoch"]
+    prices, error = _reviewed_prices(path, start + 60)
     assert error is None
     assert ("gemini-3.1-flash-lite", "structured") in prices
 

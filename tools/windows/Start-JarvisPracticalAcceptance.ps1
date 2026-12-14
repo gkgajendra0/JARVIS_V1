@@ -55,12 +55,20 @@ param(
     # production-routing qualification (no execution); step 2 the voice acceptance
     # with Authority/OPA unchanged; step 3 the consolidated report.
     [switch]$PaidHandsQualification,
+    # Real-provider schema acceptance probe (paid credential, -PaidMaxUsd approval).
+    [switch]$PlannerSchemaProbe,
+    # Lab budget reconciliation: no value lists uncertain reservations; values are
+    # passed to tools\windows\paid_budget_reconcile.py (e.g. "--budget-id","X").
+    [switch]$PaidReconcile,
+    [string[]]$PaidReconcileArgs = @(),
     [ValidateRange(1.0, 1000.0)][double]$PaidDailyCapInr = 50,
     [ValidateRange(1.0, 1000.0)][double]$PaidMonthlyCapInr = 200,
     [ValidateRange(1.0, 1000.0)][double]$PaidCeilingInr = 200,
     [string]$PaidPricingFile = "",
     # Scripted qualification only (skip the voice step).
     [switch]$SkipVoice,
+    # Targeted scripted qualification only (e.g. "g07,g08,g09"); never starts voice.
+    [ValidatePattern('^$|^[a-z0-9]{1,8}(,[a-z0-9]{1,8}){0,39}$')][string]$PaidHandsCases = "",
     [string]$BenchmarkLevels = "default,minimal,low",
     # Record the fictional ASR prompt set into this directory.
     [string]$RecordAsrPrompts = "",
@@ -130,6 +138,9 @@ try {
         return
     }
     $paidLabArgs = @()
+    if ($PlannerSchemaProbe -and ($PaidHandsQualification -or $PaidPlannerBenchmark)) {
+        throw "-PlannerSchemaProbe runs on its own; nothing was started."
+    }
     if ($PaidHandsQualification) {
         if (-not [Environment]::GetEnvironmentVariable("JARVIS_GEMINI_PAID_API_KEY", "Process") -and -not [Environment]::GetEnvironmentVariable("JARVIS_GEMINI_PAID_API_KEY", "User")) {
             throw "JARVIS_GEMINI_PAID_API_KEY is not set; nothing enabled or sent."
@@ -137,12 +148,25 @@ try {
         $inv = [Globalization.CultureInfo]::InvariantCulture
         $paidLabArgs = @("--paid-daily-cap-inr", $PaidDailyCapInr.ToString($inv), "--paid-monthly-cap-inr", $PaidMonthlyCapInr.ToString($inv), "--paid-ceiling-inr", $PaidCeilingInr.ToString($inv))
         if ($PaidPricingFile) { $paidLabArgs += @("--paid-pricing", [IO.Path]::GetFullPath($PaidPricingFile)) }
+        if ($PaidHandsCases) { $paidLabArgs += @("--paid-hands-cases", $PaidHandsCases); $SkipVoice = $true }
+        if ($PaidReconcile) {
+            $argsFile = Join-Path $resolvedLab ("paid-reconcile-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".json")
+            ConvertTo-Json -InputObject @($PaidReconcileArgs) -Compress | Set-Content -Path $argsFile -Encoding UTF8
+            Push-Location $source
+            try {
+                & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_lab.py") --source $source --profile $profile --commit $Commit --run-label "paid-reconcile" --paid-reconcile $argsFile @paidLabArgs
+                $code = $LASTEXITCODE
+            } finally { Pop-Location }
+            if ($code -ne 0) { throw "Paid budget reconciliation exit code $code." }
+            return
+        }
         $env:JARVIS_COMTYPES_GEN_DIR = Join-Path $profile "comtypes-gen"
         Write-Host "STEP 1/3: scripted paid-Hands qualification through the production routing path (no execution)."
         Write-Host ("Spending bounded by lab caps: daily Rs {0}, monthly Rs {1}, lifetime Rs {2}." -f $PaidDailyCapInr, $PaidMonthlyCapInr, $PaidCeilingInr)
         Push-Location $source
         try {
             & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_lab.py") --source $source --profile $profile --commit $Commit --run-label ("paid-hands-scripted-" + (Get-Date -Format "yyyyMMdd-HHmmss")) --paid-hands-qualification $resolvedLab @paidLabArgs
+            if ($LASTEXITCODE -eq 4) { throw "Planning is globally blocked (see the scripted report); stopped before voice. Files retained." }
             if ($LASTEXITCODE -ne 0) { throw "Scripted paid-Hands qualification failed; files retained." }
         } finally { Pop-Location }
         $scripted = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-qualification-*.md" | Sort-Object LastWriteTime | Select-Object -Last 1
@@ -152,6 +176,22 @@ try {
         Write-Host "STEP 2/3: voice acceptance with paid Hands (Live stays free-only). Speak the checklist in docs\PAID_HANDS_LAB_2026-12-13.md, then Ctrl+C."
         $NoPlannerRecommendation = $true
         $RunLabel = "paid-hands-voice"
+    }
+    if ($PlannerSchemaProbe) {
+        if (-not [Environment]::GetEnvironmentVariable("JARVIS_GEMINI_PAID_API_KEY", "Process") -and -not [Environment]::GetEnvironmentVariable("JARVIS_GEMINI_PAID_API_KEY", "User")) {
+            throw "JARVIS_GEMINI_PAID_API_KEY is not set; nothing sent."
+        }
+        $probeArgs = @("-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"), "--source", $source, "--profile", $profile, "--commit", $Commit, "--run-label", "planner-schema-probe", "--planner-schema-probe", $resolvedLab)
+        if ($PaidMaxUsd -gt 0) { $probeArgs += @("--paid-max-usd", $PaidMaxUsd.ToString([Globalization.CultureInfo]::InvariantCulture)) }
+        if ($PaidDryRun) { $probeArgs += "--paid-dry-run" }
+        Push-Location $source
+        try { & $python @probeArgs; $code = $LASTEXITCODE } finally { Pop-Location }
+        if ($code -eq 3) { Write-Host "Nothing was sent: re-run with -PaidMaxUsd at least the maximum shown above." }
+        if ($code -eq 5) { Write-Host "A current planner schema was NOT accepted by the provider: do not run the acceptance test." }
+        $latest = Get-ChildItem -Path $resolvedLab -Filter "planner-schema-probe-*.md" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($latest -and -not $PaidDryRun) { Write-Host "Report: $($latest.FullName)"; Start-Process $latest.FullName }
+        if ($code -ne 0) { throw "Planner schema probe exit code $code." }
+        return
     }
     if ($PaidPlannerBenchmark) {
         $paidArgs = @("-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"), "--source", $source, "--profile", $profile, "--commit", $Commit, "--run-label", "paid-planner-benchmark", "--paid-planner-benchmark", $resolvedLab, "--paid-repeat", "$PaidRepeat")

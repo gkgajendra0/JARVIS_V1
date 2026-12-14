@@ -61,6 +61,11 @@ def main() -> None:
     parser.add_argument("--paid-monthly-cap-inr", type=float, default=200.0)
     parser.add_argument("--paid-ceiling-inr", type=float, default=200.0)
     parser.add_argument("--paid-hands-qualification", type=Path, default=None)
+    parser.add_argument("--planner-schema-probe", type=Path, default=None)
+    parser.add_argument(
+        "--paid-reconcile", type=Path, default=None, help="JSON file: argv list"
+    )
+    parser.add_argument("--paid-hands-cases", default="")
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -105,6 +110,21 @@ def main() -> None:
         config = replace(
             config, project_memory_mode="off", visual_computer_use_enabled=False
         )
+        if args.planner_schema_probe is not None:
+            # Standalone: no voice, Hello, Authority or execution. One planner
+            # request per schema with the paid credential, after the displayed
+            # maximum cost is approved (-PaidMaxUsd).
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import planner_schema_probe
+
+            probe_args = ["--out-dir", str(args.planner_schema_probe)]
+            if args.paid_max_usd is not None:
+                probe_args += ["--max-usd", str(args.paid_max_usd)]
+            if args.paid_dry_run:
+                probe_args.append("--dry-run")
+            raise SystemExit(planner_schema_probe.main(probe_args))
         if args.paid_planner_benchmark is not None:
             # Standalone: no voice, Hello, Authority or execution; the paid
             # credential only, after the displayed maximum cost is approved.
@@ -130,7 +150,11 @@ def main() -> None:
         if config.gemini_fallback.enabled:
             raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
         paid_lab = None
-        if args.paid_hands or args.paid_hands_qualification is not None:
+        if (
+            args.paid_hands
+            or args.paid_hands_qualification is not None
+            or args.paid_reconcile is not None
+        ):
             # The only path to paid in this lab: explicit owner switch, Hands scope,
             # lab-only budget and store, reviewed pricing. Production untouched.
             import json
@@ -150,6 +174,16 @@ def main() -> None:
             )
             print("PAID HANDS QUALIFICATION (lab only):")
             print(json.dumps(paid_lab, indent=2))
+        if args.paid_reconcile is not None:
+            import json
+
+            import paid_budget_reconcile
+
+            raise SystemExit(
+                paid_budget_reconcile.main(
+                    json.loads(args.paid_reconcile), config=config
+                )
+            )
         if args.paid_hands_qualification is not None:
             import paid_hands_qualification
 
@@ -157,7 +191,12 @@ def main() -> None:
             configure_logging(config.log_level, jsonl_path=log_path)
             raise SystemExit(
                 paid_hands_qualification.main(
-                    ["--out-dir", str(args.paid_hands_qualification)],
+                    ["--out-dir", str(args.paid_hands_qualification)]
+                    + (
+                        ["--only", args.paid_hands_cases]
+                        if args.paid_hands_cases
+                        else []
+                    ),
                     config=config,
                     lab_summary=paid_lab,
                 )

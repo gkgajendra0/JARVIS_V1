@@ -454,6 +454,11 @@ def build_action_response_model(
         action_type = reduce(operator.or_, call_models)
 
     digest = hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:10]
+    # Every requirement field is REQUIRED (null where not stated). Gemini rejects
+    # schemas whose constrained-decoding automaton has too many states, and runs
+    # of optional properties multiply them; with five optional fields per item
+    # (up to 8 items) next to the UI plan union this produced HTTP 400
+    # INVALID_ARGUMENT for g08 on 14 Dec. Semantics are unchanged: null == absent.
     requirement_model = create_model(
         f"HandsRequirement_{digest}",
         __base__=StrictContract,
@@ -468,36 +473,32 @@ def build_action_response_model(
         operation=(Literal[names], ...),
         kind=(
             Literal["change", "read"],
-            Field(default="change", description="change state, or only read/answer"),
+            Field(description="change state, or only read/answer"),
         ),
         target=(
             str | None,
             Field(
-                default=None,
                 max_length=160,
-                description="verbatim target words from the span (app, window, device)",
+                description="verbatim target words from the span (app, window, device), or null",
             ),
         ),
         text=(
             str | None,
             Field(
-                default=None,
                 max_length=2000,
-                description="exact literal to enter, verbatim from the span",
+                description="exact literal to enter, verbatim from the span, or null",
             ),
         ),
         keys=(
             str | None,
             Field(
-                default=None,
                 max_length=120,
-                description="key chords the user named, e.g. 'ctrl+a delete'",
+                description="key chords the user named, e.g. 'ctrl+a delete', or null",
             ),
         ),
         order_free=(
             bool,
             Field(
-                default=False,
                 description="true when this part may happen before the previous part",
             ),
         ),
@@ -538,13 +539,13 @@ def materialize_planner_response(response: BaseModel) -> PlannerTurn:
                 code="clarification_with_action_or_completion",
             )
         return PlannerTurn(clarification_question=str(clarification))
-    if goal_complete:
-        if actions:
-            raise PlannerResponseError(
-                "planner completion cannot be combined with another action",
-                code="completion_with_action",
-            )
+    if goal_complete and not actions:
         return PlannerTurn(goal_complete=True, requirements=requirements)
+    # ``goal_complete`` together with ONE action means "this action finishes the
+    # goal". Completion is never taken from the planner (JARVIS proves it from
+    # executed, verified effects), so the claim is dropped and the action is
+    # validated and executed like any other. (14 Dec g07: rejecting it wasted the
+    # answer and the paid call.) Several actions remain invalid below.
     if len(actions) != 1:
         raise PlannerResponseError(
             "planner must return exactly one action, completion, or clarification",

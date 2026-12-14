@@ -41,7 +41,9 @@ def test_hands_503_tries_paid_once_then_next_request_starts_free(tmp_path, monke
         "free-private-canary",
     ]
     free = client.router.target_registry.all()[0]
-    assert runtime.store.get_health(free.target_id) is None
+    # The free success on the next request ends the transient streak (15 Dec).
+    health = runtime.store.get_health(free.target_id)
+    assert health.state.value == "healthy" and health.consecutive_failures == 0
 
 
 def test_hands_paid_503_stops_without_retry_or_replay(tmp_path, monkeypatch):
@@ -102,7 +104,9 @@ def test_hands_502_admits_one_paid_attempt_without_free_cooldown(tmp_path, monke
     attempts = runtime.store.list_scoped_attempts(saved.decision.decision_id)
     assert attempts[0].failure_class == "hands_free_service_unavailable"
     free = client.router.target_registry.all()[0]
-    assert runtime.store.get_health(free.target_id) is None
+    # One failure: degraded, no cooldown (free is still tried first next time).
+    health = runtime.store.get_health(free.target_id)
+    assert health.state.value == "degraded" and health.cooldown_until_epoch is None
 
 
 def test_recorded_hands_400_does_not_admit_direct_paid_call(tmp_path, monkeypatch):

@@ -36,6 +36,8 @@ from jarvis.model_routing.ollama import OllamaStructuredOutputAdapter
 from jarvis.model_routing.pricing import PaidExposure
 from jarvis.model_routing.registry import ModelAdapterRegistry
 
+LOGGER = logging.getLogger(__name__)
+
 
 def _required_text(value: object, *, field: str) -> str:
     normalized = str(value).strip()
@@ -532,6 +534,38 @@ class ModelInvoker:
                 max_output_tokens=bound,
             )
         except BaseException as exc:
+            from jarvis.provider_resilience import (
+                gemini_confirmed_unbilled_rejection,
+                provider_error_summary,
+            )
+
+            if gemini_confirmed_unbilled_rejection(exc):
+                # The provider RECEIVED the request and answered HTTP 400/500,
+                # which it documents as not charged. Settle at zero with that
+                # evidence instead of leaving an uncertain reservation that would
+                # block every later paid request. Timeouts, dropped connections
+                # and every other status stay uncertain (below).
+                summary = provider_error_summary(exc)
+                LOGGER.info(
+                    "Paid request rejected by provider (unbilled) | status=%s | "
+                    "provider_status=%s | message=%s",
+                    summary.get("http_status"),
+                    summary.get("provider_status", "-"),
+                    summary.get("message", "-"),
+                )
+                self.paid_budget.settle(
+                    reservation_id=reservation.reservation_id,
+                    usage={"input_tokens": 0, "output_tokens": 0},
+                    usage_complete=True,
+                    event_id=request_context.attempt_id + ":provider_rejected",
+                    evidence={
+                        "basis": "received_http_status_documented_unbilled",
+                        "http_status": summary.get("http_status"),
+                        "provider_status": summary.get("provider_status"),
+                        "source": "ai.google.dev/gemini-api/docs/billing",
+                    },
+                )
+                raise
             # An answered but unusable response (HTTP 200, invalid structure) is
             # billed: settle its observed usage. Without complete usage the
             # reservation stays fully counted and the budget needs reconciliation.
@@ -753,6 +787,33 @@ class ModelInvoker:
             except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalize provider errors and preserve cancellation exposure
                 error = exc
                 failure = classify_provider_failure(exc, provider=target.provider_id)
+                from jarvis.provider_resilience import (
+                    provider_error_summary,
+                    received_http_status,
+                )
+
+                if received_http_status(exc) is not None:
+                    # Sanitized evidence of what the provider actually answered
+                    # (status, provider status, redacted message; no content).
+                    detail = provider_error_summary(exc)
+                    detail["slot"] = (
+                        "paid"
+                        if target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
+                        else "free"
+                    )
+                    detail["scope"] = request.scope_kind
+                    detail["schema"] = getattr(response_model, "__name__", "?")
+                    LOGGER.info(
+                        "Routed provider HTTP error | scope=%s | slot=%s | "
+                        "status=%s | provider_status=%s | schema=%s | message=%s",
+                        detail["scope"],
+                        detail["slot"],
+                        detail.get("http_status"),
+                        detail.get("provider_status", "-"),
+                        detail["schema"],
+                        detail.get("message", "-"),
+                        extra={"provider_error": detail},
+                    )
                 paid_fallback_eligible = gemini_paid_fallback_allowed(
                     failure, source_target=target
                 ) and (
@@ -779,6 +840,30 @@ class ModelInvoker:
                             config=config,
                             now_epoch=float(self._clock()),
                         )
+                    elif (
+                        request.scope_kind == "hands"
+                        and target.credential_ref == gemini_credential_ref("free")
+                        and failure.kind
+                        is not ProviderFailureKind.RESPONSE_CONTRACT_INVALID
+                    ):
+                        # Hands only (role-scoped target id): feed the standard
+                        # transient-failure health policy, which is bounded and
+                        # self-recovering (degraded, then 30 s..300 s cooldown;
+                        # the router restores it when the cooldown ends). Without
+                        # this, every later request paid the same free failure
+                        # before reaching paid. Live and other scopes untouched.
+                        old = store.get_health(target_id)
+                        mutation = apply_provider_failure(
+                            old or TargetHealthRecord(target_id),
+                            failure,
+                            now_epoch=float(self._clock()),
+                        )
+                        if old is None:
+                            store.create_health(mutation.record)
+                        else:
+                            store.save_health(
+                                mutation.record, expected_version=old.version
+                            )
                 elif (
                     target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
                     and failure.kind
@@ -872,6 +957,21 @@ class ModelInvoker:
             if result is not None:
                 if lease is not None:
                     store.complete_free_recovery(lease, now_epoch=ended)
+                elif (
+                    request.scope_kind == "hands"
+                    and target.credential_ref == gemini_credential_ref("free")
+                ):
+                    current = store.get_health(target_id)
+                    if (
+                        current is not None
+                        and current.consecutive_failures
+                        and current.state is TargetHealthEligibility.DEGRADED
+                    ):
+                        # A free success ends the transient streak (recoverable).
+                        store.save_health(
+                            current.recovered(now_epoch=ended),
+                            expected_version=current.version,
+                        )
                 store.finish_scoped_invocation(decision_id=decision.decision_id)
                 return result
             if lease is not None:

@@ -118,9 +118,10 @@ Rules:
   discovery action first.
 - If information required for a safe action is genuinely missing, return no action and a
   concise clarification question.
-- After each observation, set ``goal_complete=true`` only when the entire original USER
-  goal is now visibly/semantically satisfied. Return no action in that case. Otherwise
-  return exactly one next semantic action.
+- ``goal_complete=true`` is ONLY for a turn with an EMPTY ``actions`` list, after the
+  observations show the whole original USER goal is already satisfied. When an action
+  is still needed, return that one action with ``goal_complete=false`` even if it is
+  the last step; JARVIS detects completion itself from the verified result.
 - A goal can contain several requested actions and several targets ("close A and B",
   "open X and then type Y"). Handle every part, in the spoken order, one semantic
   action at a time. Never treat one finished part as completion of the whole goal.
