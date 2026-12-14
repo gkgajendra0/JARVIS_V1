@@ -52,11 +52,15 @@ class _FixedSchema:
     def model_json_schema(self) -> dict:
         return self._schema
 
-    def model_validate_json(self, text: str):  # accepted schema: keep raw text
-        return json.loads(text)
+    def model_validate_json(self, text: str):
+        # The provider served this schema; keep only that fact (a pydantic
+        # instance, as the production adapter requires).
+        from pydantic import BaseModel
 
-    def model_validate(self, value):
-        return value
+        class ServedRawOutput(BaseModel):
+            characters: int
+
+        return ServedRawOutput(characters=len(text))
 
 
 def shortlists() -> list[tuple[str, tuple[str, ...]]]:
@@ -160,6 +164,7 @@ def classify(error: BaseException | None) -> dict[str, Any]:
     if status == 400:
         verdict = "rejected_http_400"
     elif status is None and type(error).__name__ in {
+        "StructuredOutputError",
         "PlannerResponseError",
         "ValidationError",
         "JSONDecodeError",

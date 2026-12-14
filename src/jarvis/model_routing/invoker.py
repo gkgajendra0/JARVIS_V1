@@ -852,18 +852,25 @@ class ModelInvoker:
                         # the router restores it when the cooldown ends). Without
                         # this, every later request paid the same free failure
                         # before reaching paid. Live and other scopes untouched.
+                        from jarvis.model_routing.store import RoutingStoreError
+
                         old = store.get_health(target_id)
                         mutation = apply_provider_failure(
                             old or TargetHealthRecord(target_id),
                             failure,
                             now_epoch=float(self._clock()),
                         )
-                        if old is None:
-                            store.create_health(mutation.record)
-                        else:
-                            store.save_health(
-                                mutation.record, expected_version=old.version
-                            )
+                        try:
+                            if old is None:
+                                store.create_health(mutation.record)
+                            else:
+                                store.save_health(
+                                    mutation.record, expected_version=old.version
+                                )
+                        except RoutingStoreError:
+                            # A concurrent request updated health first; never
+                            # let that mask the provider failure being handled.
+                            LOGGER.info("Hands free health update lost a race")
                 elif (
                     target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
                     and failure.kind
@@ -968,10 +975,15 @@ class ModelInvoker:
                         and current.state is TargetHealthEligibility.DEGRADED
                     ):
                         # A free success ends the transient streak (recoverable).
-                        store.save_health(
-                            current.recovered(now_epoch=ended),
-                            expected_version=current.version,
-                        )
+                        from jarvis.model_routing.store import RoutingStoreError
+
+                        try:
+                            store.save_health(
+                                current.recovered(now_epoch=ended),
+                                expected_version=current.version,
+                            )
+                        except RoutingStoreError:
+                            LOGGER.info("Hands free health reset lost a race")
                 store.finish_scoped_invocation(decision_id=decision.decision_id)
                 return result
             if lease is not None:

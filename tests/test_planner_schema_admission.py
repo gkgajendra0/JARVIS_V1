@@ -181,3 +181,27 @@ def test_schema_probe_records_provider_rejection_and_needs_approval(
     assert "rejected_http_400 | 400 | INVALID_ARGUMENT | The specified schema" in report
     assert report.count("| accepted |") == len(seen) - 1
     assert "paid-private-canary" not in report
+
+
+def test_probe_counts_a_served_schema_as_accepted_even_with_odd_content():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "windows"))
+    import planner_schema_probe as probe
+
+    from jarvis.hands.provider_adapters import (
+        StructuredOutputError,
+        StructuredOutputTelemetry,
+    )
+
+    baseline = probe._FixedSchema("HandsPlannerTurn_x", {"type": "object"})
+    parsed = baseline.model_validate_json('{"actions": []}')
+    # The production telemetry type accepts it (no TypeError -> no false
+    # "inconclusive" when the provider serves the old schema).
+    StructuredOutputTelemetry(
+        parsed=parsed, usage={}, usage_observed=False, latency_ms=1.0
+    )
+    assert probe.classify(None)["verdict"] == "accepted"
+    assert probe.classify(StructuredOutputError("invalid"))["verdict"] == "accepted"
+    assert probe.classify(TimeoutError())["verdict"] == "inconclusive"
