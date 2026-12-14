@@ -91,6 +91,7 @@ generic UIA:
 | D11 | A refused later step (ungrounded typed text) raised an exception and lost the report of work already done | `HandsOrchestrationError` not handled in the loop | Fed back once; then a truthful `failed` with the per-step report |
 | D12 | A planner ledger could relax the order of a deterministic ledger | Ledger replacement by size only | Transcript ledger kept unless the planner's is larger |
 | D13 | CI failed at Ruff formatting | Formatting | Formatted; lint clean |
+| D14 | 135 Windows CI failures (paid planner, Gemini fallback/Live/operational) | `budget._period_caps` used naive `fromtimestamp(now).astimezone()`, which raises `OSError 22` on Windows for test-clock timestamps; introduced with the 13 Dec spending caps and never run on Windows CI | Aware UTC conversion. Emulating the error on Linux reproduces exactly the same 135 failing tests (set difference empty) |
 
 All except D13 were reproduced before fixing:
 * D1–D5 against `ebcd3ebd` with a script at the `assess()` boundary: 5 defects
@@ -123,7 +124,7 @@ All except D13 were reproduced before fixing:
     app, invented ledger, partial failure, refused later step, order relaxation,
     spoken outcome.
   * `test_hands_correctness.py` (35).
-* Full suite: **5,377 passed, 16 skipped, 0 failed.**
+* Full suite: **5,378 passed, 16 skipped, 0 failed.**
 
 ## 5. Requires Windows (not provable in the cloud)
 

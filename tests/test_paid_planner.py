@@ -419,3 +419,15 @@ def test_no_caps_keeps_lifetime_ceiling_only(tmp_path):
         exposure=exposure(2000, 2000, scope_id="source-2"),
         pricing=pricing,
     )
+
+
+def test_period_caps_never_use_a_naive_local_conversion():
+    # Windows raises OSError for naive fromtimestamp(...).astimezone() near the
+    # epoch (test clocks); that single fault failed 135 Windows CI tests.
+    import inspect
+
+    from jarvis.model_routing import budget
+
+    source = inspect.getsource(budget._period_caps)
+    assert "tz=UTC" in source
+    assert budget._period_caps(type("C", (), {"daily_cap_inr_minor": 1})(), 100.0)

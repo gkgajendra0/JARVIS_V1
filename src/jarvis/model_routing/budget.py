@@ -23,9 +23,11 @@ def _period_caps(config, now: float):
     request is still outstanding (conservative: never under-counts in flight).
     """
 
-    from datetime import datetime
+    from datetime import UTC, datetime
 
-    local = datetime.fromtimestamp(now).astimezone()
+    # Aware conversion: a naive fromtimestamp(...).astimezone() probes one day
+    # earlier and raises OSError on Windows for small timestamps (test clocks).
+    local = datetime.fromtimestamp(now, tz=UTC).astimezone()
     day = local.replace(hour=0, minute=0, second=0, microsecond=0)
     caps = []
     if getattr(config, "daily_cap_inr_minor", None) is not None:
