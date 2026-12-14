@@ -169,8 +169,6 @@ outcome is in brackets.
 15. "Notepad mein namaste likho." *(Hinglish; typed and verified, succeeded)*
 16. "Calculate 12 times 7 in Calculator." *(keypad invoked through observed
     controls; the display is reported as unconfirmed, never as a verified success)*
-    Also say "Close Notepad, then open Paint." *(executed in that order; Notepad
-    closed before Paint opens)*
 17. "Next song." with nothing playing, or a player that ignores it *(never
     "done"; reported as not confirmed)*
 
