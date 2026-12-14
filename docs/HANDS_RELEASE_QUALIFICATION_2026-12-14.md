@@ -100,6 +100,42 @@ All except D13 were reproduced before fixing:
 * D6–D12 by inspection and by new tests that fail without the fix (D12 was
   checked by reverting the fix).
 
+## 2a. Independent review of `c05cc11c` (14 Dec, evening)
+
+The ledger architecture is retained unchanged in shape. Three review concerns
+were investigated in `goal_completion.py`. All three reproduced as false
+successes, and two adjacent defects were found in the same code.
+
+| # | Defect (reproduced on `c05cc11c`) | Root cause | Correction |
+|---|---|---|---|
+| D15 | "Open Notepad and type hello in Notepad" with only `Open Notepad` declared was accepted and completed as verified | `_overlaps` treated any shared word ("notepad") as coverage | Positional coverage: a clause is covered only when spans contain most of its content tokens, located in the transcript; the agreement check uses the same rule |
+| D16 | "Add a new tab": invoke `AddTabButton`, then `verify_value(TitleBar, "Notepad")` was verified | `_verified_by_check` accepted any later passed check | The check must read the control the effect changed (its selector, or the control focused before untargeted typing/keys); without a literal it must expect a value from that requirement's own span that is not merely the target |
+| D17 | Typed into `Editor`, verified `hello` in `SearchBox`: verified | Same as D16 | Same; a literal into an unknown (focused) control is still proven by its literal |
+| D18 | "Close Notepad, then open Paint" (also "phir", "before", "after that") was order-free; reverse execution completed | Independence of targets overrode explicit sequencing | Explicit sequencing connectors keep the spoken order across different apps; pure coordination ("and", "aur", ",") of distinct apps stays order-free |
+| D19 | "Open Notepad or Calculator" demanded both; "Open Paint after close Notepad" demanded the reverse of the meaning | Connectors ignored | `or`/`या` and inverting `after` yield no deterministic ledger; the planner states the requirements (or asks) |
+
+Reproduction script results on `c05cc11c`, then on the fix:
+* **D15:** complete and verified → `uncovered_part`.
+* **D16 and D17:** verified → performed (`unverified`).
+* **D18:** reverse order completes → incomplete.
+* **D19:** both / the wrong order required → no deterministic ledger.
+
+Deliberate consequences:
+* A UI effect whose result appears in a different control (e.g. Calculator's
+  display after pressing keypad buttons) is `unverified`, even when the user
+  spoke the value. Accepting checks of other controls is what D16 exploited
+  ("Close the Draft tab" proven by reading "Draft").
+* Mixed connectors ("open A and B, then close C") keep the spoken order for all
+  parts (conservative).
+* A planner span covering two clauses with one single-effect operation is still
+  the planner's segmentation. Derivable parts are cross-checked; the rest is a
+  residual limitation.
+
+The planner prompt now states that the read-back must read the same control.
+
+New adversarial and positive regressions are in `tests/test_hands_ledger_review.py`
+(25 tests).
+
 ## 3. Evidence semantics that intentionally changed
 
 * An unconfirmed effect is `unverified`, no longer `succeeded` (D5/D6) or
@@ -109,7 +145,8 @@ All except D13 were reproduced before fixing:
 * A calculation such as "Calculate 12 times 7 in Calculator" ends `unverified`,
   and the observed display is reported. The governance layer refuses a
   verification value the user never said, and re-reading a value JARVIS just
-  observed would be circular. "Check that 12 times 7 is 84" is provable.
+  observed would be circular. Since D16, even a spoken value read from the
+  display does not prove it, because the display is not the control acted on.
 * The fabricated-selector scenario now ends `unverified`: inspect, then invoke,
   with no read-back available.
 
@@ -124,7 +161,7 @@ All except D13 were reproduced before fixing:
     app, invented ledger, partial failure, refused later step, order relaxation,
     spoken outcome.
   * `test_hands_correctness.py` (35).
-* Full suite: **5,378 passed, 16 skipped, 0 failed.**
+* Full suite: **5,403 passed, 16 skipped, 0 failed** (after D15–D19).
 
 ## 5. Requires Windows (not provable in the cloud)
 

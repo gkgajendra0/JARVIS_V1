@@ -210,7 +210,10 @@ async def test_calculation_through_observed_controls_is_performed_never_overclai
 
 
 @pytest.mark.asyncio
-async def test_a_spoken_expected_value_makes_the_calculation_provable():
+async def test_a_value_read_from_another_control_never_proves_a_ui_effect():
+    # 14 Dec review: "84" on the display is read from a different control than
+    # the keys invoked; such a check is not bound to the effect (compare "Close
+    # the Draft tab" proven by reading "Draft"), so it is never proof.
     executor = CalculatorUI(("execute_windows_plan",))
     span = "check that 12 times 7 is 84 in Calculator"
     planner = ScriptedPlanner(
@@ -244,8 +247,7 @@ async def test_a_spoken_expected_value_makes_the_calculation_provable():
     result = await voice(executor, planner).execute_goal(
         session_id="s", goal="Check that 12 times 7 is 84 in Calculator."
     )
-    assert result["ok"] is True
-    assert result["completion_mode"] == "deterministic_verified_terminal"
+    assert result["ok"] is False and result["status"] == "unverified"
 
 
 @pytest.mark.asyncio

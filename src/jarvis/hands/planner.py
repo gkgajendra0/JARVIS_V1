@@ -138,7 +138,9 @@ Rules:
   completion by yourself.
 - When typing, put a ``verify_value`` of the same literal after ``send_text`` in the
   same plan whenever the control can be read; otherwise the result can only be
-  reported as unconfirmed. A ``verify_value`` may only expect words the USER said;
+  reported as unconfirmed. The ``verify_value`` must read the SAME control that was
+  changed (the selector typed into, invoked or focused); a check of any other
+  control is never proof. A ``verify_value`` may only expect words the USER said;
   never expect a value you computed or only saw on screen (it is refused). When no
   spoken value can confirm the outcome, finish and let JARVIS report the observed
   result as unconfirmed.

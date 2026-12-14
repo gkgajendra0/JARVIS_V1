@@ -231,6 +231,56 @@ def _clauses(goal: str) -> tuple[str, ...]:
     return tuple(request_clauses(goal)) or (_fold(goal),)
 
 
+# Connectors as the deterministic grammar itself splits on them (its own
+# vocabulary, used only where that grammar already understood every clause).
+_SEQUENCE_CONNECTORS = frozenset({"then", "phir", "fir", "फिर", "before"})
+_ALTERNATIVE_CONNECTORS = frozenset({"or", "या"})
+_RELATIVE_CONNECTORS = frozenset({"after"})
+
+
+def _goal_tokens(goal: str) -> list[tuple[str, int, int]]:
+    return [(m.group(0), m.start(), m.end()) for m in re.finditer(r"\w+", _fold(goal))]
+
+
+def _locate_clauses(
+    goal: str, clauses: tuple[str, ...]
+) -> list[tuple[int, int] | None]:
+    """Token index range [first, last) of each clause in the goal, in order."""
+
+    tokens = [token for token, _start, _end in _goal_tokens(goal)]
+    out: list[tuple[int, int] | None] = []
+    cursor = 0
+    for clause in clauses:
+        wanted = _tokens(clause)
+        found = None
+        if wanted:
+            for begin in (cursor, 0):
+                for index in range(begin, len(tokens) - len(wanted) + 1):
+                    if tokens[index : index + len(wanted)] == wanted:
+                        found = (index, index + len(wanted))
+                        break
+                if found is not None:
+                    break
+        out.append(found)
+        if found is not None:
+            cursor = found[1]
+    return out
+
+
+def _connectors(
+    goal: str, located: list[tuple[int, int] | None]
+) -> list[set[str]] | None:
+    """Words between consecutive clauses, or ``None`` if a clause is unlocated."""
+
+    if any(item is None for item in located):
+        return None
+    tokens = [token for token, _start, _end in _goal_tokens(goal)]
+    return [
+        set(tokens[located[i][1] : located[i + 1][0]])  # type: ignore[index]
+        for i in range(len(located) - 1)
+    ]
+
+
 def _names_app(resolver):
     def names_app(clause: str) -> bool:
         if resolver is None:
@@ -273,15 +323,33 @@ def transcript_ledger(goal: str, resolver=None) -> tuple[LedgerRequirement, ...]
                 parameters=_derived_parameters(command),
             )
         )
-    # Order is a property of dependence, not of wording: requirements that act on
-    # pairwise-distinct named targets reach the same end state in any order
-    # ("close Calculator and Notepad"). Anything sharing a target or acting on an
-    # unnamed device ("set the volume ... and mute it") keeps the spoken order.
+    connectors = _connectors(goal, _locate_clauses(goal, clauses))
+    words = set().union(*connectors) if connectors else set()
+    if words & _ALTERNATIVE_CONNECTORS:
+        # "Open Notepad or Calculator" asks for one of them, never both: no
+        # deterministic ledger; the planner (or a clarification) decides.
+        return None
+    for index, gap in enumerate(connectors or ()):
+        following = _tokens(clauses[index + 1])[:1]
+        if gap & _RELATIVE_CONNECTORS and not set(following) & _REFERENCE_TOKENS:
+            # "Open Paint after closing Notepad" inverts the spoken order: not
+            # derivable here ("after that ..." stays sequential).
+            return None
+    # Order: the user's explicit sequencing ("then", "phir", "after that",
+    # "before") is always kept, even across different applications. Without it,
+    # requirements on pairwise-distinct named targets reach the same end state in
+    # any order ("close Calculator and Notepad"); anything sharing a target or
+    # acting on an unnamed device ("set the volume ... and mute it") keeps the
+    # spoken order. An unlocatable clause also keeps the spoken order.
+    sequenced = connectors is None or bool(
+        words & (_SEQUENCE_CONNECTORS | _RELATIVE_CONNECTORS)
+    )
     targets = [
         item.app_ids or ((item.target,) if item.target else ()) for item in ledger
     ]
     independent = (
         len(ledger) > 1
+        and not sequenced
         and all(targets)
         and len({key for group in targets for key in group})
         == sum(len(group) for group in targets)
@@ -372,8 +440,44 @@ def build_ledger(
     return _cross_check(goal, tuple(ledger), resolver)
 
 
-def _overlaps(clause: str, requirement: LedgerRequirement) -> bool:
-    return bool(set(_tokens(clause)) & set(_tokens(requirement.span)))
+def _span_token_indexes(goal: str, requirement: LedgerRequirement) -> set[int]:
+    end = requirement.start + len(requirement.span)
+    return {
+        index
+        for index, (_token, start, stop) in enumerate(_goal_tokens(goal))
+        if start >= requirement.start and stop <= end
+    }
+
+
+def _claims(
+    goal: str,
+    clause: str,
+    location: tuple[int, int] | None,
+    requirements: tuple[LedgerRequirement, ...] | list[LedgerRequirement],
+) -> bool:
+    """Whether these requirements' spans positionally contain the clause.
+
+    Coverage is by POSITION in the transcript, never by shared words: a span
+    claims a clause when it contains most of that clause's content tokens.
+    "Open Notepad" does not cover "type hello in Notepad" because both mention
+    Notepad.
+    """
+
+    from jarvis.voice.hands_proposals import _FILLERS
+
+    if location is None:
+        # Not locatable after normalisation: require every content word.
+        words = {t for t in _tokens(clause) if t not in _FILLERS} or set(
+            _tokens(clause)
+        )
+        spans = set().union(*(set(_tokens(r.span)) for r in requirements))
+        return bool(words) and words <= spans
+    tokens = _goal_tokens(goal)
+    indexes = [i for i in range(*location) if tokens[i][0] not in _FILLERS] or list(
+        range(*location)
+    )
+    inside = set().union(*(_span_token_indexes(goal, r) for r in requirements))
+    return 2 * sum(i in inside for i in indexes) > len(indexes)
 
 
 def _cross_check(
@@ -386,13 +490,14 @@ def _cross_check(
 
     enriched = list(ledger)
     clauses = _clauses(goal)
-    for clause in clauses:
-        if _tokens(clause) and not any(_overlaps(clause, r) for r in ledger):
+    located = _locate_clauses(goal, clauses)
+    for clause, location in zip(clauses, located, strict=True):
+        if _tokens(clause) and not _claims(goal, clause, location, ledger):
             raise LedgerError(
                 "uncovered_part", "a requested part of the goal has no requirement"
             )
-    for clause, command in zip(
-        clauses, _derive(clauses, _names_app(resolver)), strict=True
+    for clause, location, command in zip(
+        clauses, located, _derive(clauses, _names_app(resolver)), strict=True
     ):
         if command is None:
             continue
@@ -404,7 +509,7 @@ def _cross_check(
             r
             for r in ledger
             if r.operation == command.operation
-            and _overlaps(clause, r)
+            and _claims(goal, clause, location, (r,))
             and (
                 app is None
                 or (app_ids and set(r.app_ids) & app_ids)
@@ -505,18 +610,76 @@ def _parameters_agree(requirement: LedgerRequirement, step: ExecutedStep) -> boo
     )
 
 
+_SELECTING_STEPS = frozenset({"focus", "click", "invoke", "set_value", "send_text"})
+
+
+def _effect_control(plan: list[Any], index: int) -> str | None:
+    """The control a plan step changed (1-based index), if it is known.
+
+    A step with its own selector acts on it. Text or keys without a selector go
+    to the control focused by the most recent earlier step that named one;
+    otherwise the control is unknown.
+    """
+
+    if not 1 <= index <= len(plan) or not isinstance(plan[index - 1], dict):
+        return None
+    own = plan[index - 1]
+    if isinstance(own.get("selector"), str) and own["selector"]:
+        return own["selector"]
+    if own.get("action") not in {"send_text", "press_keys"}:
+        return None
+    for planned in reversed(plan[: index - 1]):
+        if not isinstance(planned, dict):
+            return None
+        selector = planned.get("selector")
+        if (
+            planned.get("action") in _SELECTING_STEPS
+            and isinstance(selector, str)
+            and selector
+        ):
+            return selector
+    return None
+
+
 def _verified_by_check(
+    step: ExecutedStep,
     executed: list[tuple[int, dict[str, Any], dict]],
     after: int,
-    literal: str | None,
+    requirement: LedgerRequirement,
 ) -> bool:
+    """A later, passed ``verify_value`` that checks THIS effect.
+
+    It must read the control the effect changed (when that control is known)
+    and expect the requirement's own literal; without a literal, the expected
+    value must be stated in the requirement's own span and not merely name the
+    target. A check of some other control or state never proves the effect.
+    """
+
+    plan = step.action.parameters.get("plan") or []
+    control = _effect_control(plan, after)
+    literal = requirement.text
     for index, planned, record in executed:
         if index <= after or planned.get("action") != "verify_value":
             continue
         if record.get("verified") is not True:
             continue
-        if literal is None or _norm(planned.get("expected")) == literal:
-            return True
+        if control is not None and planned.get("selector") != control:
+            continue
+        expected = _norm(planned.get("expected"))
+        if literal is not None:
+            if expected == literal:
+                return True
+            continue
+        if control is None or not expected:
+            # Without a literal, an unknown control cannot be bound to the effect.
+            continue
+        if expected.lower() not in requirement.span.lower():
+            continue
+        if requirement.target is not None and _fold(expected) == _fold(
+            requirement.target
+        ):
+            continue
+        return True
     return False
 
 
@@ -561,7 +724,7 @@ def _candidate_positions(
             (
                 (order, index * 100),
                 "verified"
-                if _verified_by_check(executed, index, requirement.text)
+                if _verified_by_check(step, executed, index, requirement)
                 else "performed",
             )
             for index, planned, _record in executed
@@ -596,7 +759,9 @@ def _candidate_positions(
                     (
                         (order, matched[0]),
                         "verified"
-                        if _verified_by_check(executed, matched[-1] // 100, None)
+                        if _verified_by_check(
+                            step, executed, matched[-1] // 100, requirement
+                        )
                         else "performed",
                     )
                 )
@@ -608,7 +773,9 @@ def _candidate_positions(
     return [
         (
             (order, index * 100),
-            "verified" if _verified_by_check(executed, index, None) else "performed",
+            "verified"
+            if _verified_by_check(step, executed, index, requirement)
+            else "performed",
         )
         for index, planned, _record in executed
         if planned.get("action") in _UI_EFFECT_STEPS
