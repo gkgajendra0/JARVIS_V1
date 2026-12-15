@@ -125,7 +125,10 @@ def _phonetic_skeleton(token: str) -> str:
     return value
 
 
-def _similarity(left: str, right: str) -> float:
+_MIN_FUZZY_SKELETON = 4
+
+
+def _similarity(left: str, right: str, *, same_script: bool = False) -> float:
     if not left or not right:
         return 0.0
     if left == right:
@@ -139,7 +142,19 @@ def _similarity(left: str, right: str) -> float:
     scores: list[float] = []
     if jellyfish is not None:
         scores.append(float(jellyfish.jaro_winkler_similarity(left, right)))
-        if left_skeleton and right_skeleton:
+        # Within one script, approximate similarity of very short consonant
+        # skeletons/codes is not evidence: "open" (pn) vs "paint" (pnt) scored 0.91
+        # and grounded an installed app the user never named. Cross-script
+        # transliteration keeps the fuzzy path (that is what it exists for).
+        short_ok = not same_script
+        if (
+            left_skeleton
+            and right_skeleton
+            and (
+                short_ok
+                or min(len(left_skeleton), len(right_skeleton)) >= _MIN_FUZZY_SKELETON
+            )
+        ):
             scores.append(
                 float(
                     jellyfish.jaro_winkler_similarity(
@@ -150,7 +165,14 @@ def _similarity(left: str, right: str) -> float:
             )
         left_metaphone = str(jellyfish.metaphone(left) or "")
         right_metaphone = str(jellyfish.metaphone(right) or "")
-        if left_metaphone and right_metaphone:
+        if (
+            left_metaphone
+            and right_metaphone
+            and (
+                short_ok
+                or min(len(left_metaphone), len(right_metaphone)) >= _MIN_FUZZY_SKELETON
+            )
+        ):
             scores.append(
                 float(
                     jellyfish.jaro_winkler_similarity(
@@ -177,12 +199,13 @@ def phonetic_phrase_score(alias: object, text: object) -> float:
     if not alias_tokens or len(text_tokens) < len(alias_tokens):
         return 0.0
 
+    same_script = str(alias or "").isascii() and str(text or "").isascii()
     best = 0.0
     width = len(alias_tokens)
     for start in range(len(text_tokens) - width + 1):
         window = text_tokens[start : start + width]
         token_scores = [
-            _similarity(expected, actual)
+            _similarity(expected, actual, same_script=same_script)
             for expected, actual in zip(alias_tokens, window, strict=True)
         ]
         if min(token_scores, default=0.0) < 0.72:

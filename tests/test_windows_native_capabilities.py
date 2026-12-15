@@ -401,3 +401,29 @@ def test_app_lifecycle_close_is_graceful_and_verified() -> None:
     assert result.data["closed"] is True
     assert result.data["forced_process_termination"] is False
     assert result.data["verification_passed"] is True
+
+
+def test_media_skip_is_verified_only_when_the_track_change_is_observed() -> None:
+    class Skipping(FakeMedia):
+        def __init__(self, changes: bool) -> None:
+            super().__init__()
+            self.title = "Song"
+            self.changes = changes
+
+        def current(self):
+            return {**super().current(), "title": self.title}
+
+        def control(self, action: str) -> bool:
+            if action == "next" and self.changes:
+                self.title = "Next Song"
+            return super().control(action)
+
+    executor = MediaPlaybackExecutor(Skipping(changes=True))
+    changed = executor.execute(executor.prepare(request(executor, "next_media")))
+    assert changed.ok and changed.data["verification_passed"] is True
+
+    executor = MediaPlaybackExecutor(Skipping(changes=False))
+    executor._settle_seconds = 0.0
+    unchanged = executor.execute(executor.prepare(request(executor, "next_media")))
+    # Accepted by the session, but no observable change: performed, never proven.
+    assert unchanged.ok and unchanged.data["verification_passed"] is False

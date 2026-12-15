@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from jarvis.identity.speech_region import (
     SpeechRegionDetector,
 )
 from jarvis.logging_config import configure_logging
+from jarvis.performance import stages as perf_timing
 from jarvis.sensors.gstreamer_av import (
     GStreamerPairedAVConfig,
     GStreamerPairedAVSource,
@@ -79,6 +81,8 @@ _UPDATE_APPROVAL_PROMPT = (
 _REALTIME_LIFECYCLE_TIMEOUT_SECONDS = 12.0
 _STANDBY_ACK_TIMEOUT_SECONDS = 8.0
 _WAKE_ACK_GRACE_SECONDS = 0.85
+# Local VAD speech shorter than this does not cancel the wake acknowledgement.
+_OWNER_SPEECH_CONFIRM_SECONDS = 0.25
 _WAKE_ZERO_TURN_DEGRADED_THRESHOLD = 3
 _WAKE_ACK_INSTRUCTIONS = (
     "The owner invoked you and then paused without giving a request. "
@@ -980,13 +984,20 @@ class VoiceRuntimeController:
 
         self._state = VoiceRuntimeState.ACTIVATING
         self._standby_requested = False
+        startup_timer = perf_timing.StageTimer(
+            "voice_session_startup",
+            follow_up=self._follow_up_listening,
+            wake=pre_roll_after_monotonic is not None,
+        )
         active_end = asyncio.Event()
         self._active_end = active_end
-        notice = await self._before_conversation_session()
+        with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
+            notice = await self._before_conversation_session()
         if notice is not None and initial_instructions is None:
             initial_instructions = notice
             initial_prompt_label = "status notice"
-        session, bridge = self._session_factory(self.config)
+        with perf_timing.bound(startup_timer), perf_timing.stage("session_factory"):
+            session, bridge = self._session_factory(self.config)
         turn_capture = (
             InMemorySpeakerTurnCapture(
                 max_turn_seconds=self.config.max_utterance_seconds
@@ -1087,6 +1098,12 @@ class VoiceRuntimeController:
             nonlocal wake_ack_started, wake_ack_handle, wake_ack_audio_before
             try:
                 await asyncio.sleep(_WAKE_ACK_GRACE_SECONDS)
+                pending = speech_confirm_task
+                if pending is not None and not pending.done():
+                    # Local speech is in progress but not yet confirmed: wait
+                    # for it. Sustained speech cancels this task through
+                    # note_owner_activity(); a blip ends and the ack proceeds.
+                    await asyncio.wait({pending})
                 if (
                     owner_activity.is_set()
                     or exit_in_progress
@@ -1189,6 +1206,10 @@ class VoiceRuntimeController:
                 return False
             exit_in_progress = True
             self._standby_requested = True
+            bridge.conversation.invalidate_response_requests(suspend=True)
+            recovery = getattr(bridge, "silent_audio_recovery", None)
+            if recovery is not None:
+                recovery.close()
             self._cancel_timeout()
             LOGGER.info(
                 "Semantic voice-session standby accepted; realtime JARVIS will "
@@ -1211,13 +1232,34 @@ class VoiceRuntimeController:
             self._arm_timeout(_STANDBY_ACK_TIMEOUT_SECONDS)
             return True
 
+        speech_confirm_task: asyncio.Task[None] | None = None
+
+        async def confirm_owner_speech() -> None:
+            # A VAD "speaking" blip of a few ms (12 Dec: 9 ms right after the wake
+            # word) is not owner speech: cancelling the wake acknowledgement for it
+            # left the owner with silence until the 8 s timeout. Only sustained
+            # speech counts; a committed user turn also counts (on_conversation_item).
+            await asyncio.sleep(_OWNER_SPEECH_CONFIRM_SECONDS)
+            note_owner_activity()
+
         def on_user_state(event: UserStateChangedEvent) -> None:
+            nonlocal speech_confirm_task
             if exit_in_progress:
                 return
             if event.new_state == "speaking":
-                note_owner_activity()
+                if owner_activity.is_set() or wake_ack_started:
+                    # Once the acknowledgement was requested, owner speech wins
+                    # at once (it must never talk over the owner).
+                    note_owner_activity()
+                elif speech_confirm_task is None or speech_confirm_task.done():
+                    speech_confirm_task = asyncio.get_running_loop().create_task(
+                        confirm_owner_speech(), name="jarvis-owner-speech-confirm"
+                    )
                 self._arm_timeout(self.config.max_utterance_seconds)
             elif event.new_state == "listening":
+                if speech_confirm_task is not None and not speech_confirm_task.done():
+                    speech_confirm_task.cancel()
+                    speech_confirm_task = None
                 timeout = (
                     self.config.follow_up_timeout_seconds
                     if has_user_turn or self._follow_up_listening
@@ -1348,15 +1390,17 @@ class VoiceRuntimeController:
             if self._follow_up_listening
             else self.config.initial_request_timeout_seconds
         )
+        tools_started = time.perf_counter()
         if session_tool_factory is not None:
             tools = list(session_tool_factory(bridge.conversation))
         else:
             tools = (
                 list(self._vision_tools.tools) if self._vision_tools is not None else []
             )
-            standby_tools = StandbyAgentTools(request_standby)
+            standby_tools = StandbyAgentTools(request_standby, bridge.conversation)
             tools.extend(standby_tools.tools)
         tools = restrict_tools(tools, self._tool_allowlist)
+        startup_timer.add("session_tools", perf_timing.elapsed_ms(tools_started))
         try:
             try:
                 agent = JarvisVoiceAgent(
@@ -1369,6 +1413,7 @@ class VoiceRuntimeController:
                     handoff.current_model.state.authorize = handoff._authorized
                     handoff.bind_agent(agent)
                     handoff.bind_io(session_input, session_output)
+                session_start = time.perf_counter()
                 await session.start(
                     agent=agent,
                     **(
@@ -1377,10 +1422,15 @@ class VoiceRuntimeController:
                         else {}
                     ),
                 )
+                startup_timer.add(
+                    "realtime_session_start", perf_timing.elapsed_ms(session_start)
+                )
             except Exception:
                 bridge.conversation.fail()
+                startup_timer.emit("failed")
                 raise
             self._state = VoiceRuntimeState.ACTIVE
+            startup_timer.emit("active")
             LOGGER.info("JARVIS realtime conversation is active")
             if initial_instructions is not None:
                 # A proactive question can itself take longer than the normal
@@ -1434,6 +1484,10 @@ class VoiceRuntimeController:
                 and not self._shutdown.is_set()
             ):
                 self._note_wake_session_without_user_turn()
+            if speech_confirm_task is not None and not speech_confirm_task.done():
+                # An unconfirmed speech window must not outlive its session.
+                speech_confirm_task.cancel()
+                await asyncio.gather(speech_confirm_task, return_exceptions=True)
             if wake_ack_task is not None and not wake_ack_task.done():
                 wake_ack_task.cancel()
                 await asyncio.gather(wake_ack_task, return_exceptions=True)

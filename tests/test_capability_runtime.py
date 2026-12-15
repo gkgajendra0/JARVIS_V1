@@ -22,6 +22,7 @@ from jarvis.capabilities.local_reads import (
 from jarvis.capabilities.models import (
     CapabilityDescriptor,
     CapabilityKind,
+    CapabilityOutcomeUnknown,
     CapabilityRequest,
     CapabilityStatus,
 )
@@ -397,3 +398,59 @@ def test_system_status_executes_through_generic_runtime() -> None:
     assert result.data["memory_total_bytes"] > 0
     assert result.data["cpu_logical_count"] >= 1
     assert authority.events[:2] == ["authorize:system_status", "consume"]
+
+
+def test_supersession_during_authorization_denies_before_executor(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "note.txt"
+    path.write_text("test", encoding="utf-8")
+    executor = LocalProjectReadExecutor(ApprovedRootPolicy(project_root=tmp_path))
+    runtime, authority = build_runtime(executor)
+    current = True
+    original_authorize = authority.authorize
+
+    def authorize(prepared):
+        nonlocal current
+        current = False
+        return original_authorize(prepared)
+
+    authority.authorize = authorize
+    result = runtime.execute_operation(
+        session_id="session-1",
+        operation="read_file",
+        parameters={"root": "project", "path": "note.txt"},
+        execution_current=lambda: current,
+    )
+    assert result.status is CapabilityStatus.DENIED
+    assert result.data == {}
+    assert authority.events == ["authorize:read_file", "consume", "audit:denied"]
+
+
+def test_executor_failure_after_authorization_is_audited_not_escaped(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "note.txt"
+    path.write_text("test", encoding="utf-8")
+    executor = LocalProjectReadExecutor(ApprovedRootPolicy(project_root=tmp_path))
+    runtime, authority = build_runtime(executor)
+
+    def broken(prepared):
+        raise OSError("native call failed after the permit was consumed")
+
+    executor.execute = broken
+    with pytest.raises(CapabilityOutcomeUnknown) as raised:
+        runtime.execute_operation(
+            session_id="session-1",
+            operation="read_file",
+            parameters={"root": "project", "path": "note.txt"},
+        )
+    # The exception still stops the goal (no retry of an unknown side effect),
+    # and the consumed permit's outcome is audited as unknown, not failed.
+    assert isinstance(raised.value.__cause__, OSError)
+    assert raised.value.result.status is CapabilityStatus.OUTCOME_UNKNOWN
+    assert authority.events == [
+        "authorize:read_file",
+        "consume",
+        "audit:outcome_unknown",
+    ]

@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from number_parser import parse as parse_numbers
 
 from jarvis.authority.types import ActionOrigin
+from jarvis.capabilities.browser_chrome_tab import is_chrome_tab_goal
 from jarvis.capabilities.models import CapabilityResult, CapabilityStatus
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.hands.app_catalog import AppCatalog, WindowsAppsFolderCatalog
@@ -217,7 +218,7 @@ _ROUTE_GROUP_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "browser",
         "Navigate/read/interact with websites through structured Playwright browser automation.",
-        ("execute_browser_plan",),
+        ("execute_browser_plan", "open_chrome_tab"),
     ),
     (
         "display",
@@ -285,6 +286,20 @@ class HandsOrchestrationError(RuntimeError):
     pass
 
 
+class UngroundedUIEvidence(HandsOrchestrationError):
+    """A UI selector or keyboard chord has no evidence: not named by the user and
+    not present in live UI observations of this goal. Recoverable: the planner is
+    told to observe first (inspect/search) instead of fabricating a target."""
+
+
+class TargetClarificationNeeded(HandsOrchestrationError):
+    """The requested target is ambiguous or unnamed: ask, never guess."""
+
+    def __init__(self, question: str, reason: str) -> None:
+        super().__init__(reason)
+        self.question = question
+
+
 class HandsPlannerLike(Protocol):
     provider_name: str
     model_name: str
@@ -311,6 +326,10 @@ class HandsPlannerLike(Protocol):
 class GroundingContext:
     latest_user_text: str
     recent_user_texts: tuple[str, ...]
+    # Live UI evidence returned by earlier steps of THIS goal (inspect/search
+    # results). Selectors and accelerators may be grounded in it; it never grounds
+    # material user data (typed text, search content, verification values).
+    observed_ui_text: str = ""
 
     @property
     def all_texts(self) -> tuple[str, ...]:
@@ -364,6 +383,64 @@ def _require_material(
             f"{field} is not grounded in the accepted USER conversation"
         )
     return text
+
+
+_SELECTOR_ACTIONS = frozenset(
+    {
+        "focus",
+        "click",
+        "invoke",
+        "get_value",
+        "verify_value",
+        "set_value",
+        "wait_for",
+        "send_text",
+        "press_keys",
+    }
+)
+
+
+def _observed(value: object, observed_ui_text: str) -> bool:
+    needle = " ".join(str(value or "").casefold().split())
+    haystack = " ".join(str(observed_ui_text or "").casefold().split())
+    return bool(needle) and needle in haystack
+
+
+def _require_selector(selector: object, context: GroundingContext) -> None:
+    """A UI target must come from live evidence or the user's own words."""
+
+    if _observed(selector, context.observed_ui_text) or any(
+        _material_in_text(selector, text) for text in context.all_texts
+    ):
+        return
+    raise UngroundedUIEvidence(
+        "UI selector was neither observed in this goal's live UI evidence nor named "
+        "by the user; inspect or search the app first"
+    )
+
+
+def _require_keys(keys: object, context: GroundingContext) -> None:
+    from jarvis.hands.keys import (
+        KeyChordError,
+        canonical_keys,
+        observed_in,
+        parse_chords,
+        spoken_in,
+    )
+
+    try:
+        canonical_keys(keys)
+    except KeyChordError as exc:
+        raise HandsOrchestrationError(str(exc)) from exc
+    for chord in parse_chords(keys):
+        if spoken_in(chord, context.latest_user_text) or observed_in(
+            chord, context.observed_ui_text
+        ):
+            continue
+        raise UngroundedUIEvidence(
+            f"keyboard chord {chord.text} is neither named by the user nor shown as "
+            "an accelerator in live UI evidence; inspect the app first"
+        )
 
 
 def _evidence_grounded(evidence: str, latest_user_text: str) -> bool:
@@ -566,6 +643,11 @@ class HandsOrchestrator:
                     _require_material(
                         step.get("expected"), context, "app verification value"
                     )
+                elif step_action == "press_keys":
+                    _require_keys(step.get("keys"), context)
+                selector = step.get("selector")
+                if step_action in _SELECTOR_ACTIONS and selector not in {None, ""}:
+                    _require_selector(selector, context)
             params = {
                 "app": resolved.display_name,
                 "task": context.latest_user_text,
@@ -722,6 +804,12 @@ class HandsOrchestrator:
             return self._normalize_file_action(action, context)
         if action.operation in _DOCUMENT_OPERATIONS:
             return self._normalize_document_action(action, context)
+        if action.operation == "open_chrome_tab":
+            if action.parameters or not is_chrome_tab_goal(context.latest_user_text):
+                raise HandsOrchestrationError(
+                    "Chrome tab requires an exact one-tab goal"
+                )
+            return NormalizedAction(action.operation, {})
         if action.operation == "execute_browser_plan":
             return self._normalize_browser_action(action, context)
         if action.operation == "set_display_brightness":
@@ -961,7 +1049,15 @@ class HandsOrchestrator:
             normalized = await asyncio.to_thread(
                 self._normalize_action,
                 action,
-                context,
+                GroundingContext(
+                    context.latest_user_text,
+                    context.recent_user_texts,
+                    observed_ui_text=json.dumps(
+                        [item.get("data") for item in observations],
+                        ensure_ascii=False,
+                        default=str,
+                    )[-24_000:],
+                ),
             )
             action_fingerprint = _fingerprint(
                 normalized.operation, normalized.parameters
