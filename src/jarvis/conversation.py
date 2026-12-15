@@ -270,6 +270,27 @@ class ConversationSession:
             return None
         return self._add_cause(_OutstandingCause(origin=request, kind="explicit_reply"))
 
+    def bind_system_reply(self, speech_id: str) -> None:
+        """A Jarvis-initiated system utterance (wake acknowledgement, proactive
+        prompt): never tool authority and never an outstanding cause.
+
+        It carries no USER request, so there is no stale intent it could act
+        on; recording it as an explicit reply made owner speech arriving before
+        its audio contest the whole conversation (15 Dec physical run: the
+        owner's command was then silently discarded). Its own handle is bound
+        without authority. If the provider later delivers that generation as a
+        provider-initiated response, it is bound like any other response: to
+        the current request only (fail-closed rules unchanged).
+        """
+        if (
+            self._status is not ConversationStatus.ACTIVE
+            or not self._response_requests_enabled
+            or not speech_id
+            or speech_id in self._response_requests
+        ):
+            return
+        self._store_response_request(self._ambiguous_request(speech_id))
+
     def _latest_request(self, speech_id: str) -> ResponseRequest | None:
         latest = next(
             (

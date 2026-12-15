@@ -24,7 +24,15 @@ def resolve_winapp_executable() -> str | None:
 
 
 class StructuredWindowsError(RuntimeError):
-    """Raised when the structured Windows automation backend cannot complete."""
+    """Raised when the structured Windows automation backend cannot complete.
+
+    ``code`` is winapp's own error code (e.g. ``element_not_found``) when the CLI
+    reported one; it decides whether a failed step can have had any effect.
+    """
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +51,20 @@ class StructuredCommandResult:
             "payload": self.payload,
             "stdout": self.stdout,
         }
+
+
+def _winapp_error_code(text: str) -> str | None:
+    """winapp --json error envelope: {"error": {"code": ..., ...}}."""
+
+    if not text:
+        return None
+    try:
+        decoded = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    error = decoded.get("error") if isinstance(decoded, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and code else None
 
 
 class WinAppCliBackend:
@@ -130,7 +152,10 @@ class WinAppCliBackend:
 
         if check and completed.returncode != 0:
             detail = stderr or stdout or f"exit code {completed.returncode}"
-            raise StructuredWindowsError(f"winapp {operation} failed: {detail[:500]}")
+            raise StructuredWindowsError(
+                f"winapp {operation} failed: {detail[:500]}",
+                code=_winapp_error_code(stdout) or _winapp_error_code(stderr),
+            )
 
         payload.setdefault("exit_code", int(completed.returncode))
         return StructuredCommandResult(

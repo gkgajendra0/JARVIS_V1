@@ -70,6 +70,9 @@ param(
     [string]$PaidPricingFile = "",
     # Scripted qualification only (skip the voice step).
     [switch]$SkipVoice,
+    # With -PaidHandsCases: continue into the voice step after the targeted cases
+    # (still stops before voice when planning is blocked or the cases fail).
+    [switch]$ThenVoice,
     # Targeted scripted qualification only (e.g. "g07,g08,g09"); never starts voice.
     [ValidatePattern('^$|^[a-z0-9]{1,8}(,[a-z0-9]{1,8}){0,39}$')][string]$PaidHandsCases = "",
     [string]$BenchmarkLevels = "default,minimal,low",
@@ -151,7 +154,7 @@ try {
         $inv = [Globalization.CultureInfo]::InvariantCulture
         $paidLabArgs = @("--paid-daily-cap-inr", $PaidDailyCapInr.ToString($inv), "--paid-monthly-cap-inr", $PaidMonthlyCapInr.ToString($inv), "--paid-ceiling-inr", $PaidCeilingInr.ToString($inv))
         if ($PaidPricingFile) { $paidLabArgs += @("--paid-pricing", [IO.Path]::GetFullPath($PaidPricingFile)) }
-        if ($PaidHandsCases) { $paidLabArgs += @("--paid-hands-cases", $PaidHandsCases); $SkipVoice = $true }
+        if ($PaidHandsCases) { $paidLabArgs += @("--paid-hands-cases", $PaidHandsCases); if (-not $ThenVoice) { $SkipVoice = $true } }
         if ($PaidReconcile) {
             $argsFile = Join-Path $resolvedLab ("paid-reconcile-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".json")
             ConvertTo-Json -InputObject @($PaidReconcileArgs) -Compress | Set-Content -Path $argsFile -Encoding UTF8

@@ -20,7 +20,7 @@ from typing import Any
 
 from jarvis.authority.types import ActionOrigin
 from jarvis.capabilities.models import CapabilityStatus
-from jarvis.hands.contracts import PlannedAction
+from jarvis.hands.contracts import PlannedAction, PlannerTurn
 from jarvis.hands.entities import EntityResolutionError
 from jarvis.hands.orchestrator import (
     GroundingContext,
@@ -28,6 +28,7 @@ from jarvis.hands.orchestrator import (
     HandsOrchestrator,
     TargetClarificationNeeded,
     UngroundedUIEvidence,
+    observed_selectors,
 )
 from jarvis.hands.planner import HandsRouteGroup
 from jarvis.voice import goal_completion
@@ -90,6 +91,28 @@ def _observed_ui_text(observations: list[dict[str, Any]]) -> str:
 
 
 _UIA_UNVERIFIED_BEFORE_VISUAL = 2
+_MAX_NO_EFFECT_RECOVERIES = 1
+
+
+def _pending_ui_requirement(ledger, assessment, app) -> bool:
+    """An unmet UI requirement that may act inside ``app`` (target-less or same)."""
+
+    if not ledger:
+        return False
+    unmet = set(assessment.unsatisfied_parts)
+    name = str(app or "").casefold().strip()
+    for requirement in ledger:
+        if (
+            requirement.span not in unmet
+            or requirement.operation != "execute_windows_plan"
+        ):
+            continue
+        targets = {str(requirement.target or "").casefold()} | {
+            str(item).casefold() for item in requirement.app_names
+        }
+        if requirement.target is None or name in targets:
+            return True
+    return False
 
 
 def _bounded_log_reason(reason: object, *, max_chars: int = 240) -> str:
@@ -470,6 +493,24 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
         ledger = goal_completion.transcript_ledger(latest, resolver)
         refused_actions = 0
         ledger_rejections: set[str] = set()
+        # JARVIS-initiated read-only UI observation, run instead of a planner
+        # call (it saves a round trip and gives the planner real selectors).
+        forced: PlannedAction | None = None
+        observed_apps: set[str] = set()
+        no_effect_recoveries = 0
+
+        def observe(app: object, evidence: str, why: str) -> PlannedAction | None:
+            key = str(app or "").casefold().strip()
+            if not key or not any(
+                item.operation == "execute_windows_plan" for item in candidates
+            ):
+                return None
+            LOGGER.info("Hands UI observation scheduled | reason=%s", why)
+            return PlannedAction(
+                operation="execute_windows_plan",
+                parameters={"app": str(app), "plan": [{"action": "inspect"}]},
+                evidence=evidence,
+            )
 
         def stopped(status: str, reason: str, *, failed_operation: str | None = None):
             return self._stopped_payload(
@@ -518,19 +559,24 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             )
 
         for step_number in range(1, _VOICE_MAX_ACTIONS + 1):
-            plan_started = time.perf_counter()
-            decision = await self._planner.next_action(
-                goal=latest,
-                recent_user_turns=recent_user_turns,
-                candidate_operations=candidates,
-                observations=tuple(observations),
-            )
-            plan_ms = (time.perf_counter() - plan_started) * 1000
-            LOGGER.info(
-                "Hands planning latency | step=%s | elapsed_ms=%.1f",
-                step_number,
-                plan_ms,
-            )
+            forced_step = forced is not None
+            if forced is not None:
+                decision = PlannerTurn(action=forced)
+                forced = None
+            else:
+                plan_started = time.perf_counter()
+                decision = await self._planner.next_action(
+                    goal=latest,
+                    recent_user_turns=recent_user_turns,
+                    candidate_operations=candidates,
+                    observations=tuple(observations),
+                )
+                plan_ms = (time.perf_counter() - plan_started) * 1000
+                LOGGER.info(
+                    "Hands planning latency | step=%s | elapsed_ms=%.1f",
+                    step_number,
+                    plan_ms,
+                )
 
             if (
                 decision.clarification_question is not None
@@ -651,6 +697,7 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 context.latest_user_text,
                 context.recent_user_texts,
                 observed_ui_text=_observed_ui_text(observations),
+                observed_selectors=observed_selectors(observations),
             )
             try:
                 # Planner path only: transcript-derived and verified-context paths
@@ -669,6 +716,18 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     action.operation,
                     ungrounded_ui,
                 )
+                app_key = str(action.parameters.get("app") or "").casefold().strip()
+                if (
+                    ungrounded_ui < 2
+                    and action.operation == "execute_windows_plan"
+                    and app_key not in observed_apps
+                ):
+                    # Observe the app now instead of asking the planner to.
+                    forced = observe(
+                        action.parameters.get("app"),
+                        action.evidence,
+                        "ungrounded_ui_target",
+                    )
                 if ungrounded_ui >= 2:
                     return stopped(
                         "failed",
@@ -751,7 +810,7 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
             action_fingerprint = self._action_fingerprint(
                 normalized.operation, normalized.parameters
             )
-            if action_fingerprint in attempted:
+            if action_fingerprint in attempted and not forced_step:
                 if (
                     normalized.operation == "execute_windows_plan"
                     and not structured_stagnation_escalated
@@ -821,7 +880,10 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     normalized, result, action.evidence, read_only=bool(read_only)
                 )
             )
-            attempted[action_fingerprint] = bool(result.ok)
+            if not forced_step:
+                # JARVIS's own read-only observations never count as a repeated
+                # planner action (a later planner inspect stays allowed).
+                attempted[action_fingerprint] = bool(result.ok)
             observation = self._observation(
                 normalized,
                 result,
@@ -841,12 +903,28 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 execute_ms,
             )
 
+            if normalized.operation == "execute_windows_plan" and observation.get(
+                "ui_elements"
+            ):
+                observed_apps.add(
+                    str(normalized.parameters.get("app") or "").casefold()
+                )
             if result.ok:
                 assessment = goal_completion.assess(ledger, executed)
                 if self._planner_free_completion(latest, executed[-1], assessment):
                     # Every requirement is matched by an executed effect: no
                     # further inference (verified -> success, else unverified).
                     return finished(assessment, "deterministic_verified_terminal")
+                app = normalized.parameters.get("app")
+                if (
+                    normalized.operation in {"open_app", "focus_window"}
+                    and verified
+                    and str(app or "").casefold() not in observed_apps
+                    and _pending_ui_requirement(ledger, assessment, app)
+                ):
+                    # The next part acts inside this app: observe it now (read
+                    # only) so the planner's next turn has executable selectors.
+                    forced = observe(app, action.evidence, "pending_ui_requirement")
 
             if normalized.operation == "execute_windows_plan":
                 if verified:
@@ -882,6 +960,31 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 if "app_ui" in selected:
                     candidates = self._with_visual_candidate(candidates, route_groups)
                 continue
+            if (
+                normalized.operation == "execute_windows_plan"
+                and result.data.get("effect") == "none"
+                and no_effect_recoveries < _MAX_NO_EFFECT_RECOVERIES
+            ):
+                # winapp failed BEFORE acting (e.g. element_not_found) and no
+                # earlier step of that plan changed anything: nothing to undo or
+                # replay. Re-observe once and let the planner choose a current
+                # selector. An unknown effect is never retried.
+                no_effect_recoveries += 1
+                failed = result.data.get("failed_step") or {}
+                LOGGER.info(
+                    "Hands UI step failed without effect; bounded recovery | "
+                    "error_code=%s | action=%s | recovery=%s",
+                    failed.get("error_code"),
+                    failed.get("action"),
+                    no_effect_recoveries,
+                )
+                forced = observe(
+                    normalized.parameters.get("app"),
+                    action.evidence,
+                    "no_effect_failure",
+                )
+                if forced is not None:
+                    continue
             return stopped(
                 "failed",
                 result.reason or result.status.value,
@@ -928,7 +1031,12 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                 resolver=resolver,
             )
         except goal_completion.LedgerError as exc:
-            LOGGER.info("Hands requirement ledger rejected | code=%s", exc.code)
+            LOGGER.info(
+                "Hands requirement ledger rejected | code=%s | part=%s | requirements=%s",
+                exc.code,
+                "-" if exc.index is None else exc.index + 1,
+                len(raw),
+            )
             return current, exc.code
         if current and (
             len(current) > len(ledger)

@@ -32,6 +32,7 @@ from jarvis.computer.structured_windows import (
     StructuredWindowsError,
     WinAppCliBackend,
 )
+from jarvis.computer.ui_elements import NO_EFFECT_ERROR_CODES, extract_elements
 from jarvis.hands.app_catalog import validate_app_name
 
 _MAX_TASK_CHARACTERS = 1_500
@@ -61,6 +62,10 @@ _MUTATING_STRUCTURED_ACTIONS = {
     "press_keys",
     "set_value",
 }
+_OBSERVING_STRUCTURED_ACTIONS = {"inspect", "search"}
+# Steps that change application content or state the user would see. Focus is
+# excluded: it only moves keyboard focus and changes no content.
+_CONTENT_CHANGING_ACTIONS = _MUTATING_STRUCTURED_ACTIONS - {"focus"}
 _READ_STRUCTURED_ACTIONS = {
     "inspect",
     "search",
@@ -345,6 +350,27 @@ def _extract_value(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _observation_summary(
+    payload: dict[str, Any], elements: list[dict[str, Any]]
+) -> dict[str, Any]:
+    windows = payload.get("windows")
+    titles = [
+        str(item.get("title"))[:120]
+        for item in (windows if isinstance(windows, list) else ())
+        if isinstance(item, dict) and item.get("title")
+    ][:5]
+    summary: dict[str, Any] = {
+        "exit_code": payload.get("exit_code", 0),
+        "element_count": len(elements),
+    }
+    if titles:
+        summary["windows"] = titles
+    for key in ("matchCount", "hasMore"):
+        if key in payload:
+            summary[key] = payload[key]
+    return summary
+
+
 def _compact_payload(payload: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(payload, ensure_ascii=False, default=str)
     if len(encoded) <= _MAX_RESULT_JSON_CHARACTERS:
@@ -491,13 +517,20 @@ class WindowsStructuredControlExecutor:
                         )
                     result = self._execute_step(ui, app, step)
 
-                result_payload = _compact_payload(dict(result.payload))
                 record: dict[str, Any] = {
                     "index": index,
                     "action": action,
                     "elapsed_ms": round(result.elapsed_ms, 1),
-                    "payload": result_payload,
                 }
+                if action in _OBSERVING_STRUCTURED_ACTIONS:
+                    # Executable selectors are lifted out BEFORE any compaction
+                    # (a truncated tree used to hide them); the raw tree is not
+                    # passed on, only the element list and the window titles.
+                    elements = extract_elements(result.payload)
+                    record["elements"] = elements
+                    record["payload"] = _observation_summary(result.payload, elements)
+                else:
+                    record["payload"] = _compact_payload(dict(result.payload))
                 if action == "verify_value":
                     actual = _extract_value(result.payload)
                     expected = str(step["expected"])
@@ -521,11 +554,35 @@ class WindowsStructuredControlExecutor:
                         )
                 results.append(record)
         except (StructuredWindowsError, CapabilityExecutionError, ValueError) as exc:
+            code = getattr(exc, "code", None)
+            failed_index = len(results) + 1
+            failed_action = (
+                str(plan[failed_index - 1]["action"])
+                if failed_index <= len(plan)
+                else ""
+            )
+            changed_before = any(
+                item["action"] in _CONTENT_CHANGING_ACTIONS for item in results
+            )
             return CapabilityResult(
                 status=CapabilityStatus.FAILED,
                 capability_key=self.capability_key,
                 operation=prepared.request.operation,
-                data={"steps": results},
+                data={
+                    "steps": results,
+                    "failed_step": {
+                        "index": failed_index,
+                        "action": failed_action,
+                        "error_code": code,
+                    },
+                    # "none" only when winapp's documented pre-action error means
+                    # the failing step did nothing AND no earlier step of this
+                    # plan changed content. Anything else is "unknown" and is
+                    # never retried automatically.
+                    "effect": "none"
+                    if code in NO_EFFECT_ERROR_CODES and not changed_before
+                    else "unknown",
+                },
                 reason=str(exc),
                 elapsed_ms=(time.monotonic() - started) * 1000,
                 provenance=("Microsoft winapp UI Automation",),

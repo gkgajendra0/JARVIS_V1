@@ -251,10 +251,13 @@ async def test_single_clause_goal_is_not_completed_by_a_first_preparatory_step()
     result = await voice(executor, planner).execute_goal(
         session_id="s", goal="Type hello in Notepad."
     )
+    # open, then JARVIS's own read-only inspect (a UI part is pending), then type.
     assert [call.operation for call in executor.calls] == [
         "open_app",
         "execute_windows_plan",
+        "execute_windows_plan",
     ]
+    assert executor.calls[1].parameters["plan"] == [{"action": "inspect"}]
     # Proven by the verified literal: no completion inference needed.
     assert result["ok"] is True
     assert result["completion_mode"] == "deterministic_verified_terminal"
@@ -340,11 +343,6 @@ async def test_fabricated_selector_is_refused_until_observed():
             ),
             act(
                 "execute_windows_plan",
-                {"app": "Notepad", "plan": [{"action": "inspect"}]},
-                "Add a new tab in Notepad",
-            ),
-            act(
-                "execute_windows_plan",
                 {
                     "app": "Notepad",
                     "plan": [{"action": "invoke", "selector": "btn-new-tab-7"}],
@@ -364,9 +362,15 @@ async def test_fabricated_selector_is_refused_until_observed():
                     {
                         "index": 1,
                         "action": "inspect",
-                        "payload": {
-                            "tree": [{"id": "btn-new-tab-7", "name": "Add New Tab"}]
-                        },
+                        # As the real executor records it: winapp selectors.
+                        "payload": {"exit_code": 0, "element_count": 1},
+                        "elements": [
+                            {
+                                "selector": "btn-new-tab-7",
+                                "type": "Button",
+                                "name": "Add New Tab",
+                            }
+                        ],
                     }
                 ]
                 return type(result)(

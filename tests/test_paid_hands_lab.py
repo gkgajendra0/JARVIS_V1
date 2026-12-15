@@ -604,5 +604,8 @@ def test_launcher_targeted_run_never_starts_voice_and_blocked_exit_stops():
         / "windows"
         / "Start-JarvisPracticalAcceptance.ps1"
     ).read_text(encoding="utf-8")
-    assert '"--paid-hands-cases", $PaidHandsCases); $SkipVoice = $true' in text
+    assert (
+        '"--paid-hands-cases", $PaidHandsCases); if (-not $ThenVoice) '
+        "{ $SkipVoice = $true }" in text
+    )
     assert "$LASTEXITCODE -eq 4" in text

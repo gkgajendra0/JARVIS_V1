@@ -94,6 +94,15 @@ _WAKE_ACK_INSTRUCTIONS = (
 )
 
 
+def _system_reply(bridge):
+    """Context marking a Jarvis-initiated utterance (tolerates test doubles)."""
+
+    import contextlib
+
+    marker = getattr(bridge, "system_reply", None)
+    return marker() if callable(marker) else contextlib.nullcontext()
+
+
 class VoiceRuntimeState(str, Enum):
     STOPPED = "stopped"
     IDLE = "idle"
@@ -1117,11 +1126,14 @@ class VoiceRuntimeController:
                     "requesting one brief realtime acknowledgement"
                 )
                 wake_ack_audio_before = played_segments()
-                handle = session.generate_reply(
-                    instructions=_WAKE_ACK_INSTRUCTIONS,
-                    allow_interruptions=True,
-                    input_modality="text",
-                )
+                # A system utterance: no tool authority, no outstanding cause,
+                # so owner speech racing it never contests the conversation.
+                with _system_reply(bridge):
+                    handle = session.generate_reply(
+                        instructions=_WAKE_ACK_INSTRUCTIONS,
+                        allow_interruptions=True,
+                        input_modality="text",
+                    )
                 wake_ack_handle = handle
                 await handle.wait_for_playout()
                 if getattr(handle, "interrupted", False) is True:
@@ -1438,11 +1450,12 @@ class VoiceRuntimeController:
                 # while JARVIS is still asking the question. Playback completion
                 # will arm the ordinary follow-up window for the owner's reply.
                 self._cancel_timeout()
-                prompt_handle = session.generate_reply(
-                    instructions=initial_instructions,
-                    allow_interruptions=True,
-                    input_modality="text",
-                )
+                with _system_reply(bridge):
+                    prompt_handle = session.generate_reply(
+                        instructions=initial_instructions,
+                        allow_interruptions=True,
+                        input_modality="text",
+                    )
                 await self._wait_for_realtime_speech(
                     prompt_handle,
                     label=initial_prompt_label,

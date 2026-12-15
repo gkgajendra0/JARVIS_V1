@@ -109,6 +109,11 @@ Rules:
 - For a task inside a desktop app, do not guess unseen controls or selectors. If current
   observations do not expose enough UI state, first use ``execute_windows_plan`` with a
   small read-only ``inspect`` or ``search`` step to observe the live accessibility tree.
+  JARVIS may already have observed the app for you: look for ``ui_elements``.
+- A ``selector`` must be copied EXACTLY from the ``selector`` field of an element in
+  this goal's ``ui_elements`` for the same app (or be words the USER said). An
+  element's ``type`` (e.g. Document, Edit, Button) or ``name`` is a description, never
+  a selector, and is refused.
 - After observing UIA state, prefer one bounded micro-plan containing all immediately
   grounded dependent actions. Finish that micro-plan with an observation/verification
   step when the resulting state can be checked locally.

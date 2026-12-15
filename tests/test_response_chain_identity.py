@@ -387,3 +387,55 @@ async def test_outstanding_continuation_never_expires_into_authority():
     clock.now += LONG_DELAY_SECONDS
     speak(conversation, "Open Calculator")
     assert authority(conversation, generation(session)) is None
+
+
+# ---- 15 Dec physical run: wake acknowledgement raced by owner speech ----------
+
+
+def _wake_ack(session, bridge, *, marked):
+    conversation = bridge.conversation
+    conversation.begin_user_activity()  # wake-time VAD blip (seen in the log)
+    if marked:
+        with bridge.system_reply():
+            ack = generation(session, user_initiated=True)
+    else:
+        ack = generation(session, user_initiated=True)
+    ack.interrupt()  # owner speech arrives before the acknowledgement's audio
+    return ack
+
+
+async def test_unmarked_wake_ack_reproduces_the_contested_discard():
+    """Reproduction of the old behaviour: an authority-bearing explicit reply."""
+
+    session, bridge, conversation, _clock = bridge_for()
+    _wake_ack(session, bridge, marked=False)
+    speak(conversation, "Open Notepad and then type Hello World.")
+    assert conversation.contested
+    assert conversation.contested_reason == "stale_explicit_reply_outstanding"
+    assert authority(conversation, generation(session)) is None  # command lost
+
+
+async def test_wake_ack_raced_by_owner_speech_keeps_the_owner_command():
+    session, bridge, conversation, _clock = bridge_for()
+    ack = _wake_ack(session, bridge, marked=True)
+    assert authority(conversation, ack) is None  # a system reply never acts
+    speak(conversation, "Open Notepad and then type Hello World.")
+    assert not conversation.contested
+    answer = generation(session)  # the provider's response to the command
+    invocation = authority(conversation, answer)
+    assert invocation is not None and invocation.is_current()
+
+
+async def test_real_stale_causes_still_contest_after_the_change():
+    """The fix is limited to system utterances: stale tool work still contests."""
+
+    session, bridge, conversation, _clock = bridge_for(
+        gemini(google_types.Behavior.BLOCKING)
+    )
+    _wake_ack(session, bridge, marked=True)
+    speak(conversation, "Research overseas jobs")
+    old = generation(session)
+    call_tool(session, old)  # BLOCKING: a continuation is owed to the old request
+    speak(conversation, "Open Notepad")
+    assert conversation.contested
+    assert authority(conversation, generation(session)) is None

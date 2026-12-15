@@ -318,3 +318,79 @@ def test_alternatives_and_inverted_order_are_never_derived_deterministically(goa
     # "or" asks for one of them; "X after Y" means Y first. Neither may become a
     # spoken-order ledger demanding both / the wrong order.
     assert transcript_ledger(goal) is None
+
+
+# ---------------- 15 Dec physical run: fuzzy app mention invented a requirement
+
+
+class _Catalog:
+    def __init__(self, names):
+        from jarvis.hands.app_catalog import InstalledApp
+
+        self._entries = tuple(
+            InstalledApp(name, "app." + name.casefold().replace(" ", "."))
+            for name in names
+        )
+
+    def entries(self):
+        return self._entries
+
+    def resolve(self, query):
+        from jarvis.hands.app_catalog import AppCatalogError
+
+        raise AppCatalogError(query)
+
+
+def _real_resolver(*names):
+    from jarvis.hands.entities import AppEntityResolver
+
+    return AppEntityResolver(_Catalog(names))
+
+
+PHYSICAL = "Open Notepad and then type Hello World."
+PLANNER_LEDGER = [
+    {"span": "Open Notepad", "operation": "open_app", "target": "Notepad"},
+    {
+        "span": "type Hello World",
+        "operation": "execute_windows_plan",
+        "text": "Hello World",
+    },
+]
+
+
+def test_fuzzy_app_mentions_never_turn_typing_into_an_app_to_open():
+    # The production resolver fuzzily "mentions" Word (world) and Hello in
+    # "type hello world"; before the fix this produced
+    # [open_app notepad, open_app "type hello world"].
+    resolver = _real_resolver("Notepad", "Word", "Hello", "Calculator")
+    assert transcript_ledger(PHYSICAL, resolver) is None
+
+
+def test_the_physical_command_ledger_is_accepted_with_the_real_resolver():
+    resolver = _real_resolver("Notepad", "Word", "Hello", "Calculator")
+    ledger = build_ledger(
+        PHYSICAL, PLANNER_LEDGER, candidate_operations=OPS, resolver=resolver
+    )
+    assert [(r.operation, r.text) for r in ledger] == [
+        ("open_app", None),
+        ("execute_windows_plan", "Hello World"),
+    ]
+
+
+def test_bare_app_coordination_still_derives_with_the_real_resolver():
+    resolver = _real_resolver("Notepad", "Word", "Calculator")
+    for goal, apps in [
+        ("Close Calculator and Notepad.", ["calculator", "notepad"]),
+        ("Open Notepad and Word.", ["notepad", "word"]),
+    ]:
+        ledger = transcript_ledger(goal, resolver)
+        assert [r.target for r in ledger] == apps
+
+
+def test_exact_literal_validation_is_unchanged_for_the_physical_command():
+    resolver = _real_resolver("Notepad", "Word", "Hello")
+    for wrong in ("hello world", "Hello world", "Hello World!", "HelloWorld"):
+        raw = [PLANNER_LEDGER[0], {**PLANNER_LEDGER[1], "text": wrong}]
+        with pytest.raises(LedgerError) as caught:
+            build_ledger(PHYSICAL, raw, candidate_operations=OPS, resolver=resolver)
+        assert caught.value.code == "text_not_verbatim"

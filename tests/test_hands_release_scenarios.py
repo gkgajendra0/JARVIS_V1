@@ -137,10 +137,24 @@ class CalculatorUI(UIExecutor):
         result = super().execute(prepared)
         if not any(step["action"] == "inspect" for step in plan):
             return result
-        tree = [{"id": key, "name": label} for key, label in self.BUTTONS.items()]
-        tree.append({"id": "display", "name": f"Display is {self.value or 0}"})
+        # As the real executor records an inspect: winapp selectors per element.
+        elements = [
+            {"selector": key, "type": "Button", "name": label}
+            for key, label in self.BUTTONS.items()
+        ]
+        elements.append(
+            {
+                "selector": "display",
+                "type": "Text",
+                "name": f"Display is {self.value or 0}",
+            }
+        )
         records = [
-            {**record, "payload": {"exit_code": 0, "tree": tree}}
+            {
+                **record,
+                "payload": {"exit_code": 0, "element_count": len(elements)},
+                "elements": elements,
+            }
             if record["action"] == "inspect"
             else record
             for record in result.data["steps"]
@@ -307,7 +321,12 @@ async def test_a_refused_later_step_reports_the_work_already_done():
         session_id="s", goal="Open Notepad and write my notes."
     )
     assert result["ok"] is False and result["status"] == "failed"
-    assert [call.operation for call in executor.calls] == ["open_app"]
+    # Open, then JARVIS's own read-only inspect; the refused typing never ran.
+    assert [call.operation for call in executor.calls] == [
+        "open_app",
+        "execute_windows_plan",
+    ]
+    assert executor.calls[1].parameters["plan"] == [{"action": "inspect"}]
     assert result["step_outcomes"][0]["verified"] is True
     assert result["unsatisfied_parts"] == ["write my notes"]
 

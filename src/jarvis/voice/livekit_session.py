@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -293,6 +294,9 @@ class LiveKitConversationBridge:
         # back to the response that issued it. Handles hold their own items.
         self._response_handles: OrderedDict[str, Any] = OrderedDict()
         self._explicit_causes: dict[str, int] = {}
+        # >0 while Jarvis itself requests a system utterance (speech_created is
+        # emitted synchronously inside generate_reply).
+        self._system_replies = 0
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("conversation_item_added", self._on_conversation_item_added)
         session.on("speech_created", self._on_speech_created)
@@ -321,6 +325,9 @@ class LiveKitConversationBridge:
         # Only an event that says it was requested through generate_reply is an
         # explicit reply; anything else is treated as provider-initiated.
         explicit = getattr(event, "user_initiated", False) is True
+        if explicit and self._system_replies > 0:
+            self.conversation.bind_system_reply(speech_id)
+            return
         cause_id = self.conversation.bind_response_request(
             speech_id, provider_initiated=not explicit, explicit_reply=explicit
         )
@@ -333,6 +340,16 @@ class LiveKitConversationBridge:
             add_done_callback = getattr(handle, "add_done_callback", None)
             if callable(add_done_callback):
                 add_done_callback(self._explicit_reply_done)
+
+    @contextlib.contextmanager
+    def system_reply(self):
+        """Mark the generate_reply issued inside as a system utterance."""
+
+        self._system_replies += 1
+        try:
+            yield
+        finally:
+            self._system_replies -= 1
 
     def _explicit_reply_received(self, speech_id: str) -> None:
         cause_id = self._explicit_causes.pop(speech_id, None)

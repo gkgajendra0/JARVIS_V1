@@ -330,6 +330,11 @@ class GroundingContext:
     # results). Selectors and accelerators may be grounded in it; it never grounds
     # material user data (typed text, search content, verification values).
     observed_ui_text: str = ""
+    # Executable selectors observed in THIS goal, scoped by app:
+    # (casefolded app display name, exact winapp selector). Only these (or the
+    # user's own words) ground a UI target; a control's type or name text in
+    # observed_ui_text never does.
+    observed_selectors: frozenset[tuple[str, str]] = frozenset()
 
     @property
     def all_texts(self) -> tuple[str, ...]:
@@ -400,22 +405,45 @@ _SELECTOR_ACTIONS = frozenset(
 )
 
 
-def _observed(value: object, observed_ui_text: str) -> bool:
-    needle = " ".join(str(value or "").casefold().split())
-    haystack = " ".join(str(observed_ui_text or "").casefold().split())
-    return bool(needle) and needle in haystack
+def observed_selectors(observations) -> frozenset[tuple[str, str]]:
+    """Executable selectors this goal observed, scoped by the app they belong to."""
+
+    from jarvis.computer.ui_elements import elements_of
+
+    found: set[tuple[str, str]] = set()
+    for item in observations or ():
+        if not isinstance(item, dict):
+            continue
+        app = str(item.get("app") or "").casefold().strip()
+        elements = item.get("ui_elements")
+        if elements is None:
+            elements = elements_of(item.get("data"))
+        for element in elements or ():
+            selector = element.get("selector") if isinstance(element, dict) else None
+            if app and isinstance(selector, str) and selector:
+                found.add((app, selector))
+    return frozenset(found)
 
 
-def _require_selector(selector: object, context: GroundingContext) -> None:
-    """A UI target must come from live evidence or the user's own words."""
+def _require_selector(
+    selector: object, context: GroundingContext, app: str = ""
+) -> None:
+    """A UI target must be an observed executable selector or the user's words.
 
-    if _observed(selector, context.observed_ui_text) or any(
+    Observed means: listed as an element ``selector`` of the same app in this
+    goal's live UI evidence (exact). A control type or name merely appearing in
+    the evidence is not a selector (15 Dec: "Document" -> element_not_found).
+    """
+
+    key = (str(app or "").casefold().strip(), str(selector or ""))
+    if key in context.observed_selectors or any(
         _material_in_text(selector, text) for text in context.all_texts
     ):
         return
     raise UngroundedUIEvidence(
-        "UI selector was neither observed in this goal's live UI evidence nor named "
-        "by the user; inspect or search the app first"
+        "UI selector is not an executable selector observed for this app in this "
+        "goal (use an element's exact 'selector' from ui_elements), nor named by "
+        "the user; inspect or search the app first"
     )
 
 
@@ -647,7 +675,7 @@ class HandsOrchestrator:
                     _require_keys(step.get("keys"), context)
                 selector = step.get("selector")
                 if step_action in _SELECTOR_ACTIONS and selector not in {None, ""}:
-                    _require_selector(selector, context)
+                    _require_selector(selector, context, resolved.display_name)
             params = {
                 "app": resolved.display_name,
                 "task": context.latest_user_text,
@@ -948,7 +976,7 @@ class HandsOrchestrator:
         *,
         step_number: int,
     ) -> dict[str, Any]:
-        return {
+        observation = {
             "step": step_number,
             "operation": action.operation,
             "status": result.status.value,
@@ -957,6 +985,13 @@ class HandsOrchestrator:
             "data": _safe_preview(result.data),
             "verified": bool(result.data.get("verification_passed", result.ok)),
         }
+        if action.operation == "execute_windows_plan":
+            from jarvis.computer.ui_elements import elements_of
+
+            # Outside the bounded preview, so selectors are never truncated away.
+            observation["app"] = str(action.parameters.get("app") or "")
+            observation["ui_elements"] = elements_of(result.data)
+        return observation
 
     async def execute_goal(
         self,
@@ -1057,6 +1092,7 @@ class HandsOrchestrator:
                         ensure_ascii=False,
                         default=str,
                     )[-24_000:],
+                    observed_selectors=observed_selectors(observations),
                 ),
             )
             action_fingerprint = _fingerprint(

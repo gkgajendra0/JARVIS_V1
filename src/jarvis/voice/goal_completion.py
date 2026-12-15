@@ -62,9 +62,14 @@ _REFERENCE_TOKENS = frozenset(
 class LedgerError(ValueError):
     """The planner's requirement ledger failed validation (``code`` is content-free)."""
 
-    def __init__(self, code: str, message: str = "") -> None:
+    def __init__(
+        self, code: str, message: str = "", *, index: int | None = None
+    ) -> None:
         super().__init__(message or code)
         self.code = code
+        # Position (in spoken order) of the requirement or clause that failed;
+        # content-free, so it can be logged for diagnosis.
+        self.index = index
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,10 +287,27 @@ def _connectors(
 
 
 def _names_app(resolver):
+    """Whether a clause IS a bare app name (for coordinated ellipsis only).
+
+    "Mentions an app" is not enough: fuzzy entity grounding matches "type hello
+    world" to installed apps named "Word" and "Hello" (15 Dec physical run),
+    which turned the typing part into ``open_app "type hello world"`` and made
+    every correct planner ledger "contradict" the transcript. A clause qualifies
+    only when every content word of it belongs to one mentioned app's name.
+    """
+
+    from jarvis.voice.hands_proposals import _FILLERS
+
     def names_app(clause: str) -> bool:
         if resolver is None:
             return 1 <= len(_tokens(clause)) <= 2
-        return bool(mentioned_targets(resolver, clause))
+        words = {token for token in _tokens(clause) if token not in _FILLERS}
+        if not words:
+            return False
+        return any(
+            words <= set(_tokens(target.display_name))
+            for target in mentioned_targets(resolver, clause)
+        )
 
     return names_app
 
@@ -371,8 +393,6 @@ def build_ledger(
 ) -> tuple[LedgerRequirement, ...]:
     """Validate the planner's requirement ledger against the transcript."""
 
-    from jarvis.hands.keys import KeyChordError, canonical_keys, parse_chords, spoken_in
-
     if not raw:
         raise LedgerError("missing", "no requirements were given")
     if len(raw) > MAX_REQUIREMENTS:
@@ -392,52 +412,72 @@ def build_ledger(
     previous_end = -1
     ledger: list[LedgerRequirement] = []
     for index, (start, span, item) in enumerate(located):
-        if start < previous_end:
-            raise LedgerError("overlapping_spans")
-        previous_end = start + len(span)
-        operation = str(item.get("operation") or "").strip()
-        if operation not in candidate_operations:
-            raise LedgerError("unknown_operation")
-        target = _norm(item.get("target")) or None
-        if target is not None and target.lower() not in span.lower():
-            raise LedgerError("target_not_in_span")
-        text = _norm(item.get("text")) or None
-        if text is not None and text not in norm_goal[start : start + len(span)]:
-            # Literals are exact: case and punctuation as spoken/transcribed.
-            raise LedgerError("text_not_verbatim")
-        keys: tuple[str, ...] = ()
-        if item.get("keys"):
-            try:
-                keys = tuple(canonical_keys(item.get("keys")).split())
-            except KeyChordError as exc:
-                raise LedgerError("invalid_keys", str(exc)) from exc
-            for chord in parse_chords(" ".join(keys)):
-                if not spoken_in(chord, span):
-                    raise LedgerError("keys_not_named")
-        app_ids: tuple[str, ...] = ()
-        app_names: tuple[str, ...] = ()
-        if target is not None:
-            targets = mentioned_targets(resolver, target)
-            if len(targets) > 1:
-                raise LedgerError("ambiguous_target")
-            app_ids = tuple(t.app_id for t in targets)
-            app_names = tuple(t.display_name for t in targets)
-        ledger.append(
-            LedgerRequirement(
-                index=index,
-                span=span,
-                start=start,
-                operation=operation,
-                target=target,
-                text=text,
-                keys=keys,
-                order_free=bool(item.get("order_free", False)),
-                kind="read" if item.get("kind") == "read" else "change",
-                app_ids=app_ids,
-                app_names=app_names,
+        try:
+            requirement = _validated_requirement(
+                index,
+                start,
+                span,
+                item,
+                previous_end,
+                norm_goal,
+                candidate_operations,
+                resolver,
             )
-        )
+        except LedgerError as exc:
+            exc.index = index
+            raise
+        previous_end = start + len(span)
+        ledger.append(requirement)
     return _cross_check(goal, tuple(ledger), resolver)
+
+
+def _validated_requirement(
+    index, start, span, item, previous_end, norm_goal, candidate_operations, resolver
+) -> LedgerRequirement:
+    from jarvis.hands.keys import KeyChordError, canonical_keys, parse_chords, spoken_in
+
+    if start < previous_end:
+        raise LedgerError("overlapping_spans")
+    operation = str(item.get("operation") or "").strip()
+    if operation not in candidate_operations:
+        raise LedgerError("unknown_operation")
+    target = _norm(item.get("target")) or None
+    if target is not None and target.lower() not in span.lower():
+        raise LedgerError("target_not_in_span")
+    text = _norm(item.get("text")) or None
+    if text is not None and text not in norm_goal[start : start + len(span)]:
+        # Literals are exact: case and punctuation as spoken/transcribed.
+        raise LedgerError("text_not_verbatim")
+    keys: tuple[str, ...] = ()
+    if item.get("keys"):
+        try:
+            keys = tuple(canonical_keys(item.get("keys")).split())
+        except KeyChordError as exc:
+            raise LedgerError("invalid_keys", str(exc)) from exc
+        for chord in parse_chords(" ".join(keys)):
+            if not spoken_in(chord, span):
+                raise LedgerError("keys_not_named")
+    app_ids: tuple[str, ...] = ()
+    app_names: tuple[str, ...] = ()
+    if target is not None:
+        targets = mentioned_targets(resolver, target)
+        if len(targets) > 1:
+            raise LedgerError("ambiguous_target")
+        app_ids = tuple(t.app_id for t in targets)
+        app_names = tuple(t.display_name for t in targets)
+    return LedgerRequirement(
+        index=index,
+        span=span,
+        start=start,
+        operation=operation,
+        target=target,
+        text=text,
+        keys=keys,
+        order_free=bool(item.get("order_free", False)),
+        kind="read" if item.get("kind") == "read" else "change",
+        app_ids=app_ids,
+        app_names=app_names,
+    )
 
 
 def _span_token_indexes(goal: str, requirement: LedgerRequirement) -> set[int]:
@@ -491,13 +531,15 @@ def _cross_check(
     enriched = list(ledger)
     clauses = _clauses(goal)
     located = _locate_clauses(goal, clauses)
-    for clause, location in zip(clauses, located, strict=True):
+    for position, (clause, location) in enumerate(zip(clauses, located, strict=True)):
         if _tokens(clause) and not _claims(goal, clause, location, ledger):
             raise LedgerError(
-                "uncovered_part", "a requested part of the goal has no requirement"
+                "uncovered_part",
+                "a requested part of the goal has no requirement",
+                index=position,
             )
-    for clause, location, command in zip(
-        clauses, located, _derive(clauses, _names_app(resolver)), strict=True
+    for position, (clause, location, command) in enumerate(
+        zip(clauses, located, _derive(clauses, _names_app(resolver)), strict=True)
     ):
         if command is None:
             continue
@@ -520,12 +562,13 @@ def _cross_check(
             raise LedgerError(
                 "contradicts_transcript",
                 "a deterministically understood part is missing or different",
+                index=position,
             )
         parameters = _derived_parameters(command)
         if parameters:
             chosen = agreeing[0]
             if chosen.parameters and chosen.parameters != parameters:
-                raise LedgerError("contradicts_transcript")
+                raise LedgerError("contradicts_transcript", index=position)
             enriched[chosen.index] = replace(chosen, parameters=parameters)
     return tuple(enriched)
 
