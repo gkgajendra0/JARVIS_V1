@@ -702,6 +702,14 @@ def decode_planner_envelope(
             raise PlannerResponseError(
                 "too many requirements", code="goal_requirements_json_too_many"
             )
+        # null == not stated: drop null members so defaults apply. A null span or
+        # operation therefore still fails the typed contract (both are required).
+        requirements = [
+            {key: value for key, value in item.items() if value is not None}
+            if isinstance(item, dict)
+            else item
+            for item in requirements
+        ]
     payload: dict[str, Any] = {
         "goal_requirements": requirements,
         "actions": [],

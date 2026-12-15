@@ -518,3 +518,37 @@ def test_probe_needs_approval_and_reports_acceptance_and_local_decode(
     assert report.count("| accepted | action:open_app |") == 3
     assert "rejected_http_400 | - | 400 | INVALID_ARGUMENT" in report
     assert "paid-private-canary" not in report
+
+
+def test_null_requirement_members_mean_not_stated():
+    turn = decode_planner_envelope(
+        envelope(
+            "complete",
+            requirements=[
+                {
+                    "span": "Open Notepad",
+                    "operation": "open_app",
+                    "kind": None,
+                    "target": "Notepad",
+                    "text": None,
+                    "keys": None,
+                    "order_free": None,
+                }
+            ],
+        ),
+        G08,
+    )
+    assert turn.requirements == (
+        {
+            "span": "Open Notepad",
+            "operation": "open_app",
+            "kind": "change",
+            "target": "Notepad",
+            "order_free": False,
+        },
+    )
+    for missing in ("span", "operation"):
+        item = {"span": "Open Notepad", "operation": "open_app", missing: None}
+        with pytest.raises(PlannerResponseError) as caught:
+            decode_planner_envelope(envelope("complete", requirements=[item]), G08)
+        assert caught.value.code == "invalid_requirements"
