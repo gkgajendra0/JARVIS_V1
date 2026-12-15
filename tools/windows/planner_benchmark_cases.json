@@ -1,0 +1,18 @@
+[
+  {"id": "p01", "utterance": "Shut Notepad.", "hint": "close_app", "expect": {"operation": "close_app", "parameters": {"app": "Notepad"}}},
+  {"id": "p02", "utterance": "नोटपैड बंद करो।", "hint": "close_app", "expect": {"operation": "close_app", "parameters": {"app": "Notepad"}}},
+  {"id": "p03", "utterance": "Calculator chalu karo yaar.", "hint": "open_app", "expect": {"operation": "open_app", "parameters": {"app": "Calculator"}}},
+  {"id": "p04", "utterance": "Make it a bit quieter, like twenty percent.", "hint": "set_master_volume", "expect": {"operation": "set_master_volume", "parameters": {"percent": 20}}},
+  {"id": "p05", "utterance": "आवाज़ बंद कर दो।", "hint": "mute_master_volume", "expect": {"operation": "mute_master_volume"}},
+  {"id": "p06", "utterance": "Screen thodi dim karo, forty percent.", "hint": "set_display_brightness", "expect": {"operation": "set_display_brightness", "parameters": {"percent": 40}}},
+  {"id": "p07", "utterance": "Skip this song.", "hint": "next_media", "expect": {"operation": "next_media"}},
+  {"id": "p08", "utterance": "What's on my clipboard right now?", "hint": "get_clipboard_text", "expect": {"operation": "get_clipboard_text"}},
+  {"id": "p09", "utterance": "Which windows are open?", "hint": "list_windows", "expect": {"operation": "list_windows"}},
+  {"id": "p10", "utterance": "Minimize Notepad.", "hint": "minimize_window", "expect": {"operation": "minimize_window"}},
+  {"id": "p11", "utterance": "Open Notepad and then mute the volume.", "hint": "planner", "expect": {"operation": "open_app", "parameters": {"app": "Notepad"}}},
+  {"id": "p12", "utterance": "Close Calculator and set volume to thirty percent.", "hint": "planner", "expect": {"operation": "close_app", "parameters": {"app": "Calculator"}}},
+  {"id": "p13", "utterance": "Open the app.", "hint": "open_app", "expect": {"clarify": true}},
+  {"id": "p14", "utterance": "Set it to fifty.", "hint": "planner", "expect": {"clarify": true}},
+  {"id": "p15", "utterance": "Show me how busy the computer is.", "hint": "system_status", "expect": {"operation": "system_status"}},
+  {"id": "p16", "utterance": "Paint kholo aur volume mute karo.", "hint": "planner", "expect": {"operation": "open_app", "parameters": {"app": "Paint"}}}
+]

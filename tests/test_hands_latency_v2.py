@@ -17,7 +17,6 @@ from jarvis.voice.capability_tools import LocalReadAgentTools
 from jarvis.voice.hands_latency_tool import (
     FastHandsMode,
     LatencyOptimizedHandsGoalAgentTools,
-    LatencyOptimizedVoiceHandsOrchestrator,
 )
 
 
@@ -59,15 +58,35 @@ def test_production_voice_tool_uses_explicit_fast_or_planner_mode() -> None:
     assert [tool.id for tool in toolset.tools] == ["use_computer"]
 
 
-def test_verified_visual_full_goal_is_deterministic_terminal() -> None:
-    assert LatencyOptimizedVoiceHandsOrchestrator._verified_terminal(
-        "execute_visual_desktop_task",
-        ("app_lifecycle", "app_ui", "visual_fallback"),
-    )
-    assert not LatencyOptimizedVoiceHandsOrchestrator._verified_terminal(
-        "execute_windows_plan",
-        ("app_lifecycle", "app_ui", "visual_fallback"),
-    )
+def test_verified_visual_full_goal_satisfies_ui_requirements() -> None:
+    # Replaces the operation/route-group terminal shortcut (removed 14 Dec 2026):
+    # a verified full-task Computer Use run fulfils a UI requirement of the goal;
+    # an unverified structured plan does not prove it.
+    from types import SimpleNamespace
+
+    from jarvis.voice import goal_completion
+
+    ledger = (
+        goal_completion.LedgerRequirement(
+            index=0, span="add a new tab in notepad", start=0,
+            operation="execute_windows_plan", target="notepad",
+        ),
+    )  # fmt: skip
+
+    def step(operation, data):
+        return goal_completion.ExecutedStep(
+            SimpleNamespace(
+                operation=operation,
+                parameters={"app": "Notepad", "task": "Add a new tab in Notepad"},
+                entity_trace=(),
+            ),
+            SimpleNamespace(ok=True, data=data),
+        )
+
+    visual = step("execute_visual_desktop_task", {"verification_passed": True})
+    assert goal_completion.assess(ledger, [visual]).verified
+    plan = step("execute_windows_plan", {"verification_passed": True, "steps": []})
+    assert not goal_completion.assess(ledger, [plan]).complete
 
 
 def test_openai_router_uses_no_reasoning_but_planning_stays_low() -> None:

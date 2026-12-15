@@ -902,6 +902,13 @@ def build_default_self_model() -> SelfModelRegistry:
             parent_component_id="jarvis",
             logger_prefixes=("jarvis.performance",),
         ),
+        C(
+            "asr",
+            "Observation-only local speech recognition engines, shadow and benchmark.",
+            ("src/jarvis/asr",),
+            parent_component_id="jarvis",
+            logger_prefixes=("jarvis.asr",),
+        ),
     )
 
     dependencies = (

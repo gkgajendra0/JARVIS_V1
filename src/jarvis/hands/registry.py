@@ -248,6 +248,14 @@ class HandsCapabilityRegistry:
             )
         operations.append(
             HandsOperation(
+                "open_chrome_tab",
+                HandsDomain.BROWSER,
+                "Open one blank tab in the foreground Google Chrome window.",
+                native,
+            )
+        )
+        operations.append(
+            HandsOperation(
                 "execute_browser_plan",
                 HandsDomain.BROWSER,
                 "Execute bounded Playwright browser steps using semantic locators.",

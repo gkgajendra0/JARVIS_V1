@@ -850,6 +850,9 @@ async def test_standby_times_out_silently_without_local_voice(
     await session.started.wait()
     assert session.agent is not None
 
+    # Standby now requires the owner's accepted words to close the conversation
+    # (12 Dec acceptance: "Okay. Andhra Bank" ended a session). Justified change.
+    conversation.accept_turn(ConversationRole.USER, "Goodbye, Jarvis")
     tool_ctx = llm.ToolContext(session.agent.tools)
     function_call = llm.FunctionCall(
         name="enter_standby",
@@ -891,6 +894,9 @@ async def test_semantic_standby_keeps_realtime_output_until_ack_finishes() -> No
     assert runtime.state is VoiceRuntimeState.ACTIVE
     assert session.agent is not None
 
+    # Standby now requires the owner's accepted words to close the conversation
+    # (12 Dec acceptance: "Okay. Andhra Bank" ended a session). Justified change.
+    conversation.accept_turn(ConversationRole.USER, "Goodbye, Jarvis")
     tool_ctx = llm.ToolContext(session.agent.tools)
     assert tool_ctx.get_function_tool("enter_standby") is not None
     function_call = llm.FunctionCall(
@@ -960,11 +966,14 @@ async def test_semantic_standby_keeps_realtime_output_until_ack_finishes() -> No
 
 @pytest.mark.asyncio
 async def test_semantic_standby_deactivates_physical_microphone_immediately() -> None:
-    runtime, session, _, audio, _ = runtime_with_session()
+    runtime, session, conversation, audio, _ = runtime_with_session()
     task = asyncio.create_task(runtime._run_one_session())
     await session.started.wait()
     assert session.agent is not None
 
+    # Standby now requires the owner's accepted words to close the conversation
+    # (12 Dec acceptance: "Okay. Andhra Bank" ended a session). Justified change.
+    conversation.accept_turn(ConversationRole.USER, "Goodbye, Jarvis")
     tool_ctx = llm.ToolContext(session.agent.tools)
     call_ctx = RunContext(
         session=session,  # type: ignore[arg-type]
@@ -1446,3 +1455,26 @@ def test_reasoning_prose_never_becomes_an_assistant_turn_or_log_line(
     assert list(conversation.turns) == []
     assert "turn dropped" in caplog.text
     assert "re-read" not in caplog.text and "invoked you" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_vad_blip_after_wake_does_not_cancel_the_wake_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 12 Dec acceptance: a 9 ms "speaking" blip right after the wake word cancelled
+    # the acknowledgement and the owner heard nothing until the 8 s timeout.
+    runtime, session, _, _, _ = runtime_with_session(initial_timeout=1)
+    monkeypatch.setattr("jarvis.voice.runtime._WAKE_ACK_GRACE_SECONDS", 0.05)
+
+    task = asyncio.create_task(runtime._run_one_session(pre_roll_after_monotonic=42.0))
+    await session.started.wait()
+
+    session.emit("user_state_changed", SimpleNamespace(new_state="speaking"))
+    await asyncio.sleep(0.01)
+    session.emit("user_state_changed", SimpleNamespace(new_state="listening"))
+    await asyncio.sleep(0.15)
+
+    assert len(session.generated_replies) == 1
+
+    runtime.request_shutdown()
+    await asyncio.wait_for(task, timeout=1)
