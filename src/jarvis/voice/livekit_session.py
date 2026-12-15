@@ -26,6 +26,7 @@ from livekit.agents import (
 )
 from livekit.agents.llm import ChatMessage
 from livekit.plugins import google, openai
+from livekit.plugins.google.realtime import realtime_api as google_realtime_api
 from openai.types.beta.realtime.session import TurnDetection
 from openai.types.realtime import RealtimeTruncationRetentionRatio
 from openai.types.realtime.realtime_truncation_retention_ratio import TokenLimits
@@ -157,7 +158,9 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             options["conn_options"] = APIConnectOptions(max_retry=0)
             # A fresh model starts with no resumption handle from another project.
             options["session_resumption"] = google_types.SessionResumptionConfig()
-        model = google.realtime.RealtimeModel(
+        # Model-initiated generations must not cancel executing tools
+        # (livekit/agents#8003); see JarvisGeminiRealtimeSession below.
+        model = realtime_model_class(google.realtime.RealtimeModel)(
             model=config.gemini_realtime_model if target is None else target.model_id,
             voice=config.gemini_realtime_voice,
             api_key=api_key,
@@ -889,3 +892,103 @@ def create_voice_session(
             configure_handoff_diagnostics(handoff, diagnostic_plan)
         bridge.add_close_observer(handoff.close)
     return livekit_session, bridge
+
+
+# ---- Model-initiated Gemini generations are not user barge-ins ---------------
+# Gemini Live generations started by the model are not user barge-ins.
+#
+# livekit-plugins-google 1.8.3 (``RealtimeSession._start_new_generation``) emits a
+# synthetic ``input_speech_started`` whenever the server starts a generation that
+# ``generate_reply`` did not request, "to interrupt the previous audio playout".
+# The plugin ends a generation as soon as the model calls a tool, so any later model
+# output (speech, a transcript, another tool call) arrives as such a generation.
+# ``AgentActivity`` treats the synthetic event as user speech and calls
+# ``interrupt()``, which also interrupts *background* speeches, i.e. handles whose
+# tools are still executing. The executing tool's handle is marked interrupted,
+# its result is never returned to Gemini, and JARVIS's request lease (which
+# requires a non-interrupted handle) reports the current request as superseded.
+#
+# Physical evidence (7bcfc770, 15 Dec 2026): a model reply started while the
+# current Hands request was planning, ``clear_buffer`` ran with no user speech,
+# and the request was "superseded during orchestration". Reproduced with the real
+# ``AgentSession`` and the real plugin session (tests/test_gemini_generation.py).
+# Upstream: livekit/agents#8003 (open; "a model-initiated generation is not a user
+# barge-in"), #8925, PR #8265 (open; skips the event for tool continuations).
+#
+# This correction keeps every *user* signal:
+# * a server ``interrupted`` (Gemini's own VAD heard the user) still emits it;
+# * a generation the server starts for new user input transcription still emits it;
+# * ``generate_reply`` generations are unchanged (the plugin never emits there);
+# * JARVIS's local activity epoch and local barge-in are untouched.
+# Only a generation triggered by model output or a tool call skips the synthetic
+# event, so its speech is queued behind the current one instead of cancelling it.
+
+# The override relies on these private plugin members; the version is pinned in
+# pyproject.toml and asserted by the regression test.
+VALIDATED_PLUGIN_VERSION = "1.8.3"
+
+
+def _user_input_evidence(response: google_types.LiveServerMessage) -> bool:
+    """True when the message that starts a generation carries only user input."""
+
+    if response.tool_call:
+        return False
+    content = response.server_content
+    if content is None:
+        return False
+    if content.model_turn:
+        return False
+    if content.output_transcription and content.output_transcription.text:
+        return False
+    return bool(content.input_transcription and content.input_transcription.text)
+
+
+class JarvisGeminiRealtimeSession(google_realtime_api.RealtimeSession):
+    _jarvis_generation_from_user_input = False
+
+    def _is_new_generation(self, resp: google_types.LiveServerMessage) -> bool:
+        new = super()._is_new_generation(resp)
+        if new:
+            self._jarvis_generation_from_user_input = _user_input_evidence(resp)
+        return new
+
+    def _start_new_generation(self) -> None:
+        requested = (
+            self._pending_generation_fut is not None
+            and not self._pending_generation_fut.done()
+        )
+        if requested or self._jarvis_generation_from_user_input:
+            super()._start_new_generation()
+            return
+        # Shadow the bound method for this one call only: the plugin's only call
+        # inside _start_new_generation is the synthetic barge-in.
+        self._handle_input_speech_started = _no_barge_in  # type: ignore[method-assign]
+        try:
+            super()._start_new_generation()
+        finally:
+            del self._handle_input_speech_started
+        LOGGER.info(
+            "Model-initiated Gemini generation queued without a synthetic barge-in"
+        )
+
+
+def _no_barge_in() -> None:
+    return None
+
+
+class JarvisGeminiRealtimeModel(google.realtime.RealtimeModel):
+    def session(
+        self, *, turn_detection_disabled: bool = False
+    ) -> JarvisGeminiRealtimeSession:
+        del turn_detection_disabled  # same as the plugin: Gemini owns turn detection
+        session = JarvisGeminiRealtimeSession(self)
+        self._sessions.add(session)
+        return session
+
+
+def realtime_model_class(current: type) -> type:
+    """The corrected model unless the plugin class was replaced (test seams)."""
+
+    if current is google_realtime_api.RealtimeModel:
+        return JarvisGeminiRealtimeModel
+    return current

@@ -175,6 +175,84 @@ def render_perf(path: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+_REALTIME_COUNTS = (
+    (
+        "legacy capture QueueFull (frames lost)",
+        "Exception in callback Queue.put_nowait(rtc.AudioFram",
+    ),
+    ("VAD slower than realtime", "VAD inference is slower than realtime"),
+    (
+        "model generations queued without barge-in",
+        "Model-initiated Gemini generation queued",
+    ),
+    ("Hands continuations joined", "Hands continuation joined"),
+    (
+        "Hands superseded during orchestration",
+        "Hands voice lease superseded during orchestration",
+    ),
+)
+
+
+def realtime(path: Path) -> dict:
+    counts = {label: 0 for label, _ in _REALTIME_COUNTS}
+    stalls: list[tuple[float, str]] = []
+    holds: list[dict[str, str]] = []
+    mic: dict[str, str] = {}
+    mic_max_lag = 0.0
+    for _at, event in _records(path):
+        for label, marker in _REALTIME_COUNTS:
+            if event.startswith(marker) or marker in event[:120]:
+                counts[label] += 1
+        if event.startswith("Event loop stall |"):
+            fields = _fields(event)
+            stack = event.split("stack=", 1)[1] if "stack=" in event else "-"
+            stalls.append((float(fields.get("duration_ms", 0)), stack))
+        elif event.startswith("Microphone delivery delayed"):
+            mic_max_lag = max(mic_max_lag, float(_fields(event).get("lag_ms", 0)))
+        elif event.startswith("Microphone capture closed"):
+            mic = _fields(event)
+        elif event.startswith("Hands admission held"):
+            holds.append(_fields(event))
+    return {
+        "counts": counts,
+        "stalls": sorted(stalls, reverse=True),
+        "holds": holds,
+        "mic": mic,
+        "mic_max_lag_ms": mic_max_lag,
+    }
+
+
+def render_realtime(path: Path) -> str:
+    data = realtime(path)
+    lines = ["### Realtime stability", ""]
+    lines += [f"- {label}: {count}" for label, count in data["counts"].items()]
+    mic = data["mic"]
+    lines.append(
+        "- microphone: delivered={d} dropped={x} portaudio_overflows={o} "
+        "max_delivery_lag_ms={m} (warnings max lag {w:.0f} ms)".format(
+            d=mic.get("delivered", "-"),
+            x=mic.get("dropped", "-"),
+            o=mic.get("portaudio_overflows", "-"),
+            m=mic.get("max_delivery_lag_ms", "-"),
+            w=data["mic_max_lag_ms"],
+        )
+    )
+    for hold in data["holds"]:
+        lines.append(
+            f"- admission held: outcome={hold.get('outcome', '-')} "
+            f"waited_ms={hold.get('waited_ms', '-')}"
+        )
+    lines += ["", f"Event-loop stalls >= 200 ms: {len(data['stalls'])}", ""]
+    if data["stalls"]:
+        lines += [
+            "| ms | stack (innermost JARVIS frame ... innermost frames) |",
+            "|---|---|",
+        ]
+        for duration, stack in data["stalls"][:15]:
+            lines.append(f"| {duration:.0f} | {stack.replace('|', '/')} |")
+    return "\n".join(lines) + "\n"
+
+
 def render(name: str, summary: dict) -> str:
     lines = [f"## {name}", "", "### Hands turns", ""]
     lines.append(
@@ -234,6 +312,7 @@ def main() -> None:
     parts = ["# JARVIS practical acceptance stage report", ""]
     for log in args.logs:
         parts.append(render(log.name, summarise(log)))
+        parts.append(render_realtime(log))
         parts.append(render_perf(log))
     args.out.write_text("\n".join(parts), encoding="utf-8")
     print(args.out)

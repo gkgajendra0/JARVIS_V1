@@ -5,7 +5,10 @@ report): ``Uroman()`` construction 3.1 s of GIL-bound Python on the first
 non-ASCII grounding (the 8.2 s "close it" stall in the Windows acceptance log),
 OPA process start + audit store open on the first governed action, the first Shell
 AppsFolder enumeration (1,146 ms cold vs 469-598 ms warm), the first winapp CLI
-process start and the UI Automation type library.
+process start, the UI Automation type library, and the Gemini SDK's lazily
+imported Interactions client (0.7-1.6 s of import work measured on the first
+planner client construction, which the wake-time connection warm-up used to run
+on the voice event loop while the owner was speaking: 7bcfc770 log).
 
 Rules:
 * Infrastructure only. Nothing here authorises, approves, consumes a permit, trusts
@@ -97,6 +100,14 @@ def warm_uia_typelib() -> str:
     return "ready"
 
 
+def warm_planner_sdk() -> str:
+    """Planner SDK imports, through the approved provider adapter. No network, no key."""
+
+    from jarvis.hands.provider_adapters import prewarm_planner_sdk
+
+    return prewarm_planner_sdk()
+
+
 def default_tasks(
     capability_runtime: object | None,
 ) -> list[tuple[str, Callable[[], str]]]:
@@ -110,6 +121,7 @@ def default_tasks(
 
         tasks.append(("authority", warm_authority))
     tasks += [
+        ("planner_sdk", warm_planner_sdk),
         ("app_catalogue", warm_app_catalogue),
         ("winapp_cli", warm_winapp_cli),
         ("uia_typelib", warm_uia_typelib),

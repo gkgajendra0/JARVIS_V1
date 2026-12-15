@@ -15,6 +15,7 @@ import numpy as np
 from livekit import rtc
 from livekit.agents.voice import io
 
+from jarvis.voice.mic_capture import CapturedFrame, MicrophoneCapture
 from jarvis.voice.wakeword import LiveKitWakeDetector
 
 LOGGER = logging.getLogger(__name__)
@@ -23,11 +24,10 @@ DEVICE_SAMPLE_RATE = 48_000
 DEVICE_CHANNELS = 1
 FRAME_SIZE_MS = 10
 FRAME_SAMPLES = DEVICE_SAMPLE_RATE * FRAME_SIZE_MS // 1000
-# LiveKit MediaDevices defaults to 50 frames (0.5 seconds). Realtime-provider
-# startup can temporarily delay its async capture pump for longer than that,
-# while the PortAudio callback continues producing frames. Keep this bounded,
-# but large enough to absorb the observed wake-to-session startup burst.
-CAPTURE_QUEUE_CAPACITY_FRAMES = 500
+# Bounded capture buffer between the PortAudio thread and the event loop (10 s).
+# It is drained completely on every wake-up, so a stall delays audio without
+# leaving permanent latency behind it (see jarvis.voice.mic_capture).
+CAPTURE_QUEUE_CAPACITY_FRAMES = 1_000
 _INPUT_CLOSED = object()
 
 
@@ -392,9 +392,7 @@ class LocalAudioRuntime:
         self._active_input: SessionAudioInput | None = None
         self._overflow_handler: Callable[[], None] | None = None
         self._media_devices: Any = None
-        self._input_capture: Any = None
-        self._input_track: Any = None
-        self._input_stream: rtc.AudioStream | None = None
+        self._input_capture: MicrophoneCapture | None = None
         self._router_task: asyncio.Task[None] | None = None
         self.output: LocalAudioOutput | None = None
 
@@ -647,16 +645,26 @@ class LocalAudioRuntime:
     def set_overflow_handler(self, callback: Callable[[], None]) -> None:
         self._overflow_handler = callback
 
-    def _open_input_capture(self, input_device: int | None) -> Any:
-        assert self._media_devices is not None
-        return self._media_devices.open_input(
+    def _open_input_capture(self, input_device: int | None) -> MicrophoneCapture:
+        capture = MicrophoneCapture(
+            loop=asyncio.get_running_loop(),
+            sample_rate=DEVICE_SAMPLE_RATE,
+            num_channels=DEVICE_CHANNELS,
+            frame_samples=FRAME_SAMPLES,
             input_device=input_device,
-            queue_capacity=CAPTURE_QUEUE_CAPACITY_FRAMES,
+            capacity_frames=CAPTURE_QUEUE_CAPACITY_FRAMES,
             enable_aec=True,
             noise_suppression=True,
             high_pass_filter=True,
             auto_gain_control=True,
         )
+        if self._media_devices is not None:
+            # MediaDevices.open_output() wires its OutputPlayer's AEC reverse
+            # stream from these two attributes (set by open_input upstream).
+            self._media_devices._apm = capture.apm
+            self._media_devices._delay_estimator = capture.delay_estimator
+        capture.start()
+        return capture
 
     async def start(self) -> None:
         if self._router_task is not None:
@@ -687,16 +695,6 @@ class LocalAudioRuntime:
         self._log_resolved_device(output_devices, output_device, kind="output")
         output_sample_rate = self._select_output_sample_rate(output_device)
         self._input_capture = self._open_input_capture(input_device)
-        self._input_track = rtc.LocalAudioTrack.create_audio_track(
-            "jarvis-local-microphone",
-            self._input_capture.source,
-        )
-        self._input_stream = rtc.AudioStream.from_track(
-            track=self._input_track,
-            sample_rate=DEVICE_SAMPLE_RATE,
-            num_channels=DEVICE_CHANNELS,
-            frame_size_ms=FRAME_SIZE_MS,
-        )
         self.output = LocalAudioOutput(
             output_device=output_device,
             apm=self._input_capture.apm,
@@ -710,16 +708,13 @@ class LocalAudioRuntime:
         )
 
     async def _route_input(self) -> None:
-        assert self._input_stream is not None
-        async for event in self._input_stream:
-            frame = event.frame
-            observed_at_monotonic = time.monotonic()
-            copied = rtc.AudioFrame(
-                data=bytes(frame.data),
-                sample_rate=frame.sample_rate,
-                num_channels=frame.num_channels,
-                samples_per_channel=frame.samples_per_channel,
-            )
+        assert self._input_capture is not None
+        captured: CapturedFrame
+        async for captured in self._input_capture.frames():
+            # Each frame is created by the capture callback and owned from here on.
+            # Its timestamp is when it was captured, not when the loop routed it.
+            copied = captured.frame
+            observed_at_monotonic = captured.captured_at_monotonic
             self._append_ring(
                 copied,
                 observed_at_monotonic=observed_at_monotonic,
@@ -836,11 +831,7 @@ class LocalAudioRuntime:
         if self.output is not None:
             await self.output.aclose()
             self.output = None
-        if self._input_stream is not None:
-            await self._input_stream.aclose()
-            self._input_stream = None
         if self._input_capture is not None:
             await self._input_capture.aclose()
-            await self._input_capture.source.aclose()
             self._input_capture = None
         await self.detector.aclose()

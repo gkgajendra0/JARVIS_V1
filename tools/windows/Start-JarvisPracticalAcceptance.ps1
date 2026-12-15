@@ -75,6 +75,11 @@ param(
     [switch]$ThenVoice,
     # Targeted scripted qualification only (e.g. "g07,g08,g09"); never starts voice.
     [ValidatePattern('^$|^[a-z0-9]{1,8}(,[a-z0-9]{1,8}){0,39}$')][string]$PaidHandsCases = "",
+    # With -PaidHandsQualification: physical Hands from exact text (no audio) after the
+    # scripted cases; real execution and Windows Hello prompts. Stops before voice on
+    # failure. -HandsTextCases selects cases (e.g. "t02,t03").
+    [switch]$HandsText,
+    [ValidatePattern('^$|^[a-z0-9]{1,8}(,[a-z0-9]{1,8}){0,39}$')][string]$HandsTextCases = "",
     [string]$BenchmarkLevels = "default,minimal,low",
     # Record the fictional ASR prompt set into this directory.
     [string]$RecordAsrPrompts = "",
@@ -177,9 +182,24 @@ try {
         } finally { Pop-Location }
         $scripted = Get-ChildItem -Path $resolvedLab -Filter "paid-hands-qualification-*.md" | Sort-Object LastWriteTime | Select-Object -Last 1
         if ($scripted) { Write-Host "Scripted report: $($scripted.FullName)" }
+        if ($HandsText) {
+            Write-Host ""
+            Write-Host "STEP 2/3: physical Hands from exact text (no audio). Real routing, planning, grounding, Authority/OPA, permits, Windows execution and verification. Approve Windows Hello when it asks; keep hands off the keyboard otherwise."
+            $textArgs = @()
+            if ($HandsTextCases) { $textArgs = @("--hands-text-cases", $HandsTextCases) }
+            Push-Location $source
+            try {
+                & $python -X utf8 (Join-Path $source "tools\windows\practical_acceptance_lab.py") --source $source --profile $profile --commit $Commit --run-label ("hands-text-" + (Get-Date -Format "yyyyMMdd-HHmmss")) --hands-text-acceptance $resolvedLab @paidLabArgs @textArgs
+                $textCode = $LASTEXITCODE
+            } finally { Pop-Location }
+            $textReport = Get-ChildItem -Path $resolvedLab -Recurse -Filter "hands-text-acceptance.md" | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($textReport) { Write-Host "Text acceptance report: $($textReport.FullName)" }
+            if ($textCode -ne 0) { if ($textReport) { Start-Process $textReport.FullName }; throw "Physical Hands text acceptance did not pass (exit $textCode); stopped before voice. Files retained." }
+            if (-not $ThenVoice) { if ($textReport) { Start-Process $textReport.FullName }; return }
+        }
         if ($SkipVoice) { if ($scripted) { Start-Process $scripted.FullName }; return }
         Write-Host ""
-        Write-Host "STEP 2/3: voice acceptance with paid Hands (Live stays free-only). Speak the checklist in docs\PAID_HANDS_LAB_2026-12-13.md, then Ctrl+C."
+        Write-Host "STEP 3/3: voice acceptance with paid Hands (Live stays free-only). Speak the checklist in docs\PAID_HANDS_LAB_2026-12-13.md, then Ctrl+C."
         $NoPlannerRecommendation = $true
         $RunLabel = "paid-hands-voice"
     }

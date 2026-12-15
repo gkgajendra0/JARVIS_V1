@@ -1,0 +1,10 @@
+[
+  {"id": "t01", "category": "open_app", "utterance": "Open Notepad.", "expect": {"ok": true}, "probe_app": "Notepad"},
+  {"id": "t02", "category": "open_then_ui_literal", "utterance": "Open Notepad and then type Hello World.", "expect": {"ok": true, "readback": "Hello World"}, "probe_app": "Notepad"},
+  {"id": "t03", "category": "literal_entry", "utterance": "Type Good Morning in Notepad.", "expect": {"ok": true, "readback": "Good Morning"}, "probe_app": "Notepad"},
+  {"id": "t04", "category": "keyboard_actions", "utterance": "Select all the text in Notepad and delete it.", "expect": {"executed": true}, "probe_app": "Notepad"},
+  {"id": "t05", "category": "independent_operations", "utterance": "Open Calculator and Notepad.", "expect": {"ok": true}},
+  {"id": "t06", "category": "partial_failure", "utterance": "Open Notepad and then type hello into Zorblax Studio.", "expect": {"ok": false, "no_false_success": true}},
+  {"id": "t07", "category": "cancellation_during_execution", "utterance": "Open Calculator and then type 12345 in Notepad.", "cancel_after_seconds": 1.0, "expect": {"cancelled": true}},
+  {"id": "t08", "category": "multilingual_literal", "utterance": "Notepad mein namaste likho.", "expect": {"ok": true}, "probe_app": "Notepad"}
+]

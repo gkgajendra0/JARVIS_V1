@@ -67,6 +67,9 @@ def main() -> None:
         "--paid-reconcile", type=Path, default=None, help="JSON file: argv list"
     )
     parser.add_argument("--paid-hands-cases", default="")
+    # Stage B: physical Hands from exact text (production entry point, no audio).
+    parser.add_argument("--hands-text-acceptance", type=Path, default=None)
+    parser.add_argument("--hands-text-cases", default="")
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -156,6 +159,7 @@ def main() -> None:
         if (
             args.paid_hands
             or args.paid_hands_qualification is not None
+            or args.hands_text_acceptance is not None
             or args.paid_reconcile is not None
         ):
             # The only path to paid in this lab: explicit owner switch, Hands scope,
@@ -185,6 +189,22 @@ def main() -> None:
             raise SystemExit(
                 paid_budget_reconcile.main(
                     json.loads(args.paid_reconcile), config=config
+                )
+            )
+        if args.hands_text_acceptance is not None:
+            import hands_text_acceptance
+
+            log_path = profile.parent / f"acceptance-{args.run_label}.jsonl"
+            configure_logging(config.log_level, jsonl_path=log_path)
+            raise SystemExit(
+                hands_text_acceptance.main(
+                    ["--out-dir", str(args.hands_text_acceptance)]
+                    + (
+                        ["--only", args.hands_text_cases]
+                        if args.hands_text_cases
+                        else []
+                    ),
+                    config=config,
                 )
             )
         if args.paid_hands_qualification is not None:

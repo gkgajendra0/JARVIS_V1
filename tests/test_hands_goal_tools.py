@@ -77,6 +77,7 @@ async def test_voice_hands_waits_for_current_transcript_instead_of_using_old_tur
     conversation.start()
     old = conversation.accept_turn(ConversationRole.USER, "Set volume to 35 percent")
     activity_epoch = conversation.begin_user_activity()
+    conversation.end_user_activity()
 
     assert old.user_activity_epoch is None
     assert activity_epoch == 1
@@ -170,6 +171,7 @@ async def test_missing_transcript_clarifies_once_then_waits_for_new_activity(
     conversation.start()
     conversation.accept_turn(ConversationRole.USER, "Old instruction")
     conversation.begin_user_activity()
+    conversation.end_user_activity()
     fake = FakeOrchestrator()
     tools = tools_type(
         runtime(), conversation, orchestrator=fake, transcript_wait_seconds=0.01
@@ -201,6 +203,8 @@ async def test_missing_transcript_clarifies_once_then_waits_for_new_activity(
     assert fake.calls == []
 
     conversation.begin_user_activity()
+
+    conversation.end_user_activity()
     latest = conversation.accept_turn(ConversationRole.USER, "Open Calculator")
     recovered = await tools.execute_goal()
     assert recovered["ok"] is True
@@ -265,10 +269,12 @@ async def test_public_tool_does_not_claim_newer_request_from_old_handle(tools_ty
     conversation = ConversationSession()
     conversation.start()
     conversation.begin_user_activity()
+    conversation.end_user_activity()
     conversation.accept_turn(ConversationRole.USER, "Set volume to 30")
     old = SimpleNamespace(id="old", interrupted=False)
     conversation.bind_response_request(old.id)
     conversation.begin_user_activity()
+    conversation.end_user_activity()
     latest = conversation.accept_turn(ConversationRole.USER, "Set brightness to 30")
     new = SimpleNamespace(id="new", interrupted=False)
     conversation.bind_response_request(new.id)

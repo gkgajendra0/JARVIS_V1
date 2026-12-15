@@ -32,6 +32,7 @@ from jarvis.memory.provider_verified_query import ProviderVerifiedMemoryQueryCoo
 from jarvis.memory.runtime import MemoryRuntime
 from jarvis.voice.capability_tools import LocalReadAgentTools
 from jarvis.voice.livekit_session import create_voice_session
+from jarvis.voice.loop_watchdog import EventLoopWatchdog, watchdog_enabled
 from jarvis.voice.memory_tools import MemoryAgentTools
 from jarvis.voice.personal_context import (
     PersonalContextAgentTools,
@@ -537,6 +538,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     return
 
                 self._user_is_speaking = False
+                if bridge.conversation.status is ConversationStatus.ACTIVE:
+                    bridge.conversation.end_user_activity()
                 sync_interactive_brain_gate()
                 if not self._session_ready_for_inactivity:
                     return
@@ -1286,6 +1289,7 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
         self, memory_runtime, capability_runtime, prewarm_task
     ) -> None:
         delivery_task: asyncio.Task[None] | None = None
+        watchdog: EventLoopWatchdog | None = None
         if self._work_runtime is not None:
             delivery_task = asyncio.create_task(
                 self._deliver_pending_work(),
@@ -1310,8 +1314,15 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 # GIL-heavy prewarm (uroman) must finish before audio starts.
                 await asyncio.gather(prewarm_task, return_exceptions=True)
                 prewarm_task = None
+            if watchdog_enabled():
+                # Measures and attributes any remaining event-loop stall that
+                # would delay audio (diagnostic only).
+                watchdog = EventLoopWatchdog()
+                await watchdog.start()
             await super().run()
         finally:
+            if watchdog is not None:
+                await watchdog.aclose()
             if prewarm_task is not None:
                 # Startup failed before the join: let prewarm settle (never
                 # cancelled mid-initialisation) before resources close.

@@ -119,6 +119,7 @@ def call_tool(session, handle, *, reply=True, mapped=True):
 
 def speak(conversation, text):
     conversation.begin_user_activity()
+    conversation.end_user_activity()  # local VAD end precedes the final transcript
     return conversation.accept_turn(ConversationRole.USER, text)
 
 

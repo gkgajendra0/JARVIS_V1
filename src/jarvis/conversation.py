@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -142,6 +143,10 @@ class ConversationSession:
         self._status = ConversationStatus.CREATED
         self._turns: list[ConversationTurn] = []
         self._user_activity_epoch = 0
+        # Local VAD: whether the owner is speaking now, and when speech last ended
+        # (monotonic). Diagnostic admission state only; never conversation truth.
+        self._user_speaking = False
+        self._user_activity_ended_at: float | None = None
         self._user_utterance_generation = 0
         self._response_requests: dict[str, ResponseRequest] = {}
         self._response_requests_enabled = True
@@ -166,6 +171,18 @@ class ConversationSession:
         """Newest local speech-activity epoch, whether real speech or false VAD."""
 
         return self._user_activity_epoch
+
+    @property
+    def user_speaking(self) -> bool:
+        """Local VAD reports the owner speaking right now."""
+
+        return self._user_speaking
+
+    @property
+    def user_activity_ended_at(self) -> float | None:
+        """Monotonic time local VAD last reported the end of owner speech."""
+
+        return self._user_activity_ended_at
 
     @property
     def user_utterance_generation(self) -> int:
@@ -422,8 +439,16 @@ class ConversationSession:
                 f"cannot begin user activity in a {self._status.value} conversation"
             )
         self._user_activity_epoch += 1
+        self._user_speaking = True
         self._outdate_causes()
         return self._user_activity_epoch
+
+    def end_user_activity(self) -> None:
+        """Local VAD reported the end of the current owner speech."""
+
+        if self._user_speaking:
+            self._user_speaking = False
+            self._user_activity_ended_at = time.monotonic()
 
     def begin_user_utterance(self) -> int:
         """Compatibility alias for activity-only speech start tracking."""

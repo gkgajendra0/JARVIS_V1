@@ -656,20 +656,10 @@ class MediaDevicesConversationRuntime(LocalAudioRuntime):
         self._log_resolved_device(output_devices, output_device, kind="output")
         self._require_48k_output(output_device)
 
-        # open_input() creates the APM. open_output() below is intentionally
-        # opened from this same MediaDevices instance so LiveKit wires the
-        # reverse render stream into that APM automatically.
+        # The capture creates the APM and registers it (with its render-delay
+        # estimator) on this MediaDevices instance, exactly where open_input()
+        # would, so open_output() below wires the reverse render stream into it.
         self._input_capture = self._open_input_capture(input_device)
-        self._input_track = rtc.LocalAudioTrack.create_audio_track(
-            "jarvis-local-microphone",
-            self._input_capture.source,
-        )
-        self._input_stream = rtc.AudioStream.from_track(
-            track=self._input_track,
-            sample_rate=DEVICE_SAMPLE_RATE,
-            num_channels=DEVICE_CHANNELS,
-            frame_size_ms=10,
-        )
         if self._direct_output_comparison:
             from jarvis.voice.daily_driver_direct_audio import DailyDriverDirectOutput
 

@@ -127,6 +127,7 @@ async def test_hands_waits_for_canonical_turn_matching_current_user_activity() -
     # This is the next real user activity. Hands must not fall back to the old turn
     # merely because the provider tool call races ahead of final transcription.
     activity_epoch = conversation.begin_user_activity()
+    conversation.end_user_activity()
     assert activity_epoch > 0
 
     fake = FakeOrchestrator()

@@ -73,6 +73,15 @@ from jarvis.voice.request_binding import (
 LOGGER = logging.getLogger(__name__)
 
 _TRANSCRIPT_WAIT_SECONDS = 4.0
+# Admission of a transcript that the provider finalized while local VAD still
+# hears the owner speaking (one physical utterance split into provider turns):
+# wait for the utterance to end, then for one provider endpointing window, so a
+# continuation transcript can arrive before anything runs. Bounded.
+_UTTERANCE_SPEECH_MAX_SECONDS = 3.0
+_UTTERANCE_POLL_SECONDS = 0.05
+_ENDPOINT_MARGIN_SECONDS = 0.4
+# Fragments of one local speech activity are joined only within this window.
+_CONTINUATION_WINDOW_SECONDS = 12.0
 _TRANSCRIPT_POLL_SECONDS = 0.02
 _VOICE_RESULT_DATA_CHARACTERS = 4_000
 # Contextual "close it" may only refer to an app this conversation verifiably opened
@@ -527,13 +536,97 @@ class HandsGoalAgentTools:
                 )
             await asyncio.sleep(_TRANSCRIPT_POLL_SECONDS)
 
-    def _recent_user_turns(self, latest: ConversationTurn) -> tuple[str, ...]:
+    def _recent_user_turns(
+        self, latest: ConversationTurn, *, exclude: frozenset[str] = frozenset()
+    ) -> tuple[str, ...]:
         users = [
             turn.text
             for turn in self._conversation.turns
-            if turn.role is ConversationRole.USER and turn.turn_id != latest.turn_id
+            if turn.role is ConversationRole.USER
+            and turn.turn_id != latest.turn_id
+            and turn.turn_id not in exclude
         ]
         return tuple(users[-6:])
+
+    def _join_unexecuted_fragments(
+        self, turn: ConversationTurn
+    ) -> tuple[ConversationTurn, frozenset[str]]:
+        """Join earlier transcripts of the SAME local speech activity that never ran.
+
+        The activity epoch advances only when local VAD hears a new speech onset,
+        so earlier USER transcripts with this turn's epoch were finalized by the
+        provider out of one continuous utterance (physical 7bcfc770: "open note" +
+        "pad and then type hello world.", both epoch 3). A fragment joins only if
+        its own request never started anything (superseded and not_started,
+        still awaiting execution, or never claimed), and only within a bounded
+        window. Must be called while holding ``_execution_lock``. Anything that executed,
+        was a stop/clarification, or belongs to another activity ends the join.
+        """
+
+        epoch = turn.user_activity_epoch
+        if not epoch:
+            return turn, frozenset()
+        users = [t for t in self._conversation.turns if t.role is ConversationRole.USER]
+        try:
+            position = next(i for i, t in enumerate(users) if t.turn_id == turn.turn_id)
+        except StopIteration:
+            return turn, frozenset()
+        fragments: list[ConversationTurn] = []
+        for prior in reversed(users[:position]):
+            if prior.user_activity_epoch != epoch:
+                break
+            gap = (turn.accepted_at - prior.accepted_at).total_seconds()
+            if gap > _CONTINUATION_WINDOW_SECONDS:
+                break
+            generation = prior.user_utterance_generation
+            if generation in self._claimed_user_generations:
+                outcome = self._generation_outcomes.get(generation)
+                # None: claimed but not yet executing. Every execution path runs
+                # under _execution_lock (held by the caller now) and records its
+                # outcome synchronously after releasing it, so a pending fragment
+                # has run nothing; it is no longer current and can only supersede.
+                if outcome is not None and not (
+                    outcome.get("status") == "superseded"
+                    and outcome.get("execution_outcome") == "not_started"
+                ):
+                    break
+            fragments.insert(0, prior)
+        if not fragments:
+            return turn, frozenset()
+        joined = " ".join(part.text for part in (*fragments, turn))
+        LOGGER.info(
+            "Hands continuation joined | fragments=%s | activity_epoch=%s | "
+            "generation=%s",
+            len(fragments) + 1,
+            epoch,
+            turn.user_utterance_generation,
+        )
+        return replace(turn, text=joined), frozenset(f.turn_id for f in fragments)
+
+    async def _await_complete_utterance(self, is_current) -> str:
+        """Hold a transcript finalized while the owner is still speaking.
+
+        Returns ``"complete"`` (speech ended and one endpointing window passed),
+        ``"superseded"`` (a newer transcript arrived meanwhile) or ``"bounded"``
+        (the owner kept talking past the bound; proceed as before).
+        """
+
+        from jarvis.voice.livekit_session import realtime_silence_duration_ms
+
+        settle = realtime_silence_duration_ms() / 1000 + _ENDPOINT_MARGIN_SECONDS
+        loop = asyncio.get_running_loop()
+        speech_deadline = loop.time() + _UTTERANCE_SPEECH_MAX_SECONDS
+        while True:
+            if not is_current():
+                return "superseded"
+            if self._conversation.user_speaking:
+                if loop.time() >= speech_deadline:
+                    return "bounded"
+            else:
+                ended = self._conversation.user_activity_ended_at
+                if ended is None or time.monotonic() - ended >= settle:
+                    return "complete"
+            await asyncio.sleep(_UTTERANCE_POLL_SECONDS)
 
     def _build_orchestrator(
         self,
@@ -1137,6 +1230,28 @@ class HandsGoalAgentTools:
             reference or "none",
             "yes" if actions_json.strip() not in {"", "[]"} else "no",
         )
+        if self._conversation.user_speaking:
+            # The provider finalized this transcript while local VAD still hears
+            # the owner: it may be one part of a longer utterance. Nothing runs,
+            # and no human verification is requested, until the utterance ends.
+            held_started = time.perf_counter()
+            admission = await self._await_complete_utterance(is_current)
+            LOGGER.info(
+                "Hands admission held for an unfinished utterance | outcome=%s | "
+                "waited_ms=%.0f | generation=%s | activity_epoch=%s",
+                admission,
+                (time.perf_counter() - held_started) * 1000,
+                generation,
+                activity_epoch,
+            )
+            if admission == "superseded":
+                result = self._superseded_result(
+                    "a continuation of this utterance replaced this computer goal"
+                )
+                result["goal"] = turn.text
+                result["canonical_user_turn_id"] = turn.turn_id
+                self._remember_outcome(generation, result)
+                return result
         result = await self._execute_claimed(
             turn=turn,
             generation=generation,
@@ -1226,12 +1341,13 @@ class HandsGoalAgentTools:
                 result["canonical_user_turn_id"] = turn.turn_id
                 return result
 
+            turn, joined_fragments = self._join_unexecuted_fragments(turn)
             orchestrator = self._build_orchestrator(
                 is_current, ledger=ledger, action_log=action_log
             )
             # An injected orchestrator does not execute through this ledger.
             governed_ledger = None if self._orchestrator is not None else ledger
-            recent_user_turns = self._recent_user_turns(turn)
+            recent_user_turns = self._recent_user_turns(turn, exclude=joined_fragments)
 
             # The canonical transcript, not the provider hint, decides obvious
             # single-action commands, conversational stops and clarifications.

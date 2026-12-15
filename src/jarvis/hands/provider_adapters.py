@@ -1039,6 +1039,21 @@ class RoutedStructuredOutputClient:
         )
 
 
+def prewarm_planner_sdk() -> str:
+    """Import what the first planner client construction imports lazily.
+
+    ``google.genai.Client.interactions`` imports the Interactions client on first
+    access (google-genai 2.22.0): 0.7-1.6 s of import work that otherwise runs on
+    the voice event loop at wake. No client, key or network is involved here.
+    """
+
+    try:
+        from google.genai._gaos import google_genai  # noqa: F401
+    except ImportError:
+        return "interactions_unavailable"
+    return "ready"
+
+
 def build_structured_output_client(
     *,
     provider: str,
