@@ -283,15 +283,22 @@ async def test_fallback_never_reexecutes_confirmed_or_unconfirmed_clipboard_writ
     from jarvis.hands.planner import build_hands_planner
 
     operation = "set_clipboard_text"
+    # Provider answers use the stable planner envelope (15 Dec 2026).
     action = {
-        "actions": [
-            {
-                "operation": operation,
-                "parameters": {"text": "fictional-alpha"},
-                "evidence": "Set clipboard text to fictional-alpha",
-            }
-        ],
-        "goal_complete": False,
+        "decision": "action",
+        "operation": operation,
+        "parameters_json": '{"text": "fictional-alpha"}',
+        "evidence": "Set clipboard text to fictional-alpha",
+        "clarification_question": None,
+        "goal_requirements_json": None,
+    }
+    complete = {
+        "decision": "complete",
+        "operation": None,
+        "parameters_json": None,
+        "evidence": None,
+        "clarification_question": None,
+        "goal_requirements_json": None,
     }
     runtime, env = shared(
         tmp_path,
@@ -302,7 +309,7 @@ async def test_fallback_never_reexecutes_confirmed_or_unconfirmed_clipboard_writ
                 response(action),
                 APIError(429, {}),
             ],
-            "paid-private-canary": [response({"actions": [], "goal_complete": True})],
+            "paid-private-canary": [response(complete)],
         },
     )
 

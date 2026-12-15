@@ -161,6 +161,40 @@ class AppEntityResolver:
             grounded_from=grounded_from,
         )
 
+    def resolve_verified_context(
+        self,
+        display_name: str,
+        *,
+        app_id: str,
+        source_text: str,
+        latest_user_text: str,
+    ) -> ResolvedAppRef:
+        """Re-establish a machine-verified app identity for an interactive reference.
+
+        The caller owns verified session evidence and its expiry. This method
+        never grants execution authority, and rejects explicit other app names.
+        """
+        try:
+            app = self._catalog.resolve(display_name)
+        except AppCatalogError as exc:
+            raise EntityResolutionError(
+                "verified application no longer resolves"
+            ) from exc
+        if app.app_id != app_id or app.display_name != display_name:
+            raise EntityResolutionError("verified application identity changed")
+        for candidate in self._catalog.entries():
+            if candidate.app_id == app_id:
+                continue
+            if re.search(
+                r"(?<!\w)" + re.escape(candidate.display_name) + r"(?!\w)",
+                latest_user_text,
+                re.IGNORECASE,
+            ):
+                raise EntityResolutionError(
+                    "interactive application reference conflicts"
+                )
+        return self._resolved(app, source_text)
+
     def resolve(
         self,
         query: str,

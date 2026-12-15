@@ -8,22 +8,48 @@ mutation that has already begun.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import logging
+from collections.abc import Callable, Coroutine
 from typing import Any
 
-from jarvis.capabilities.models import CapabilityResult
+from jarvis.capabilities.models import (
+    CapabilityOutcomeUnknown,
+    CapabilityResult,
+    CapabilityStatus,
+)
 from jarvis.capabilities.runtime import CapabilityRuntime
 from jarvis.hands.orchestrator import HandsOrchestrationError
-from jarvis.hands.planner import HandsRouteGroup
+from jarvis.hands.planner import (
+    HandsPlanningError,
+    HandsRouteGroup,
+    classify_provider_failure,
+)
+
+LOGGER = logging.getLogger(__name__)
 
 _UIA_OBSERVATION_ACTIONS = frozenset(
     {"inspect", "search", "get_value", "verify_value", "wait_for"}
 )
 _UIA_MUTATION_ACTIONS = frozenset(
-    {"launch", "focus", "click", "invoke", "send_text", "set_value"}
+    {"launch", "focus", "click", "invoke", "send_text", "press_keys", "set_value"}
 )
 _VISUAL_OPERATION = "execute_visual_desktop_task"
 _STRUCTURED_UI_OPERATION = "execute_windows_plan"
+_PLANNER_CALL_SECONDS = 8.0
+_PLANNER_LEASE_POLL_SECONDS = 0.05
+# Route + first next_action share one budget, so a slow route cannot consume a second
+# full per-call deadline before the user hears anything (observed: 4.7 s route then
+# an 8 s planning deadline = 12.7 s). Later steps of a multi-step goal keep the
+# per-call deadline only.
+_FIRST_ACTION_PLANNING_SECONDS = 11.0
+_FIRST_ACTION_PLANNER_CALLS = 2
+# One bounded re-issue of a side-effect-free planner request after a transient
+# provider unavailability (HTTP 5xx / connection failure), only if enough of the
+# deadline remains for a realistic answer. Provider SDK retries are disabled for the
+# voice planner so this is the only retry, and it is visible in the logs.
+_UNAVAILABLE_RETRY_DELAY_SECONDS = 0.4
+_UNAVAILABLE_RETRY_MIN_REMAINING_SECONDS = 3.5
 
 
 class HandsGoalSuperseded(HandsOrchestrationError):
@@ -108,11 +134,132 @@ def _normalize_read_observation(result: CapabilityResult) -> CapabilityResult:
 class LeaseAwareHandsPlanner:
     """Check a voice-turn lease and enforce structured-first desktop recovery."""
 
-    def __init__(self, planner: Any, is_current: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        planner: Any,
+        is_current: Callable[[], bool],
+        *,
+        call_timeout_seconds: float = _PLANNER_CALL_SECONDS,
+        first_action_seconds: float = _FIRST_ACTION_PLANNING_SECONDS,
+    ) -> None:
+        if not 0 < call_timeout_seconds <= _PLANNER_CALL_SECONDS:
+            raise ValueError("Hands planning deadline must be positive and bounded")
+        if not 0 < first_action_seconds <= 2 * _PLANNER_CALL_SECONDS:
+            raise ValueError(
+                "first-action planning budget must be positive and bounded"
+            )
         self._planner = planner
         self._is_current = is_current
+        self._call_timeout_seconds = call_timeout_seconds
         self._hybrid_app_ui = False
         self._selected_operation_names: frozenset[str] | None = None
+        self._first_action_seconds = min(
+            float(first_action_seconds), 2 * self._call_timeout_seconds
+        )
+        self._first_action_deadline: float | None = None
+        self._first_action_calls_remaining = _FIRST_ACTION_PLANNER_CALLS
+
+    @staticmethod
+    def _observe_discarded_task(task: asyncio.Task) -> None:
+        # Late inference results cannot reach execution. Observe exceptions.
+        if not task.cancelled():
+            task.exception()
+
+    async def _await_current(
+        self,
+        call: Callable[[], Coroutine[Any, Any, Any]] | Coroutine[Any, Any, Any],
+        *,
+        accepting: str,
+    ) -> Any:
+        """Bound planning waits without cancelling an atomic local action.
+
+        ``call`` is preferably a zero-argument factory so one transient provider
+        unavailability may be re-issued within the same deadline. Planner requests
+        are side-effect free; no local action is ever retried here.
+        """
+        factory = call if callable(call) else None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._call_timeout_seconds
+        if self._first_action_calls_remaining > 0:
+            if self._first_action_deadline is None:
+                self._first_action_deadline = loop.time() + self._first_action_seconds
+            deadline = min(deadline, self._first_action_deadline)
+            self._first_action_calls_remaining -= 1
+        started = loop.time()
+        attempts = 0
+        task = asyncio.create_task(factory() if factory is not None else call)
+        try:
+            while True:
+                _require_current(self._is_current, stage=accepting)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    LOGGER.warning(
+                        "Hands planner call deadline expired | stage=%s | "
+                        "waited_ms=%.1f | attempts=%s",
+                        accepting,
+                        (loop.time() - started) * 1000,
+                        attempts + 1,
+                    )
+                    raise HandsPlanningError(
+                        "Hands planning timed out; no further action was started",
+                        failure_kind="timeout",
+                    )
+                done, _ = await asyncio.wait(
+                    {task}, timeout=min(remaining, _PLANNER_LEASE_POLL_SECONDS)
+                )
+                if task not in done:
+                    continue
+                _require_current(self._is_current, stage=accepting)
+                if loop.time() >= deadline:
+                    raise HandsPlanningError(
+                        "Hands planning timed out; no further action was started",
+                        failure_kind="timeout",
+                    )
+                try:
+                    return task.result()
+                except HandsGoalSuperseded:
+                    raise
+                except HandsPlanningError as exc:
+                    if getattr(exc, "failure_kind", "failed") == "failed":
+                        exc.failure_kind = classify_provider_failure(exc)
+                    raise
+                except Exception as exc:
+                    kind = classify_provider_failure(exc)
+                    remaining = deadline - loop.time()
+                    LOGGER.warning(
+                        "Hands inference failed | error_type=%s | failure_kind=%s | "
+                        "contract_code=%s | attempt=%s | remaining_ms=%.1f",
+                        type(exc).__name__,
+                        kind,
+                        getattr(exc, "code", "-"),
+                        attempts + 1,
+                        remaining * 1000,
+                    )
+                    if (
+                        kind == "unavailable"
+                        and factory is not None
+                        and attempts == 0
+                        and remaining
+                        >= _UNAVAILABLE_RETRY_MIN_REMAINING_SECONDS
+                        + _UNAVAILABLE_RETRY_DELAY_SECONDS
+                    ):
+                        attempts += 1
+                        await asyncio.sleep(_UNAVAILABLE_RETRY_DELAY_SECONDS)
+                        _require_current(self._is_current, stage=accepting)
+                        LOGGER.info(
+                            "Hands planner request re-issued once after transient "
+                            "unavailability | stage=%s",
+                            accepting,
+                        )
+                        task = asyncio.create_task(factory())
+                        continue
+                    raise HandsPlanningError(
+                        "Hands inference unavailable", failure_kind=kind
+                    ) from exc
+        finally:
+            if not task.done():
+                task.cancel()
+            task.add_done_callback(self._observe_discarded_task)
 
     @property
     def provider_name(self) -> str:
@@ -130,10 +277,13 @@ class LeaseAwareHandsPlanner:
         route_groups: tuple[HandsRouteGroup, ...],
     ) -> tuple[str, ...]:
         _require_current(self._is_current, stage="Hands routing")
-        selected = await self._planner.route(
-            goal=goal,
-            recent_user_turns=recent_user_turns,
-            route_groups=route_groups,
+        selected = await self._await_current(
+            lambda: self._planner.route(
+                goal=goal,
+                recent_user_turns=recent_user_turns,
+                route_groups=route_groups,
+            ),
+            accepting="accepting the Hands route",
         )
         _require_current(self._is_current, stage="accepting the Hands route")
 
@@ -197,14 +347,29 @@ class LeaseAwareHandsPlanner:
                 "Hands routing produced no explicitly selected executable operations"
             )
 
-        decision = await self._planner.next_action(
-            goal=goal,
-            recent_user_turns=recent_user_turns,
-            candidate_operations=visible_candidates,
-            observations=observations,
+        decision = await self._await_current(
+            lambda: self._planner.next_action(
+                goal=goal,
+                recent_user_turns=recent_user_turns,
+                candidate_operations=visible_candidates,
+                observations=observations,
+            ),
+            accepting="accepting the Hands plan",
         )
         _require_current(self._is_current, stage="accepting the Hands plan")
         return decision
+
+
+# Results whose executor actually ran (or may have): anything else was refused
+# before invocation and changed nothing.
+_EXECUTED_STATUSES = frozenset(
+    {
+        CapabilityStatus.SUCCEEDED,
+        CapabilityStatus.PARTIAL,
+        CapabilityStatus.FAILED,
+        CapabilityStatus.OUTCOME_UNKNOWN,
+    }
+)
 
 
 class LeaseAwareCapabilityRuntime(CapabilityRuntime):
@@ -212,18 +377,28 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
 
     Atomic execution is intentionally not cancelled once it has started. A new user
     utterance prevents the next action from starting; this avoids half-completed local
-    mutations while still stopping stale multi-step goals promptly.
+    mutations while still stopping stale multi-step goals promptly. An action that
+    already ran keeps its real result even if newer activity arrived meanwhile: its
+    execution history is never rewritten as "superseded". ``ledger`` (optional)
+    collects every result whose executor ran, including unknown outcomes.
     """
 
     def __init__(
         self,
         runtime: CapabilityRuntime,
         is_current: Callable[[], bool],
+        *,
+        ledger: list[CapabilityResult] | None = None,
+        action_log: list | None = None,
     ) -> None:
         # Do not call CapabilityRuntime.__init__: this object is a narrow delegating
         # transaction view over the already-configured canonical runtime.
         self._runtime = runtime
         self._is_current = is_current
+        self.executed: list[CapabilityResult] = [] if ledger is None else ledger
+        # (operation, parameters, result) for every executed action, so verified
+        # follow-up context records what actually ran, with its real parameters.
+        self.action_log: list = [] if action_log is None else action_log
 
     @property
     def catalog(self):
@@ -243,7 +418,30 @@ class LeaseAwareCapabilityRuntime(CapabilityRuntime):
     def capability_for_operation(self, operation: str) -> str | None:
         return self._runtime.capability_for_operation(operation)
 
+    def side_effect_profile(self, **kwargs):
+        return self._runtime.side_effect_profile(**kwargs)
+
     def execute_operation(self, **kwargs):
         _require_current(self._is_current, stage="starting a local Hands action")
-        result = self._runtime.execute_operation(**kwargs)
+        try:
+            result = self._runtime.execute_operation(
+                **kwargs, execution_current=self._is_current
+            )
+        except CapabilityOutcomeUnknown as exc:
+            self.executed.append(exc.result)
+            self.action_log.append(
+                (
+                    kwargs.get("operation"),
+                    dict(kwargs.get("parameters") or {}),
+                    exc.result,
+                )
+            )
+            raise
+        if result.status in _EXECUTED_STATUSES:
+            self.executed.append(result)
+            self.action_log.append(
+                (kwargs.get("operation"), dict(kwargs.get("parameters") or {}), result)
+            )
+        # Supersession after this point stops the next action (planner and
+        # start checks), never the truth of this one.
         return _normalize_read_observation(result)

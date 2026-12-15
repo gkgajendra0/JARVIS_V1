@@ -179,7 +179,9 @@ def run_owner_enrollment(
             with ManagedOpaServer() as opa:
                 authority = AuthorityService(
                     risk_classifier=RiskClassifier(),
-                    policy_engine=OpaPolicyEngine(endpoint=opa.endpoint),
+                    policy_engine=OpaPolicyEngine(
+                        endpoint=opa.endpoint, liveness=opa.is_running
+                    ),
                     approvals=approvals,
                     audit_store=audit_store,
                     permits=PermitRegistry(),

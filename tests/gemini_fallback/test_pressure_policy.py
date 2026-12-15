@@ -60,7 +60,8 @@ def test_paid_edge_only_free_pressure(status, role):
         APIError(status, {"error": {"message": "quota exceeded"}}), provider="gemini"
     )
     free, paid = targets(role)
-    expected = status == 429 or (status == 503 and role == "hands")
+    # Hands: any free 5xx is a one-shot paid trigger (13 Dec 2026 policy).
+    expected = status == 429 or (status in {500, 503} and role == "hands")
     assert gemini_paid_fallback_allowed(failure, source_target=free) is expected
     assert not gemini_paid_fallback_allowed(failure, source_target=paid)
     assert not gemini_paid_fallback_allowed(
