@@ -14,7 +14,7 @@ import asyncio
 from typing import Literal
 
 from livekit.agents import RunContext, function_tool
-from livekit.agents.llm import ToolError
+from livekit.agents.llm import ToolError, ToolResult
 
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError
@@ -26,6 +26,7 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareHandsPlanner,
 )
 from jarvis.voice.request_binding import bind_invocation, unbound_invocation_result
+from jarvis.voice.silent_hands import interactive_tool_result
 
 # Derived from the registry-backed proposable set: no hand-maintained duplicate.
 FastHandsMode = Literal[("planner", *sorted(LIVE_PROPOSABLE_OPERATIONS))]  # type: ignore[valid-type]
@@ -85,7 +86,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         evidence: str = "",
         reference: Literal["none", "previous_target", "previous_action"] = "none",
         actions_json: str = "",
-    ) -> dict[str, object]:
+    ) -> dict[str, object] | ToolResult:
         """Operate or inspect the local computer through governed JARVIS Hands.
 
         Structured proposal (preferred; avoids a slower separate planning call).
@@ -163,15 +164,16 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             return unbound_invocation_result(self._conversation)
         try:
             mode = str(operation_hint)
-            return _compact_voice_result(
-                await self.execute_goal(
-                    operation_hint="" if mode == "planner" else mode,
-                    parameters_json=parameters_json,
-                    invocation=invocation,
-                    evidence=evidence,
-                    reference=str(reference or "none"),
-                    actions_json=actions_json,
-                )
+            result = await self.execute_goal(
+                operation_hint="" if mode == "planner" else mode,
+                parameters_json=parameters_json,
+                invocation=invocation,
+                evidence=evidence,
+                reference=str(reference or "none"),
+                actions_json=actions_json,
+            )
+            return interactive_tool_result(
+                context, result, _compact_voice_result(result)
             )
         except (
             HandsOrchestrationError,
