@@ -17,9 +17,7 @@ def _context(*, behavior=types.Behavior.NON_BLOCKING):
         api_key="offline-test-key", model=DEFAULT_GEMINI_REALTIME_MODEL
     )
     model.update_options(tool_behavior=behavior)
-    return SimpleNamespace(
-        session=SimpleNamespace(llm=SimpleNamespace(inner=model))
-    )
+    return SimpleNamespace(session=SimpleNamespace(llm=SimpleNamespace(inner=model)))
 
 
 def _success(operation="open_app"):
@@ -63,9 +61,7 @@ def test_real_sdk_serializes_verified_success_without_reply(monkeypatch):
     assert "Remain silent" in output.output["guidance"]
     assert compact["guidance"] == "Speak the result."
     serialized = make_function_call_output(
-        fnc_call=FunctionCall(
-            call_id="call-1", name="use_computer", arguments="{}"
-        ),
+        fnc_call=FunctionCall(call_id="call-1", name="use_computer", arguments="{}"),
         output=output,
         exception=None,
     ).fnc_call_out
@@ -103,10 +99,7 @@ def test_nonterminal_or_ineligible_outcomes_still_reply(monkeypatch, updates):
 def test_read_and_unqualified_ui_plan_still_reply(monkeypatch, operation):
     monkeypatch.setenv(SILENT_INTERACTIVE_ENV, "1")
     compact = {"ok": True}
-    assert (
-        interactive_tool_result(_context(), _success(operation), compact)
-        is compact
-    )
+    assert interactive_tool_result(_context(), _success(operation), compact) is compact
 
 
 def test_missing_explicit_verification_still_replies(monkeypatch):
