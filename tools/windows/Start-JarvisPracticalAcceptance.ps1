@@ -57,6 +57,9 @@ param(
     [switch]$PaidHandsQualification,
     # Real-provider schema acceptance probe (paid credential, -PaidMaxUsd approval).
     [switch]$PlannerSchemaProbe,
+    # With -PlannerSchemaProbe: every route group's shortlist, not only the four
+    # shortlists rejected on 15 Dec.
+    [switch]$PlannerSchemaProbeAll,
     # Lab budget reconciliation: no value lists uncertain reservations; values are
     # passed to tools\windows\paid_budget_reconcile.py (e.g. "--budget-id","X").
     [switch]$PaidReconcile,
@@ -184,6 +187,7 @@ try {
         $probeArgs = @("-X", "utf8", (Join-Path $source "tools\windows\practical_acceptance_lab.py"), "--source", $source, "--profile", $profile, "--commit", $Commit, "--run-label", "planner-schema-probe", "--planner-schema-probe", $resolvedLab)
         if ($PaidMaxUsd -gt 0) { $probeArgs += @("--paid-max-usd", $PaidMaxUsd.ToString([Globalization.CultureInfo]::InvariantCulture)) }
         if ($PaidDryRun) { $probeArgs += "--paid-dry-run" }
+        if ($PlannerSchemaProbeAll) { $probeArgs += "--planner-schema-probe-all" }
         Push-Location $source
         try { & $python @probeArgs; $code = $LASTEXITCODE } finally { Pop-Location }
         if ($code -eq 3) { Write-Host "Nothing was sent: re-run with -PaidMaxUsd at least the maximum shown above." }

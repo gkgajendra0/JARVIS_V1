@@ -328,11 +328,10 @@ async def run_cases(config, cases: list[dict], interval: float) -> dict[str, Any
                 )
                 row["route_ms"] = round((time.perf_counter() - started) * 1000)
                 candidates = helper._candidate_operations(selected, groups)
-                from jarvis.hands.contracts import build_action_response_model
+                from jarvis.hands.contracts import HandsPlannerEnvelope
 
-                row["schema"] = build_action_response_model(
-                    tuple(item.operation for item in candidates)
-                ).__name__
+                # Provider-facing schema (stable for every shortlist).
+                row["schema"] = HandsPlannerEnvelope.__name__
                 mid = time.perf_counter()
                 decision = await lease.next_action(
                     goal=case["utterance"],

@@ -165,3 +165,77 @@ generated pricing candidate at a fixed date (14 Dec), so it failed from 15 Dec.
 2. Targeted g07, g08, g09 qualification under the lab caps.
 3. Only after both pass: the full 27-case scripted run and the 17-line voice
    acceptance.
+
+## Update (15 Dec, afternoon): provider evidence and structural correction
+
+**Windows probe result for `6a592e58`.** 22 requests went to
+`gemini-3.1-flash-lite` (minimal thinking, Interactions). Five got HTTP 400 "The
+specified schema produces a constraint that has too many states for serving":
+* old g08 (expected);
+* corrected g08;
+* media;
+* app_ui;
+* the largest 51-operation union.
+
+The other 17 were accepted.
+
+The required-field change did not help. The local complexity proxy predicted
+acceptance and was wrong. It is withdrawn and must not substitute for provider
+evidence; only real-provider results count.
+
+**Root cause.** The provider-facing schema was the internal typed turn: a union
+of every shortlisted operation's parameter model, including the 12-way UI-plan
+step union. Its constraint automaton grows with the shortlist, so whether the
+provider accepts it depends on route selection.
+
+**Correction: separate the provider schema from the typed contracts.**
+* The provider now sees only `HandsPlannerEnvelope`. It has six fields, all
+  required, all string or null, with no arrays, `$defs` or unions:
+  * `decision`: action, clarification or complete;
+  * `operation`;
+  * `parameters_json`: JSON object text;
+  * `evidence`;
+  * `clarification_question`;
+  * `goal_requirements_json`: JSON array text.
+
+  The schema is identical for every shortlist.
+* The operation catalogue, including each operation's description and
+  `parameter_schema`, still goes to the planner in the input, unchanged.
+* `decode_planner_envelope` handles every answer locally, in three stages:
+  1. **Strict JSON decoding.** Rejects duplicate keys at any depth, NaN and
+     Infinity, the wrong JSON type, text over 16,000 characters (parameters) or
+     12,000 characters (ledger), nesting deeper than 8, and more than 8
+     requirements.
+  2. **Decision rules.** An action needs an operation, parameters and no
+     question. A clarification needs a question and no action. A completion
+     carries neither. Anything else is `contradictory_decision`.
+  3. **Typed contracts.** The same `build_action_response_model` and
+     `materialize_planner_response` as before (now internal only) validate the
+     turn, so unknown or unavailable operations, unexpected parameters, wrong
+     types, unsupported UI primitives and invalid ledgers are all still rejected.
+     Internal validation is not weakened.
+* Equivalence is tested. Six valid turns, covering requirements, a UI plan with
+  every primitive, lax numeric coercion, completion and clarification, decode to
+  exactly the `PlannerTurn` the typed path produced. Seven invalid parameter
+  sets are rejected by both paths. Twenty-two explicit rejections are each
+  tested by code.
+* This adds no inference round trip, provider change, grammar or
+  application-specific workflow.
+
+**Qualification order (Windows).**
+1. Targeted probe: the envelope with the four previously rejected shortlists
+   (g08, media, app_ui, largest union). That is 4 requests, at most $0.0278.
+2. `-PlannerSchemaProbeAll`: all 19 route groups plus the largest union. That is
+   21 requests, at most $0.1002.
+3. Targeted g07, g08 and g09 qualification.
+4. Only then, the complete Windows acceptance.
+
+**Limitations.**
+* Parameters and the ledger are no longer constrained by the provider's
+  decoder, only by local validation. A malformed or contract-violating
+  `parameters_json` is now a local `PlannerResponseError` (invalid response,
+  counted and fed back as before), where before the decoder made it impossible.
+  How often this happens is not known until the targeted g07–g09 run.
+* JSON-in-string output adds escaped quotes, so output tokens rise slightly.
+  Latency deadlines are unchanged and have not yet been measured on the
+  provider.

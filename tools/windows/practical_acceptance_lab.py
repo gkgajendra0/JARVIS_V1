@@ -62,6 +62,7 @@ def main() -> None:
     parser.add_argument("--paid-ceiling-inr", type=float, default=200.0)
     parser.add_argument("--paid-hands-qualification", type=Path, default=None)
     parser.add_argument("--planner-schema-probe", type=Path, default=None)
+    parser.add_argument("--planner-schema-probe-all", action="store_true")
     parser.add_argument(
         "--paid-reconcile", type=Path, default=None, help="JSON file: argv list"
     )
@@ -124,6 +125,8 @@ def main() -> None:
                 probe_args += ["--max-usd", str(args.paid_max_usd)]
             if args.paid_dry_run:
                 probe_args.append("--dry-run")
+            if args.planner_schema_probe_all:
+                probe_args.append("--all")
             raise SystemExit(planner_schema_probe.main(probe_args))
         if args.paid_planner_benchmark is not None:
             # Standalone: no voice, Hello, Authority or execution; the paid

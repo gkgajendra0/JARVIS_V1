@@ -319,7 +319,7 @@ def route_call(adapter, request: dict, thinking: str, route_group_indices: list[
 
 
 def plan_call(adapter, request: dict, thinking: str):
-    from jarvis.hands.planner import materialize_planner_response
+    from jarvis.hands.contracts import decode_planner_envelope
 
     async def call():
         adapter.plan_thinking_level = _level(thinking)
@@ -331,7 +331,13 @@ def plan_call(adapter, request: dict, thinking: str):
         # Record billed usage BEFORE semantic validation: a response that fails it
         # (PlannerResponseError) was still answered and charged.
         _note_usage(telemetry.usage)
-        decision = materialize_planner_response(telemetry.parsed)
+        names = tuple(
+            item["operation"]
+            for item in request["input_payload"]["candidate_operations"]
+        )
+        # The provider answers with the stable envelope; decode it exactly as
+        # production does (typed contracts, strict JSON).
+        decision = decode_planner_envelope(telemetry.parsed, names)
         action = getattr(decision, "action", None)
         correct = (
             action is not None

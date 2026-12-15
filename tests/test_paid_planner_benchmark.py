@@ -13,19 +13,27 @@ from pathlib import Path
 
 import pytest
 
-from jarvis.hands.planner import HandsRouteSelection, build_action_response_model
+from jarvis.hands.contracts import HandsPlannerEnvelope
+from jarvis.hands.planner import HandsRouteSelection
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "windows"))
 import paid_planner_benchmark as paid
 import planner_diagnostic as diag
 
-PLAN_MODEL = build_action_response_model(("open_app", "close_app"))
+# The provider-facing plan schema is the stable envelope (15 Dec 2026).
+PLAN_MODEL = HandsPlannerEnvelope
 ROUTE = {
     "system_prompt": "R",
     "input_payload": {"g": 1},
     "response_model": HandsRouteSelection,
 }
-PLAN = {"system_prompt": "P", "input_payload": {"g": 2}, "response_model": PLAN_MODEL}
+PLAN = {
+    "system_prompt": "P",
+    "input_payload": {
+        "candidate_operations": [{"operation": "open_app"}, {"operation": "close_app"}]
+    },
+    "response_model": PLAN_MODEL,
+}
 TODAY = dt.date(2026, 12, 13)
 
 
@@ -57,15 +65,14 @@ class FakeAdapter:
         if system_prompt == "R":
             parsed = HandsRouteSelection(group_indices=[0 if self.wrong else 2])
         else:
-            parsed = PLAN_MODEL.model_validate(
+            parsed = HandsPlannerEnvelope.model_validate(
                 {
-                    "actions": [
-                        {
-                            "operation": "open_app",
-                            "parameters": {"app": "Calculator"},
-                            "evidence": "Open Calculator",
-                        }
-                    ]
+                    "decision": "action",
+                    "operation": "open_app",
+                    "parameters_json": '{"app": "Calculator"}',
+                    "evidence": "Open Calculator",
+                    "clarification_question": None,
+                    "goal_requirements_json": None,
                 }
             )
         return types.SimpleNamespace(

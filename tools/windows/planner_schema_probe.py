@@ -1,24 +1,25 @@
-"""Owner-authorized real-provider probe: does Gemini accept each Hands planner schema?
+"""Owner-authorized real-provider probe: does Gemini serve the Hands planner envelope?
 
-15 Dec 2026: the g08 plan request (schema ``HandsPlannerTurn_32122564dd``) was
-rejected with HTTP 400. Gemini documents that a structured-output schema with
-"too many states or too much branching" is rejected with 400 INVALID_ARGUMENT;
-it gives no numeric limit, so acceptance can only be established by asking the
-provider. This probe sends ONE planner request per schema, exactly as the
-production adapter sends it (Interactions transport, the qualified paid model
-and thinking level, the real planner system prompt), with a fictional goal:
+15 Dec 2026 (Windows probe): Gemini rejected four production planner schemas
+with HTTP 400 "The specified schema produces a constraint that has too many
+states for serving" (g08, media, app_ui, the largest 5-group union). The
+provider now sees one stable envelope (``HandsPlannerEnvelope``) for every
+shortlist; parameters and the requirement ledger travel as JSON text and are
+validated locally by the typed contracts.
 
-* ``g08-9570f317``: the exact schema rejected on 14 Dec (expected: 400);
-* ``g08``: the corrected schema for the same shortlist;
-* one schema per route group (its production shortlist incl. related groups);
-* the largest possible 5-group shortlist (49 operations).
+Modes:
+* default (targeted): ONE request for each of the four previously rejected
+  shortlists - the envelope plus that shortlist's real operation catalogue;
+* ``--all``: every route group's shortlist plus the largest 5-group union.
 
-Spending: the paid credential only (``JARVIS_GEMINI_PAID_API_KEY``); the free
-credential is never read. Each request is capped at ``--max-output-tokens``.
-The maximum cost is printed first and nothing is sent unless ``--max-usd``
-covers it. Billing: "If your request fails with a 400 or 500 error, you won't
-be charged" (ai.google.dev/gemini-api/docs/billing). Output: JSON + Markdown with
-the sanitized provider error (HTTP status, provider status, redacted message).
+Each request is sent exactly as production sends it (Interactions transport,
+qualified paid model and thinking level, the real planner system prompt), with
+a fictional goal. A served answer is also decoded locally, so the report shows
+both provider acceptance and whether the turn passes the typed contracts.
+
+Spending: the paid credential only (``JARVIS_GEMINI_PAID_API_KEY``). Output is
+capped per request; the maximum cost is printed and nothing is sent unless
+``--max-usd`` covers it. HTTP 400/500 are documented as not charged.
 """
 
 from __future__ import annotations
@@ -36,34 +37,15 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-BASELINE = Path(__file__).resolve().parent / "planner_schema_g08_9570f317.json"
 MODEL = "gemini-3.1-flash-lite"
 THINKING = "minimal"
 GOAL = "Open Notepad and then type hello world."  # fictional, as case g08
 
 
-class _FixedSchema:
-    """A pydantic-like stand-in that serves a saved JSON schema verbatim."""
-
-    def __init__(self, name: str, schema: dict) -> None:
-        self.__name__ = name
-        self._schema = schema
-
-    def model_json_schema(self) -> dict:
-        return self._schema
-
-    def model_validate_json(self, text: str):
-        # The provider served this schema; keep only that fact (a pydantic
-        # instance, as the production adapter requires).
-        from pydantic import BaseModel
-
-        class ServedRawOutput(BaseModel):
-            characters: int
-
-        return ServedRawOutput(characters=len(text))
+REJECTED_15_DEC = ("g08", "group:media", "group:app_ui")
 
 
-def shortlists() -> list[tuple[str, tuple[str, ...]]]:
+def shortlists(all_routes: bool) -> list[tuple[str, tuple[str, ...]]]:
     from jarvis.hands import orchestrator as o
 
     names = {key: ops for key, _, ops in o._ROUTE_GROUP_SPECS}
@@ -85,11 +67,17 @@ def shortlists() -> list[tuple[str, tuple[str, ...]]]:
     items += [(f"group:{key}", expand((key,))) for key in names]
     largest = max((expand(sel) for sel in itertools.combinations(names, 5)), key=len)
     items.append((f"largest-5-group-union({len(largest)})", largest))
-    return items
+    if all_routes:
+        return items
+    return [
+        item
+        for item in items
+        if item[0] in REJECTED_15_DEC or item[0].startswith("largest-5-group-union")
+    ]
 
 
-def build_requests() -> list[dict[str, Any]]:
-    from jarvis.hands.contracts import build_action_response_model, parameter_model_for
+def build_requests(all_routes: bool = False) -> list[dict[str, Any]]:
+    from jarvis.hands.contracts import HandsPlannerEnvelope, parameter_model_for
     from jarvis.hands.planner import _PLANNER_SYSTEM_PROMPT
     from jarvis.hands.registry import HandsCapabilityRegistry
 
@@ -112,20 +100,13 @@ def build_requests() -> list[dict[str, Any]]:
             "observations": [],
         }
 
-    baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
-    g08 = ("open_app", "close_app", "execute_windows_plan")
-    requests = [
-        {
-            "label": "g08-9570f317 (rejected 14 Dec)",
-            "model": _FixedSchema(baseline["name"], baseline["schema"]),
-            "payload": payload(g08),
-        }
-    ]
-    for label, operations in shortlists():
+    requests = []
+    for label, operations in shortlists(all_routes):
         requests.append(
             {
                 "label": label,
-                "model": build_action_response_model(operations),
+                "operations": operations,
+                "model": HandsPlannerEnvelope,
                 "payload": payload(operations),
             }
         )
@@ -154,6 +135,20 @@ def max_cost_usd(requests, cap: int, today: dt.date) -> float:
     return sum((r["bytes"] * price_in + cap * price_out) / 1_000_000 for r in requests)
 
 
+def decode_verdict(parsed, operations) -> str:
+    """Whether a served answer passes the local typed contracts (code if not)."""
+
+    from jarvis.hands.contracts import PlannerResponseError, decode_planner_envelope
+
+    try:
+        turn = decode_planner_envelope(parsed, tuple(operations))
+    except PlannerResponseError as exc:
+        return f"rejected:{exc.code}"
+    if turn.action is not None:
+        return f"action:{turn.action.operation}"
+    return "clarification" if turn.clarification_question else "complete"
+
+
 def classify(error: BaseException | None) -> dict[str, Any]:
     from jarvis.provider_resilience import provider_error_summary, received_http_status
 
@@ -180,7 +175,7 @@ async def run(args) -> int:
     import paid_planner_benchmark as paid
 
     today = dt.datetime.now().astimezone().date()
-    requests = build_requests()
+    requests = build_requests(args.all)
     maximum = max_cost_usd(requests, args.max_output_tokens, today)
     print(f"Planner schema probe: {len(requests)} requests to {MODEL} ({THINKING}).")
     for request in requests:
@@ -204,24 +199,29 @@ async def run(args) -> int:
         for index, request in enumerate(requests, 1):
             started = time.perf_counter()
             error: BaseException | None = None
+            decoded = "-"
             try:
-                await adapter.parse_with_telemetry(
+                telemetry = await adapter.parse_with_telemetry(
                     system_prompt=request["system_prompt"],
                     input_payload=request["payload"],
                     response_model=request["model"],
                 )
             except Exception as exc:  # noqa: BLE001 - recorded as evidence
                 error = exc
+            else:
+                decoded = decode_verdict(telemetry.parsed, request["operations"])
             row = {
                 "label": request["label"],
                 "schema": request["model"].__name__,
                 "bytes": request["bytes"],
                 "elapsed_ms": round((time.perf_counter() - started) * 1000),
                 **classify(error),
+                "decoded": decoded,
             }
             rows.append(row)
             print(
                 f"[{index}/{len(requests)}] {row['label']}: {row['verdict']}"
+                f" (local decode: {row['decoded']})"
                 + (
                     f" HTTP {row.get('http_status')} {row.get('provider_status', '')}"
                     f" {row.get('message', '')}"
@@ -244,21 +244,21 @@ async def run(args) -> int:
         "",
         f"Model {MODEL}, thinking {THINKING}, Interactions transport. Fictional goal.",
         "",
-        "| request | schema | bytes | verdict | HTTP | provider status | message |",
-        "|---|---|---|---|---|---|---|",
+        "| request | schema | bytes | verdict | local decode | HTTP | provider status | message |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
             f"| {r['label']} | {r['schema']} | {r['bytes']} | {r['verdict']} | "
+            f"{r['decoded']} | "
             f"{r.get('http_status') or '-'} | {r.get('provider_status', '-')} | "
             f"{r.get('message', '-')} |"
         )
     out = args.out_dir / f"planner-schema-probe-{stamp}.md"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(out)
-    current = [r for r in rows if not r["label"].startswith("g08-9570f317")]
-    # 0 only when every CURRENT schema was accepted by the provider.
-    return 0 if all(r["verdict"] == "accepted" for r in current) else 5
+    # 0 only when the provider served the envelope for every shortlist.
+    return 0 if all(r["verdict"] == "accepted" for r in rows) else 5
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -268,6 +268,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-output-tokens", type=int, default=512)
     parser.add_argument("--interval", type=float, default=1.5)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="every route group's shortlist plus the largest union (after targeted)",
+    )
     args = parser.parse_args(argv)
     if not 64 <= args.max_output_tokens <= 2048:
         raise SystemExit("--max-output-tokens must be 64-2048")

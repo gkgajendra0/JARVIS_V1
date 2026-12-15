@@ -13,9 +13,11 @@ from jarvis.ai_provider import (
     resolve_ai_role_model,
 )
 from jarvis.hands.contracts import (
+    HandsPlannerEnvelope,
     PlannerTurn,
-    build_action_response_model,
-    materialize_planner_response,
+    build_action_response_model,  # noqa: F401 - re-exported (internal typed turn)
+    decode_planner_envelope,
+    materialize_planner_response,  # noqa: F401 - re-exported
     parameter_model_for,
 )
 from jarvis.hands.models import HandsOperation
@@ -86,8 +88,12 @@ Rules:
   it/that/this/again and natural Hindi/Hinglish/Urdu equivalents. If exactly one recent
   app/target/goal is clearly referenced, continue that goal rather than asking the USER
   to repeat the noun. Ask only when multiple plausible recent targets remain.
-- Use only the operations present in the response schema. Never invent an operation.
-- Parameters are strongly typed by the schema. Do not add fields.
+- Answer with the response envelope. ``decision`` is exactly one of "action",
+  "clarification" or "complete"; fields that do not belong to it are null.
+- For "action": ``operation`` is one name from candidate_operations (never invent
+  one) and ``parameters_json`` is a JSON object text that matches that operation's
+  ``parameter_schema`` exactly: the listed keys only, correct types, nothing extra.
+  ``evidence`` is filled as described below.
 - Copy user-provided material faithfully: application/device names, file names/paths,
   written text, percentages, URLs, package IDs, repository/branch names and commit text.
 - ``evidence`` should be the shortest exact phrase copied from the latest accepted USER
@@ -116,17 +122,18 @@ Rules:
   UIA are preferred when they can reliably address and verify the target.
 - Exact WinGet package IDs may never be guessed. Ask for clarification or use a permitted
   discovery action first.
-- If information required for a safe action is genuinely missing, return no action and a
-  concise clarification question.
-- ``goal_complete=true`` is ONLY for a turn with an EMPTY ``actions`` list, after the
-  observations show the whole original USER goal is already satisfied. When an action
-  is still needed, return that one action with ``goal_complete=false`` even if it is
-  the last step; JARVIS detects completion itself from the verified result.
+- If information required for a safe action is genuinely missing, use
+  decision="clarification" with one concise ``clarification_question``.
+- decision="complete" is ONLY for a turn with no action, after the observations show
+  the whole original USER goal is already satisfied. When an action is still needed,
+  use decision="action" even if it is the last step; JARVIS detects completion itself
+  from the verified result.
 - A goal can contain several requested actions and several targets ("close A and B",
   "open X and then type Y"). Handle every part, in the spoken order, one semantic
   action at a time. Never treat one finished part as completion of the whole goal.
 - On your FIRST turn for a goal (no observations yet) also return
-  ``goal_requirements``: the requested parts of the latest USER turn, in spoken
+  ``goal_requirements_json``: a JSON array text of the requested parts of the latest
+  USER turn (at most 8), in spoken
   order. Each has a verbatim ``span`` of the USER's words (cover every requested
   part; filler may be included), the candidate ``operation`` that fulfils it,
   ``kind`` ("change" or "read"), and only when the USER stated them: ``target``
@@ -147,7 +154,7 @@ Rules:
   result as unconfirmed.
 - A ``completion_check`` or ``requirement_check`` observation means JARVIS refused a
   claim or a ledger; act on the listed parts, return a corrected
-  ``goal_requirements``, or ask/report what cannot be done.
+  ``goal_requirements_json``, or ask/report what cannot be done.
 - Before operating controls inside an application, make sure it is running: if the
   goal or observations do not show it open, open it first with app lifecycle.
 - Never repeat an action whose observation failed. Continue with the remaining
@@ -339,9 +346,7 @@ class HandsSemanticPlanner:
     ) -> PlannerTurn:
         if not candidate_operations:
             raise HandsPlanningError("Hands planner received no candidate operations")
-        response_model = build_action_response_model(
-            tuple(item.operation for item in candidate_operations)
-        )
+        operation_names = tuple(item.operation for item in candidate_operations)
         operation_catalog = [
             {
                 "operation": item.operation,
@@ -361,9 +366,11 @@ class HandsSemanticPlanner:
                 "candidate_operations": operation_catalog,
                 "observations": list(observations),
             },
-            response_model=response_model,
+            # The provider sees only the stable envelope (its schema does not grow
+            # with the shortlist); the typed contracts validate locally.
+            response_model=HandsPlannerEnvelope,
         )
-        return materialize_planner_response(parsed)
+        return decode_planner_envelope(parsed, operation_names)
 
 
 def build_hands_planner(

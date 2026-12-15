@@ -14,7 +14,6 @@ import pytest
 
 from jarvis.hands.planner import (
     HandsRouteSelection,
-    build_action_response_model,
 )
 from jarvis.hands.provider_adapters import (
     GeminiStructuredOutputClient,
@@ -337,7 +336,9 @@ async def test_diagnostic_end_to_end_with_fake_provider(tmp_path, monkeypatch):
     recommendation file - and no API key in any output."""
 
     monkeypatch.setenv("GOOGLE_API_KEY", "AIza" + "K" * 35)
-    plan_model = build_action_response_model(("open_app", "close_app"))
+    from jarvis.hands.contracts import HandsPlannerEnvelope
+
+    plan_model = HandsPlannerEnvelope
     route_req = {
         "system_prompt": "R",
         "input_payload": {"g": 1},
@@ -345,7 +346,12 @@ async def test_diagnostic_end_to_end_with_fake_provider(tmp_path, monkeypatch):
     }
     plan_req = {
         "system_prompt": "P",
-        "input_payload": {"g": 2},
+        "input_payload": {
+            "candidate_operations": [
+                {"operation": "open_app"},
+                {"operation": "close_app"},
+            ]
+        },
         "response_model": plan_model,
     }
 
@@ -388,15 +394,14 @@ async def test_diagnostic_end_to_end_with_fake_provider(tmp_path, monkeypatch):
             if system_prompt == "R":
                 parsed = HandsRouteSelection(group_indices=[2])
             else:
-                parsed = plan_model.model_validate(
+                parsed = HandsPlannerEnvelope.model_validate(
                     {
-                        "actions": [
-                            {
-                                "operation": "open_app",
-                                "parameters": {"app": "Calculator"},
-                                "evidence": "Open Calculator",
-                            }
-                        ]
+                        "decision": "action",
+                        "operation": "open_app",
+                        "parameters_json": '{"app": "Calculator"}',
+                        "evidence": "Open Calculator",
+                        "clarification_question": None,
+                        "goal_requirements_json": None,
                     }
                 )
             return types.SimpleNamespace(parsed=parsed, usage={"input_tokens": 10})

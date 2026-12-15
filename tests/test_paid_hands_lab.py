@@ -354,11 +354,20 @@ def test_http_200_without_usage_is_charged_the_full_bound():
 
 
 def test_plan_call_records_usage_before_semantic_validation():
-    from jarvis.hands.contracts import PlannerResponseError
-    from jarvis.hands.planner import build_action_response_model
+    from jarvis.hands.contracts import HandsPlannerEnvelope, PlannerResponseError
 
-    model = build_action_response_model(("open_app",))
-    parsed = model.model_validate({"actions": [], "goal_complete": False})
+    model = HandsPlannerEnvelope
+    # Served and billed, but contradictory: an action decision with no operation.
+    parsed = model.model_validate(
+        {
+            "decision": "action",
+            "operation": None,
+            "parameters_json": None,
+            "evidence": None,
+            "clarification_question": None,
+            "goal_requirements_json": None,
+        }
+    )
 
     class Adapter:
         plan_thinking_level = None
@@ -371,7 +380,11 @@ def test_plan_call_records_usage_before_semantic_validation():
     probe = diag.Probe(
         "plan", "plan", "gemini-3.1-flash-lite", "interactions", "minimal", "pooled"
     )
-    request = {"system_prompt": "P", "input_payload": {}, "response_model": model}
+    request = {
+        "system_prompt": "P",
+        "input_payload": {"candidate_operations": [{"operation": "open_app"}]},
+        "response_model": model,
+    }
     asyncio.run(
         diag.run_probe(
             probe, diag.plan_call(Adapter(), request, "minimal"), deadline_s=5
