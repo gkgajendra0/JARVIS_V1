@@ -1,0 +1,69 @@
+name: HCU isolated Windows build
+on:
+  push:
+    branches: [lab/hcu-windows-build-20261215]
+    paths: ['.github/workflows/hcu-windows-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Fetch pinned Microsoft source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = '3dce91a97018837ea4bf5522924e6851ec2cb4a0'
+          git init upstream
+          git -C upstream remote add origin https://github.com/microsoft/Hybrid-Computer-Use.git
+          git -C upstream fetch --depth 1 origin $commit
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream fetch failed' }
+          git -C upstream checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0 -or (git -C upstream rev-parse HEAD).Trim() -ne $commit) { throw 'Source pin mismatch' }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: upstream/computer-use/go.mod
+          cache: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11.9'
+      - name: Build official Windows package
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./computer-use/native/windows/build.ps1 -OutputDirectory "$env:GITHUB_WORKSPACE/bundle/bin"
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+      - name: Official non-input smoke tests
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "$env:GITHUB_WORKSPACE/bundle/bin/computer-use.exe"
+          python scripts/smoke-mcp.py $exe
+          if ($LASTEXITCODE -ne 0) { throw 'MCP smoke failed' }
+          python scripts/smoke-sdk.py $exe
+          if ($LASTEXITCODE -ne 0) { throw 'SDK smoke failed' }
+      - name: Package matching Python SDK and provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force bundle/sdk/python,bundle/scripts | Out-Null
+          Copy-Item upstream/sdk/python/hcu_sdk bundle/sdk/python/ -Recurse
+          Copy-Item upstream/scripts/smoke-mcp.py,upstream/scripts/smoke-sdk.py bundle/scripts/
+          $root = (Resolve-Path bundle).Path
+          $hashes = @(Get-ChildItem bundle -File -Recurse | ForEach-Object {
+            [ordered]@{ path = [IO.Path]::GetRelativePath($root, $_.FullName); sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+          })
+          [ordered]@{ source = 'https://github.com/microsoft/Hybrid-Computer-Use'; commit = '3dce91a97018837ea4bf5522924e6851ec2cb4a0'; run_id = $env:GITHUB_RUN_ID; python = (python --version); go = (go version); files = $hashes } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 bundle/build-manifest.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hcu-windows-x64-3dce91a
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 7
