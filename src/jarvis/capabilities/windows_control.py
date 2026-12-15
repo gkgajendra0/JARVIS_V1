@@ -440,6 +440,8 @@ class WindowsStructuredControlExecutor:
             else None
         )
         mutating = any(step["action"] in _MUTATING_STRUCTURED_ACTIONS for step in plan)
+        if scope is not None and mutating and not allow_existing_app:
+            raise ValueError("interactive focus requires existing-app authorization")
         reads_private_state = scope is not None or any(
             step["action"] in _READ_STRUCTURED_ACTIONS for step in plan
         )

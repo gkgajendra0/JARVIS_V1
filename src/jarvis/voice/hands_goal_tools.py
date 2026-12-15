@@ -1283,7 +1283,9 @@ class HandsGoalAgentTools:
             if not is_current() or not result.get("ok"):
                 self._interactive_desktop.clear()
             elif result.get("completion_mode") != "interactive_ui":
-                self._interactive_desktop.remember_open(generation, turn.text, action_log)
+                self._interactive_desktop.remember_open(
+                    generation, turn.text, action_log
+                )
         self._remember_outcome(generation, result)
         return result
 
@@ -1464,7 +1466,13 @@ class HandsGoalAgentTools:
                     direct = direct_proposal(actions_json)
                 except ValueError as exc:
                     return self._clarification(str(exc), str(exc), turn)
-                if direct is not None and not operation_hint:
+                if direct is not None:
+                    if operation_hint:
+                        return self._clarification(
+                            "Please give one direct UI instruction.",
+                            "conflicting direct UI operation hints",
+                            turn,
+                        )
                     try:
                         direct_result = await execute_interactive_ui(
                             orchestrator,
@@ -1479,6 +1487,10 @@ class HandsGoalAgentTools:
                         direct_result = self._superseded_result(str(exc), ledger)
                     except CapabilityOutcomeUnknown as exc:
                         direct_result = self._outcome_unknown_result(exc)
+                    if not is_current():
+                        direct_result = _superseded_execution(
+                            direct_result, governed_ledger
+                        )
                     direct_result["canonical_user_turn_id"] = turn.turn_id
                     self._log_goal_latency("interactive_ui", total_started, claim_ms)
                     return direct_result

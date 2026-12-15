@@ -43,6 +43,7 @@ _DIRECT_MODES = frozenset(
         "canonical_context",
         "live_proposal",
         "live_proposal_context",
+        "interactive_ui",
     }
 )
 
@@ -96,9 +97,22 @@ def _verified_visible_action(result: dict[str, object]) -> bool:
     record, observation = records[0], observations[0]
     operation = record.get("operation")
     data = record.get("data")
+    direct_focus = (
+        result.get("completion_mode") == "interactive_ui"
+        and operation == "execute_windows_plan"
+        and isinstance(data, dict)
+        and isinstance(data.get("interactive_ui"), dict)
+        and data["interactive_ui"].get("action") == "focus"
+    )
     return (
         isinstance(operation, str)
-        and operation in _VISIBLE_OPERATIONS
+        and (
+            direct_focus
+            or (
+                result.get("completion_mode") != "interactive_ui"
+                and operation in _VISIBLE_OPERATIONS
+            )
+        )
         and record.get("ok") is True
         and record.get("status") == "succeeded"
         and isinstance(data, dict)

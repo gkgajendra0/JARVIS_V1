@@ -5,10 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from jarvis.capabilities.models import CapabilityResult, CapabilityStatus
+from jarvis.hands.app_catalog import InstalledApp
+from jarvis.hands.entities import AppEntityResolver, EntityResolutionError
 from jarvis.voice.interactive_ui import (
     INTERACTIVE_UI_ENV,
     InteractiveDesktopContext,
     direct_proposal,
+    execute_interactive_ui,
 )
 
 
@@ -47,3 +51,115 @@ def test_context_requires_verified_open_and_expires():
     result.data["verification_passed"] = False
     context.remember_open(2, "Open Example", [("open_app", {}, result)])
     assert context.current(3) is None
+
+
+class Catalog:
+    def __init__(self):
+        self.apps = (
+            InstalledApp("Example", "example-id"),
+            InstalledApp("Other App", "other-id"),
+        )
+
+    def entries(self):
+        return self.apps
+
+    def resolve(self, query):
+        return next(app for app in self.apps if app.display_name == query)
+
+
+def test_verified_context_rejects_changed_identity_and_other_app():
+    resolver = AppEntityResolver(Catalog())
+    kwargs = {"app_id": "example-id", "source_text": "Open Example"}
+    result = resolver.resolve_verified_context(
+        "Example", latest_user_text="Find Search", **kwargs
+    )
+    assert result.app_id == "example-id"
+    with pytest.raises(EntityResolutionError, match="conflicts"):
+        resolver.resolve_verified_context(
+            "Example", latest_user_text="Inspect Other App", **kwargs
+        )
+    with pytest.raises(EntityResolutionError, match="identity changed"):
+        resolver.resolve_verified_context(
+            "Example",
+            app_id="wrong-id",
+            source_text="Open Example",
+            latest_user_text="Inspect it",
+        )
+
+
+@pytest.mark.asyncio
+async def test_direct_followups_use_verified_context_without_planner():
+    context = InteractiveDesktopContext()
+    opened = SimpleNamespace(
+        ok=True,
+        data={
+            "app": {"display_name": "Example", "app_id": "example-id"},
+            "verification_passed": True,
+        },
+    )
+    context.remember_open(1, "Open Example", [("open_app", {}, opened)])
+    window = {"hwnd": 123, "pid": 456}
+    control = {"selector": "edit-1", "type": "Edit", "name": "Search"}
+    calls = []
+
+    def execute_operation(**kwargs):
+        calls.append(kwargs)
+        params = kwargs["parameters"]
+        action = params["plan"][0]["action"]
+        return CapabilityResult(
+            status=CapabilityStatus.SUCCEEDED,
+            capability_key="windows:desktop.control",
+            operation="execute_windows_plan",
+            data={
+                "app": "Example",
+                "interactive_ui": {
+                    "action": action,
+                    "window": window,
+                    "controls": [control],
+                },
+                "verification_passed": True,
+            },
+        )
+
+    orchestrator = SimpleNamespace(
+        _app_resolver=AppEntityResolver(Catalog()),
+        _runtime=SimpleNamespace(execute_operation=execute_operation),
+        _result_payload=lambda result: {
+            "ok": result.ok,
+            "operation": result.operation,
+            "status": result.status.value,
+            "data": result.data,
+        },
+    )
+    first = await execute_interactive_ui(
+        orchestrator,
+        context,
+        session_id="test",
+        generation=2,
+        transcript="Find Search",
+        proposal={
+            "parameters": {"action": "search", "query": "Search"},
+            "reference": "previous_target",
+        },
+        is_current=lambda: True,
+    )
+    assert first["ok"] is True
+    assert first["interactive_ui"]["controls"] == [control]
+    second = await execute_interactive_ui(
+        orchestrator,
+        context,
+        session_id="test",
+        generation=3,
+        transcript="Focus Search",
+        proposal={
+            "parameters": {"action": "focus", "selector": "edit-1"},
+            "reference": "previous_target",
+        },
+        is_current=lambda: True,
+    )
+    assert second["ok"] is True
+    assert calls[1]["parameters"]["interactive_scope"] == {
+        "window": window,
+        "control": control,
+    }
+    assert len(calls) == 2

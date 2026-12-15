@@ -120,3 +120,18 @@ def test_blocking_and_unknown_providers_still_reply(monkeypatch):
         is compact
     )
     assert interactive_tool_result(object(), _success(), compact) is compact
+
+
+@pytest.mark.parametrize("action", ["inspect", "search", "get_value", "focus"])
+def test_only_verified_direct_focus_can_be_silent(monkeypatch, action):
+    monkeypatch.setenv(SILENT_INTERACTIVE_ENV, "1")
+    result = _success("execute_windows_plan")
+    result["completion_mode"] = "interactive_ui"
+    result["results"][0]["data"]["interactive_ui"] = {"action": action}
+    compact = {"ok": True}
+    reply = interactive_tool_result(_context(), result, compact)
+    if action == "focus":
+        assert isinstance(reply, ToolResult)
+        assert reply.reply_required is False
+    else:
+        assert reply is compact

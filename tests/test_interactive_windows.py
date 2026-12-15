@@ -61,10 +61,16 @@ class FakeUI:
 
 def test_scoped_search_uses_local_tree_and_returns_real_selector():
     ui = FakeUI()
-    result = execute_scoped_ui(ui, "Example", {"action": "search", "query": "Search"}, {})
+    result = execute_scoped_ui(
+        ui, "Example", {"action": "search", "query": "Search"}, {}
+    )
     assert result["verification_passed"] is True
     assert result["interactive_ui"]["controls"] == [CONTROL]
-    assert ui.calls == [("windows", "Example"), ("inspect", 123), ("windows", "Example")]
+    assert ui.calls == [
+        ("windows", "Example"),
+        ("inspect", 123),
+        ("windows", "Example"),
+    ]
 
 
 def test_scoped_focus_requires_matching_fresh_control_and_readback():
@@ -124,9 +130,7 @@ def test_selectors_are_exact_and_not_ancestor_hints():
         "selector": "A" * 130 + " B",
         "invokableAncestor": {**NODE, "selector": "hint"},
     }
-    result = scoped_controls(
-        {"windows": [{"hwnd": 123, "elements": [node]}]}, WINDOW
-    )
+    result = scoped_controls({"windows": [{"hwnd": 123, "elements": [node]}]}, WINDOW)
     assert [item["selector"] for item in result] == ["A" * 130 + " B"]
 
 

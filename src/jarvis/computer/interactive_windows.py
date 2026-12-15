@@ -39,7 +39,11 @@ def _control_identity(value: Any) -> dict[str, str]:
         for item in value.values()
     ):
         raise ValueError("invalid interactive control identity")
-    if not value["selector"] or not value["type"]:
+    if (
+        not value["selector"]
+        or value["selector"] != value["selector"].strip()
+        or not value["type"]
+    ):
         raise ValueError("missing interactive selector or control type")
     return dict(value)
 
@@ -82,7 +86,9 @@ def current_window(ui: WinAppCliBackend, app: str) -> dict[str, int]:
         raise StructuredWindowsError("interactive UI requires exactly one app window")
     record = records[0]
     if not isinstance(record, dict) or record.get("isForeground") is not True:
-        raise StructuredWindowsError("the intended application is not in the foreground")
+        raise StructuredWindowsError(
+            "the intended application is not in the foreground"
+        )
     try:
         return _window_identity(
             {"hwnd": record.get("hwnd"), "pid": record.get("processId")}
@@ -132,7 +138,9 @@ def scoped_controls(
         node = pending.pop()
         walked += 1
         if walked > MAX_WALK_NODES or not isinstance(node, dict):
-            raise StructuredWindowsError("interactive UI observation exceeds safe bounds")
+            raise StructuredWindowsError(
+                "interactive UI observation exceeds safe bounds"
+            )
         selector = node.get("selector")
         if isinstance(selector, str):
             seen[selector] += 1
@@ -147,9 +155,9 @@ def scoped_controls(
         if not isinstance(children, list):
             raise StructuredWindowsError("invalid interactive UI element tree")
         pending.extend(reversed(children))
-    return [
-        control for control in candidates if seen[control["selector"]] == 1
-    ][:MAX_CONTROLS]
+    return [control for control in candidates if seen[control["selector"]] == 1][
+        :MAX_CONTROLS
+    ]
 
 
 def execute_scoped_ui(
@@ -191,7 +199,9 @@ def execute_scoped_ui(
             if not isinstance(value, str):
                 raise StructuredWindowsError("interactive UI readback is unavailable")
             if len(value) > 4000:
-                raise StructuredWindowsError("interactive UI value exceeds readback limit")
+                raise StructuredWindowsError(
+                    "interactive UI value exceeds readback limit"
+                )
         else:
             _checked_payload(ui.focus(app, target["selector"], window_handle=hwnd))
             focused = _checked_payload(ui.get_focused(app, window_handle=hwnd))

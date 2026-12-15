@@ -218,9 +218,7 @@ class WinAppCliBackend:
         )
 
     @classmethod
-    def _window_target_args(
-        cls, app: str, window_handle: int | None
-    ) -> list[str]:
+    def _window_target_args(cls, app: str, window_handle: int | None) -> list[str]:
         if window_handle is None:
             return ["-a", cls._validate_target(app)]
         if type(window_handle) is not int or not 0 < window_handle < 2**64:

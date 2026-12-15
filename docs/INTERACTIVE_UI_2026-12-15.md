@@ -38,7 +38,11 @@ admission and postcondition design, including secure controls, exact literal
 data, draft/recipient verification, and appropriately scoped authority.
 An exact selector/handle is not a permanent object identity and a bounded
 inspection is not a complete desktop view. The candidate does not qualify
-arbitrary UI mutation. It does not suppress spoken focus results yet.
+arbitrary UI mutation. Verified direct focus uses the existing optional silent
+success mechanism; inspection, search, readback and failed focus remain spoken.
+The Live model chooses the semantic action; structural and material checks do
+not independently prove all possible natural-language intents. Direct content
+mutation is therefore deliberately excluded.
 
 No changes to secondary planner deadlines, paid budget policy, wake/audio,
 Windows Hello, autonomous execution, or the reviewed silent-success allowlist.
