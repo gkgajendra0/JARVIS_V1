@@ -24,6 +24,7 @@ from jarvis.capabilities.models import (
     CapabilityStatus,
 )
 from jarvis.computer.executor import MssPyAutoGuiExecutor
+from jarvis.computer.interactive_windows import execute_scoped_ui, normalize_scope
 from jarvis.computer.providers import build_computer_use_provider
 from jarvis.computer.service import ComputerUseService
 from jarvis.computer.structured_windows import (
@@ -433,8 +434,13 @@ class WindowsStructuredControlExecutor:
             )
         _validate_plan_against_task(plan, task)
         allow_existing_app = _bool(request.parameters.get("allow_existing_app"))
+        scope = (
+            normalize_scope(request.parameters["interactive_scope"], plan)
+            if "interactive_scope" in request.parameters
+            else None
+        )
         mutating = any(step["action"] in _MUTATING_STRUCTURED_ACTIONS for step in plan)
-        reads_private_state = any(
+        reads_private_state = scope is not None or any(
             step["action"] in _READ_STRUCTURED_ACTIONS for step in plan
         )
         if not mutating and not reads_private_state:
@@ -450,12 +456,14 @@ class WindowsStructuredControlExecutor:
                 "app": app,
                 "strategy": "structured_winapp",
                 "step_actions": [step["action"] for step in plan],
+                **({"interactive_scope": scope} if scope is not None else {}),
             },
             parameters={
                 "app": app,
                 "task": task,
                 "plan": [dict(step) for step in plan],
                 "allow_existing_app": allow_existing_app,
+                **({"interactive_scope": scope} if scope is not None else {}),
             },
             material_summary=f"Control {app} to perform: {task}",
             attributes=ActionAttributes(
@@ -468,6 +476,7 @@ class WindowsStructuredControlExecutor:
                 "task": task,
                 "plan": plan,
                 "allow_existing_app": allow_existing_app,
+                **({"interactive_scope": scope} if scope is not None else {}),
             },
         )
 
@@ -488,6 +497,27 @@ class WindowsStructuredControlExecutor:
                 data={},
                 reason=str(exc),
                 elapsed_ms=(time.monotonic() - started) * 1000,
+            )
+
+        if "interactive_scope" in payload:
+            try:
+                data = execute_scoped_ui(ui, app, plan[0], payload["interactive_scope"])
+            except (StructuredWindowsError, ValueError) as exc:
+                return CapabilityResult(
+                    status=CapabilityStatus.FAILED,
+                    capability_key=self.capability_key,
+                    operation=prepared.request.operation,
+                    data={"effect": "unknown", "verification_passed": False},
+                    reason=str(exc),
+                    elapsed_ms=(time.monotonic() - started) * 1000,
+                )
+            return CapabilityResult(
+                status=CapabilityStatus.SUCCEEDED,
+                capability_key=self.capability_key,
+                operation=prepared.request.operation,
+                data=data,
+                elapsed_ms=(time.monotonic() - started) * 1000,
+                provenance=("Microsoft winapp window-scoped UI Automation",),
             )
 
         launched_here = False

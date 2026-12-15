@@ -217,6 +217,16 @@ class WinAppCliBackend:
             f"winapp could not attach to {app!r} within {timeout_seconds:.1f}s: {detail}"
         )
 
+    @classmethod
+    def _window_target_args(
+        cls, app: str, window_handle: int | None
+    ) -> list[str]:
+        if window_handle is None:
+            return ["-a", cls._validate_target(app)]
+        if type(window_handle) is not int or not 0 < window_handle < 2**64:
+            raise ValueError("invalid scoped window handle")
+        return ["-w", str(window_handle)]
+
     def inspect(
         self,
         app: str,
@@ -224,14 +234,15 @@ class WinAppCliBackend:
         selector: str | None = None,
         depth: int = 6,
         interactive: bool = False,
+        window_handle: int | None = None,
     ) -> StructuredCommandResult:
-        target = self._validate_target(app)
+        target = self._window_target_args(app, window_handle)
         if not 1 <= int(depth) <= 10:
             raise ValueError("inspect depth must be between 1 and 10")
         args = ["ui", "inspect"]
         if selector is not None:
             args.append(self._validate_selector(selector))
-        args.extend(["-a", target, "--depth", str(int(depth))])
+        args.extend([*target, "--depth", str(int(depth))])
         if interactive:
             args.append("--interactive")
         args.append("--json")
@@ -270,22 +281,35 @@ class WinAppCliBackend:
             check=False,
         )
 
-    def get_value(self, app: str, selector: str) -> StructuredCommandResult:
-        target = self._validate_target(app)
+    def get_value(
+        self, app: str, selector: str, *, window_handle: int | None = None
+    ) -> StructuredCommandResult:
+        target = self._window_target_args(app, window_handle)
         element = self._validate_selector(selector)
         return self._run(
-            ["ui", "get-value", element, "-a", target, "--json"],
+            ["ui", "get-value", element, *target, "--json"],
             operation="get_value",
             timeout=5.0,
             expect_json=True,
         )
 
-    def focus(self, app: str, selector: str) -> StructuredCommandResult:
-        target = self._validate_target(app)
+    def focus(
+        self, app: str, selector: str, *, window_handle: int | None = None
+    ) -> StructuredCommandResult:
+        target = self._window_target_args(app, window_handle)
         element = self._validate_selector(selector)
         return self._run(
-            ["ui", "focus", element, "-a", target, "--json"],
+            ["ui", "focus", element, *target, "--json"],
             operation="focus",
+            timeout=5.0,
+            expect_json=True,
+        )
+
+    def get_focused(self, app: str, *, window_handle: int) -> StructuredCommandResult:
+        target = self._window_target_args(app, window_handle)
+        return self._run(
+            ["ui", "get-focused", *target, "--json"],
+            operation="get_focused",
             timeout=5.0,
             expect_json=True,
         )

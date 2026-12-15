@@ -64,6 +64,12 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareCapabilityRuntime,
     LeaseAwareHandsPlanner,
 )
+from jarvis.voice.interactive_ui import (
+    InteractiveDesktopContext,
+    direct_proposal,
+    enabled as interactive_ui_enabled,
+    execute_interactive_ui,
+)
 from jarvis.voice.request_binding import (
     VoiceInvocation,
     bind_invocation,
@@ -308,6 +314,7 @@ def _compact_voice_result(result: dict[str, object]) -> dict[str, object]:
         "unsatisfied_parts",
         "unverified_parts",
         "unaddressed_targets",
+        "interactive_ui",
     ):
         if key in result and result[key] is not None:
             compact[key] = result[key]
@@ -462,6 +469,7 @@ class HandsGoalAgentTools:
         self._app_outcomes: deque[_AppOutcome] = deque(maxlen=16)
         # Verified follow-up context for this conversation (any capability).
         self._context = ExecutionContext()
+        self._interactive_desktop = InteractiveDesktopContext()
         self._unavailable_activity_epoch: int | None = None
         self._execution_lock = asyncio.Lock()
 
@@ -1271,6 +1279,11 @@ class HandsGoalAgentTools:
             generation, None if self._orchestrator is not None else ledger
         )
         self._record_context(generation, turn.text, action_log)
+        if interactive_ui_enabled():
+            if not is_current() or not result.get("ok"):
+                self._interactive_desktop.clear()
+            elif result.get("completion_mode") != "interactive_ui":
+                self._interactive_desktop.remember_open(generation, turn.text, action_log)
         self._remember_outcome(generation, result)
         return result
 
@@ -1445,6 +1458,30 @@ class HandsGoalAgentTools:
                         "canonical_user_turn_id": turn.turn_id,
                         "completion_mode": "canonical_clarification",
                     }
+
+            if command is None and isinstance(orchestrator, VoiceHandsOrchestrator):
+                try:
+                    direct = direct_proposal(actions_json)
+                except ValueError as exc:
+                    return self._clarification(str(exc), str(exc), turn)
+                if direct is not None and not operation_hint:
+                    try:
+                        direct_result = await execute_interactive_ui(
+                            orchestrator,
+                            self._interactive_desktop,
+                            session_id=self._conversation.session_id,
+                            generation=generation,
+                            transcript=turn.text,
+                            proposal=direct,
+                            is_current=is_current,
+                        )
+                    except HandsGoalSuperseded as exc:
+                        direct_result = self._superseded_result(str(exc), ledger)
+                    except CapabilityOutcomeUnknown as exc:
+                        direct_result = self._outcome_unknown_result(exc)
+                    direct_result["canonical_user_turn_id"] = turn.turn_id
+                    self._log_goal_latency("interactive_ui", total_started, claim_ms)
+                    return direct_result
 
             if (
                 command is None

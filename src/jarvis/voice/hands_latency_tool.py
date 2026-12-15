@@ -129,7 +129,9 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         satisfy the whole USER request. Never use an empty operation hint and never split
         one multi-step USER goal into repeated calls.
 
-        Fast mode does NOT bypass safety. JARVIS independently re-validates the typed
+        When the opt-in interactive UI instructions are present, their single-action
+        actions_json marker is the only exception to the app-content planner rule.
+        Otherwise never use that marker.\n\n        Fast mode does NOT bypass safety. JARVIS independently re-validates the typed
         contract, canonical USER transcript, entity resolution, grounding, Authority,
         one-time permit and execution postcondition. If a fast hint is not grounded, it
         falls back before execution to the full planner. Once any local action starts,
