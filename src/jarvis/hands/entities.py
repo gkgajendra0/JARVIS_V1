@@ -190,7 +190,9 @@ class AppEntityResolver:
                 latest_user_text,
                 re.IGNORECASE,
             ):
-                raise EntityResolutionError("interactive application reference conflicts")
+                raise EntityResolutionError(
+                    "interactive application reference conflicts"
+                )
         return self._resolved(app, source_text)
 
     def resolve(

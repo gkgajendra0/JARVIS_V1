@@ -241,7 +241,9 @@ async def execute_interactive_ui(
             normalized = await run_atomic_worker(
                 orchestrator._normalize_action,
                 PlannedAction(
-                    _OPERATION, {"app": app, "plan": [{"action": "inspect"}]}, transcript
+                    _OPERATION,
+                    {"app": app, "plan": [{"action": "inspect"}]},
+                    transcript
                 ),
                 GroundingContext(transcript, ()),
             )
