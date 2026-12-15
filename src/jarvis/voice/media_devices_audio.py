@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +35,17 @@ from jarvis.voice.audio import (
 LOGGER = logging.getLogger(__name__)
 
 _PLAYBACK_SETTLE_SECONDS = 0.05
+# LiveKit's OutputPlayer appends mixer frames to an unbounded bytearray that the
+# PortAudio callback drains in real time. On the acceptance PC it held 1.37-1.86 s
+# of PCM throughout the session (it grows after event-loop stalls and with clock
+# drift), so every reply started late and every interruption kept playing that
+# already-rendered audio after clear_buffer. Bound it to a small cushion. The floor
+# is three 100 ms callback blocks, so the callback can never observe a shorter
+# buffer than the length it just read (each bytearray operation is atomic under
+# the GIL and only the front is removed).
+_PLAYER_BACKLOG_FLOOR_SECONDS = 0.3
+_PLAYER_BYTES_PER_SECOND = 48_000 * 2
+_PLAYER_BACKLOG_ENV = "JARVIS_PLAYER_BACKLOG_BOUND"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +116,14 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._segments: list[_PlaybackSegment] = []
         self._last_completed_quality: PlaybackQualitySnapshot | None = None
         self._closed = False
+        self._capture_lock = asyncio.Lock()
+        self._bound_backlog = os.environ.get(_PLAYER_BACKLOG_ENV, "1") != "0"
+        # Monotonic time after which no earlier speech can still be in the player.
+        self._player_tail_clear_at = 0.0
+
+    @property
+    def playback_generation(self) -> int:
+        return self._generation
 
     @property
     def started_segment_sequence(self) -> int:
@@ -175,6 +196,40 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_player_stream_active_seen = True
         return buffered_bytes, active, stopped
 
+    def _bound_player_backlog(self, *, silence: bool, reason: str) -> None:
+        """Trim already-rendered PCM queued in the OutputPlayer (see constant)."""
+
+        if not self._bound_backlog:
+            return
+        buffer = getattr(self._player, "_buffer", None)
+        if not isinstance(buffer, bytearray):
+            return
+        floor = int(_PLAYER_BACKLOG_FLOOR_SECONDS * _PLAYER_BYTES_PER_SECOND) & ~1
+        before = len(buffer)
+        excess = (before - floor) & ~1
+        if excess > 0:
+            del buffer[:excess]
+        silenced = 0
+        if silence:
+            silenced = len(buffer)
+            buffer[:silenced] = bytes(silenced)
+        if excess > 0 or silenced:
+            LOGGER.info(
+                "Playback diagnostic | event=player_backlog_bounded reason=%s "
+                "before=%.3fs after=%.3fs silenced=%.3fs",
+                reason,
+                before / _PLAYER_BYTES_PER_SECOND,
+                len(buffer) / _PLAYER_BYTES_PER_SECOND,
+                silenced / _PLAYER_BYTES_PER_SECOND,
+            )
+
+    def _player_backlog_seconds(self) -> float:
+        buffer = getattr(self._player, "_buffer", None)
+        try:
+            return len(buffer) / _PLAYER_BYTES_PER_SECOND if buffer is not None else 0.0
+        except TypeError:
+            return 0.0
+
     def _reset_current_diagnostics(self) -> None:
         self._current_peak_abs = 0
         self._current_sum_squares = 0.0
@@ -217,16 +272,58 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         assert self._resampler is not None
         return self._resampler.push(frame)
 
-    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+    async def capture_frame(
+        self,
+        frame: rtc.AudioFrame,
+        *,
+        lease_current: Callable[[], bool] | None = None,
+    ) -> None:
+        generation = self._generation
+        async with self._capture_lock:
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
+            if generation != self._generation:
+                return
+            await self._capture_current_frame(frame, generation, lease_current)
+
+    async def _capture_current_frame(
+        self,
+        frame: rtc.AudioFrame,
+        generation: int,
+        lease_current: Callable[[], bool] | None = None,
+    ) -> None:
         if self._closed:
             return
         source = self._source
         if source is None:
             raise RuntimeError("MediaDevices audio output is not started")
-        await super().capture_frame(frame)
-        for canonical in self._frames_at_canonical_rate(frame):
+        try:
+            canonical_frames = self._frames_at_canonical_rate(frame)
+        except Exception:
+            # A segment already open in this generation would otherwise never
+            # settle, leaving the SDK waiting for its playout indefinitely.
+            if self._current_segment_sequence != 0 and generation == self._generation:
+                try:
+                    self.clear_buffer()
+                except Exception:
+                    LOGGER.exception("Failed to clear audio after resampling failure")
+            raise
+        for canonical in canonical_frames:
+            if lease_current is not None and not lease_current():
+                raise asyncio.CancelledError
+            if self._closed or generation != self._generation:
+                return
+            await super().capture_frame(canonical)
             playback_started_at: float | None = None
-            if self._current_samples == 0:
+            if (
+                self._current_segment_sequence == 0
+                and not self._segments
+                and time.monotonic() >= self._player_tail_clear_at
+            ):
+                # Idle: everything still in the player is silence padding, so a
+                # new reply need not wait behind it.
+                self._bound_player_backlog(silence=False, reason="segment_start")
+            if self._current_segment_sequence == 0:
                 self._current_started_at_wall = time.time()
                 self._current_started_at_monotonic = time.monotonic()
                 self._current_segment_sequence = self._next_segment_sequence
@@ -239,7 +336,30 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             self._current_sum_squares += sum_squares
             self._current_energy_samples += sample_count
 
-            await source.capture_frame(canonical)
+            try:
+                if lease_current is not None and not lease_current():
+                    raise asyncio.CancelledError
+                await source.capture_frame(canonical)
+                if lease_current is not None and not lease_current():
+                    raise asyncio.CancelledError
+            except (Exception, asyncio.CancelledError):
+                # Native submission may have partially queued PCM. Settle the SDK
+                # segment once and invalidate its tail, unless interruption already
+                # settled this generation. Preserve the original failure.
+                if generation == self._generation:
+                    try:
+                        self.clear_buffer()
+                    except Exception:
+                        LOGGER.exception("Failed to clear audio after capture failure")
+                raise
+            if generation != self._generation:
+                # New captures cannot enter while this submission owns the lock.
+                # Clear the stale source tail without clearing newer audio.
+                if not self._closed:
+                    source.clear_queue()
+                return
+            if self._closed:
+                return
             self._current_samples += canonical.samples_per_channel
             player_buffered, player_active, player_stopped = (
                 self._observe_player_state()
@@ -318,9 +438,23 @@ class MediaDevicesAudioOutput(io.AudioOutput):
     def _finish_segment(self, segment: _PlaybackSegment) -> None:
         if segment.completed or segment.generation != self._generation or self._closed:
             return
+        if self._segments and self._segments[0] is not segment:
+            # Timer scheduling may wake a newer segment first. SDK completion
+            # counters carry no segment ID, so settle only the FIFO head.
+            if self._loop is not None and not self._loop.is_closed():
+                self._loop.call_later(
+                    _PLAYBACK_SETTLE_SECONDS, self._finish_segment, segment
+                )
+            return
         segment.completed = True
         if segment in self._segments:
             self._segments.remove(segment)
+        self._player_tail_clear_at = max(
+            self._player_tail_clear_at,
+            time.monotonic()
+            + self._player_backlog_seconds()
+            + _PLAYBACK_SETTLE_SECONDS,
+        )
         playback_position = segment.samples / DEVICE_SAMPLE_RATE
         self._last_completed_quality = PlaybackQualitySnapshot(
             sequence=segment.sequence,
@@ -375,10 +509,8 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             player_active,
             player_stopped,
         )
-        if source is not None:
-            source.clear_queue()
-
-        had_current = self._current_samples > 0
+        # A first source submission can be in flight with zero accepted samples.
+        had_current = self._current_segment_sequence != 0
         current_sequence = self._current_segment_sequence
         current_samples = self._current_samples
         current_peak_abs = self._current_peak_abs
@@ -393,6 +525,8 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             current_position = min(duration, elapsed)
 
         self._generation += 1
+        self._resampler = None
+        self._resampler_input_rate = None
         self._segments.clear()
         self._current_samples = 0
         self._current_started_at_wall = 0.0
@@ -400,26 +534,6 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._current_segment_sequence = 0
         self._reset_current_diagnostics()
 
-        if had_current:
-            super().flush()
-            self._last_completed_quality = PlaybackQualitySnapshot(
-                sequence=current_sequence,
-                duration_seconds=current_position,
-                peak_abs=current_peak_abs,
-                rms_dbfs=current_rms_dbfs,
-                interrupted=True,
-            )
-            LOGGER.info(
-                "Playback diagnostic | segment=%s event=finished position=%.3fs "
-                "interrupted=True reason=clear_buffer queued_after=%.3fs",
-                current_sequence,
-                current_position,
-                self._source_queued_duration(source),
-            )
-            self.on_playback_finished(
-                playback_position=current_position,
-                interrupted=True,
-            )
         for segment in pending:
             segment.completed = True
             duration = segment.samples / DEVICE_SAMPLE_RATE
@@ -443,6 +557,32 @@ class MediaDevicesAudioOutput(io.AudioOutput):
                 playback_position=playback_position,
                 interrupted=True,
             )
+        if had_current:
+            super().flush()
+            self._last_completed_quality = PlaybackQualitySnapshot(
+                sequence=current_sequence,
+                duration_seconds=current_position,
+                peak_abs=current_peak_abs,
+                rms_dbfs=current_rms_dbfs,
+                interrupted=True,
+            )
+            LOGGER.info(
+                "Playback diagnostic | segment=%s event=finished position=%.3fs "
+                "interrupted=True reason=clear_buffer queued_after=%.3fs",
+                current_sequence,
+                current_position,
+                self._source_queued_duration(source),
+            )
+            self.on_playback_finished(
+                playback_position=current_position,
+                interrupted=True,
+            )
+        if source is not None:
+            source.clear_queue()
+        # Already-rendered speech in the OutputPlayer would otherwise keep playing
+        # for the whole backlog after an interruption.
+        self._bound_player_backlog(silence=True, reason="clear_buffer")
+        self._player_tail_clear_at = time.monotonic()
 
     async def aclose(self) -> None:
         if self._closed:
@@ -463,6 +603,10 @@ class MediaDevicesAudioOutput(io.AudioOutput):
 
 class MediaDevicesConversationRuntime(LocalAudioRuntime):
     """Local wake/conversation runtime using LiveKit MediaDevices end to end."""
+
+    def __init__(self, *args, direct_output_comparison=False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._direct_output_comparison = direct_output_comparison
 
     @staticmethod
     def _require_48k_output(output_device: int | None) -> None:
@@ -526,12 +670,28 @@ class MediaDevicesConversationRuntime(LocalAudioRuntime):
             num_channels=DEVICE_CHANNELS,
             frame_size_ms=10,
         )
-        output = MediaDevicesAudioOutput(
-            self._media_devices,
-            output_device=output_device,
-        )
-        await output.start()
-        self.output = output  # type: ignore[assignment]
+        if self._direct_output_comparison:
+            from jarvis.voice.daily_driver_direct_audio import DailyDriverDirectOutput
+
+            apm = getattr(self._media_devices, "_apm", None)
+            delay = getattr(self._media_devices, "_delay_estimator", None)
+            if apm is None or delay is None:
+                raise RuntimeError(
+                    "Direct audio comparison requires shared AEC and delay state"
+                )
+            direct = DailyDriverDirectOutput(
+                output_device=output_device, apm=apm, delay_estimator=delay
+            )
+            direct.start()
+            self.output = direct
+            LOGGER.warning("Opt-in daily-driver direct audio comparison active")
+        else:
+            output = MediaDevicesAudioOutput(
+                self._media_devices,
+                output_device=output_device,
+            )
+            await output.start()
+            self.output = output  # type: ignore[assignment]
 
         self.detector.enable()
         self._router_task = asyncio.create_task(

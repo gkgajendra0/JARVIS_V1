@@ -11,9 +11,28 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from jarvis.machine_config import default_machine_config_path
+
+
+def resolve_winapp_executable() -> str | None:
+    """Find the existing portable CLI without modifying PATH or installing it."""
+    discovered = shutil.which("winapp")
+    if discovered:
+        return discovered
+    managed = default_machine_config_path().parent / "tools" / "winapp" / "winapp.exe"
+    return str(managed.resolve()) if managed.is_file() else None
+
 
 class StructuredWindowsError(RuntimeError):
-    """Raised when the structured Windows automation backend cannot complete."""
+    """Raised when the structured Windows automation backend cannot complete.
+
+    ``code`` is winapp's own error code (e.g. ``element_not_found``) when the CLI
+    reported one; it decides whether a failed step can have had any effect.
+    """
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +51,20 @@ class StructuredCommandResult:
             "payload": self.payload,
             "stdout": self.stdout,
         }
+
+
+def _winapp_error_code(text: str) -> str | None:
+    """winapp --json error envelope: {"error": {"code": ..., ...}}."""
+
+    if not text:
+        return None
+    try:
+        decoded = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    error = decoded.get("error") if isinstance(decoded, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) and code else None
 
 
 class WinAppCliBackend:
@@ -56,7 +89,7 @@ class WinAppCliBackend:
     ) -> None:
         if platform.system() != "Windows":
             raise StructuredWindowsError("winapp automation currently requires Windows")
-        resolved = executable or shutil.which("winapp")
+        resolved = executable or resolve_winapp_executable()
         if not resolved:
             raise StructuredWindowsError(
                 "Microsoft winapp CLI is not installed; "
@@ -119,7 +152,10 @@ class WinAppCliBackend:
 
         if check and completed.returncode != 0:
             detail = stderr or stdout or f"exit code {completed.returncode}"
-            raise StructuredWindowsError(f"winapp {operation} failed: {detail[:500]}")
+            raise StructuredWindowsError(
+                f"winapp {operation} failed: {detail[:500]}",
+                code=_winapp_error_code(stdout) or _winapp_error_code(stderr),
+            )
 
         payload.setdefault("exit_code", int(completed.returncode))
         return StructuredCommandResult(
@@ -298,6 +334,25 @@ class WinAppCliBackend:
             timeout=8.0,
             expect_json=True,
         )
+
+    def press_keys(
+        self,
+        app: str,
+        keys: str,
+        *,
+        target_selector: str | None = None,
+    ) -> StructuredCommandResult:
+        """Named keys / modifier chords (winapp key syntax, never --verbatim)."""
+
+        from jarvis.hands.keys import canonical_keys
+
+        target = self._validate_target(app)
+        chords = canonical_keys(keys)  # closed vocabulary; blocked chords refused
+        args = ["ui", "send-keys", chords, "--via", "send-input"]
+        if target_selector is not None:
+            args.extend(["--target", self._validate_selector(target_selector)])
+        args.extend(["-a", target, "--json"])
+        return self._run(args, operation="press_keys", timeout=8.0, expect_json=True)
 
     def set_value(
         self,
