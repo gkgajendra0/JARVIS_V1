@@ -244,9 +244,11 @@ class StructuredOutputModelAdapter:
                         "Routed provider client cleanup unavailable"
                     )
 
-    def _client_for(
-        self, target: ModelTarget, *, max_output_tokens: int | None = None
-    ) -> StructuredOutputClient:
+    def _client_key(
+        self, target: ModelTarget, max_output_tokens: int | None
+    ) -> tuple[tuple, bool, bool]:
+        """Cache key, pooled flag and default-factory flag for one target (on loop)."""
+
         if target.adapter_id != self.adapter_id:
             raise ValueError("target adapter_id does not match invocation adapter")
         if target.provider_id != self.provider_id:
@@ -276,35 +278,81 @@ class StructuredOutputModelAdapter:
                 cache_key += ("pooled", _loop_token(asyncio.get_running_loop()))
             except RuntimeError:
                 pooled = False
-        client = self._clients.get(cache_key)
-        if client is None:
-            if self._target_client_factory is not None:
-                client = self._target_client_factory(
-                    target=target, max_output_tokens=max_output_tokens
-                )
-            elif default:
-                client = self._client_factory(
-                    target.provider_id,
-                    target.model_id,
-                    credential_ref=target.credential_ref,
-                    max_output_tokens=max_output_tokens,
-                    **({"pooled_connection": True} if pooled else {}),
-                )
-            else:
-                if (
-                    target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
-                    or max_output_tokens is not None
-                ):
-                    raise PaidBudgetDenied(
-                        "Legacy client factory cannot attest Paid credential/output bounds"
-                    )
-                client = self._client_factory(target.provider_id, target.model_id)
-            self._clients[cache_key] = client
+        return cache_key, pooled, default
+
+    def _construct_client(
+        self,
+        target: ModelTarget,
+        max_output_tokens: int | None,
+        *,
+        pooled: bool,
+        default: bool,
+    ) -> StructuredOutputClient:
+        if self._target_client_factory is not None:
+            return self._target_client_factory(
+                target=target, max_output_tokens=max_output_tokens
+            )
+        if default:
+            return self._client_factory(
+                target.provider_id,
+                target.model_id,
+                credential_ref=target.credential_ref,
+                max_output_tokens=max_output_tokens,
+                **({"pooled_connection": True} if pooled else {}),
+            )
+        if (
+            target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
+            or max_output_tokens is not None
+        ):
+            raise PaidBudgetDenied(
+                "Legacy client factory cannot attest Paid credential/output bounds"
+            )
+        return self._client_factory(target.provider_id, target.model_id)
+
+    @staticmethod
+    def _checked(client: StructuredOutputClient, target: ModelTarget):
         if client.provider_name.strip().casefold() != target.provider_id:
             raise ValueError("structured client provider does not match target")
         if client.model_name.strip() != target.model_id:
             raise ValueError("structured client model does not match target")
         return client
+
+    def _client_for(
+        self, target: ModelTarget, *, max_output_tokens: int | None = None
+    ) -> StructuredOutputClient:
+        cache_key, pooled, default = self._client_key(target, max_output_tokens)
+        client = self._clients.get(cache_key)
+        if client is None:
+            client = self._construct_client(
+                target, max_output_tokens, pooled=pooled, default=default
+            )
+            self._clients[cache_key] = client
+        return self._checked(client, target)
+
+    async def client_for_off_loop(
+        self, target: ModelTarget, *, max_output_tokens: int | None = None
+    ) -> StructuredOutputClient:
+        """The same cached client as ``_client_for``, constructed in a worker thread.
+
+        Construction builds several TLS contexts (certificate loading) and the
+        SDK client: 60-130 ms here and 433 ms on the Windows CI runner even
+        after the SDK prewarm. The wake-time warm-up must not spend that on the
+        voice event loop. The cache key (including the pooled loop token) is
+        still computed on the loop, so the result is the identical cache entry.
+        """
+
+        cache_key, pooled, default = self._client_key(target, max_output_tokens)
+        client = self._clients.get(cache_key)
+        if client is None:
+            built = await asyncio.to_thread(
+                self._construct_client,
+                target,
+                max_output_tokens,
+                pooled=pooled,
+                default=default,
+            )
+            client = self._clients.setdefault(cache_key, built)
+        return self._checked(client, target)
 
     async def invoke_structured(
         self,

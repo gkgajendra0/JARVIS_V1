@@ -891,8 +891,14 @@ class RoutedStructuredOutputClient:
             for target in self._gemini_targets():
                 try:
                     adapter = self.router.adapter_registry.require(target.adapter_id)
-                    client = adapter._client_for(
-                        target, max_output_tokens=self.max_output_tokens
+                    # Built off the voice event loop (TLS contexts, SDK client).
+                    off_loop = getattr(adapter, "client_for_off_loop", None)
+                    client = (
+                        await off_loop(target, max_output_tokens=self.max_output_tokens)
+                        if callable(off_loop)
+                        else adapter._client_for(
+                            target, max_output_tokens=self.max_output_tokens
+                        )
                     )
                     warm = getattr(client, "warm_connection", None)
                     if callable(warm):

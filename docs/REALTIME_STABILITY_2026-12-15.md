@@ -131,8 +131,18 @@ time. So the pump can never drain faster than the microphone produces:
   runs off-loop before any audio starts. It imports through the approved
   adapter (`provider_adapters.prewarm_planner_sdk`). No key, client or network
   is involved.
-* **Test:** a fresh-process measurement asserts that cold is more than 3×
-  warmed and that warmed is under 400 ms.
+* **Remaining cost (measured).** Windows CI measured 1,179 ms cold against
+  433 ms warmed. The remaining time is per-client TLS context setup (four
+  `ssl.create_default_context` / `load_verify_locations` calls) plus SDK client
+  construction, which cannot be prewarmed.
+* **Second correction:** the wake-time warm-up now builds the routed clients
+  with `StructuredOutputModelAdapter.client_for_off_loop`. That is the
+  identical cache entry, with the key (including the pooled loop token)
+  computed on the loop and construction done in a worker thread.
+* **Tests:**
+  * a fresh-process measurement that the import cost is removed;
+  * a watchdog-verified test that a 400 ms construction no longer stalls the
+    loop and fills the same cache entry the planner uses.
 
 ### D3. A model-initiated Gemini generation cancelled the user's current request
 
