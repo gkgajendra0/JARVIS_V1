@@ -243,7 +243,7 @@ async def execute_interactive_ui(
                 PlannedAction(
                     _OPERATION,
                     {"app": app, "plan": [{"action": "inspect"}]},
-                    transcript
+                    transcript,
                 ),
                 GroundingContext(transcript, ()),
             )
