@@ -46,6 +46,33 @@ class FakeUI:
             windows=[{"hwnd": self.window["hwnd"], "elements": self.nodes}]
         )
 
+    def search(self, app, query, *, max_results, window_handle):
+        """winapp v0.7.1 SearchAsync: a slug or exact AutomationId first, else a
+        case-insensitive Name/AutomationId substring; exit 1 when nothing matched."""
+        self.calls.append(("search", query, window_handle))
+        flat, pending = [], list(self.nodes)
+        while pending:
+            node = pending.pop(0)
+            flat.append(node)
+            pending.extend(node.get("children") or [])
+        exact = [n for n in flat if query in (n.get("selector"), n.get("automationId"))]
+        found = exact or [
+            n
+            for n in flat
+            if query.casefold() in (n.get("name") or "").casefold()
+            or query.casefold() in (n.get("automationId") or "").casefold()
+        ]
+        more = len(found) > max_results
+        found = [{k: v for k, v in n.items() if k != "children"} for n in found]
+        payload = {"matchCount": len(found[:max_results]), "hasMore": more}
+        return SimpleNamespace(
+            payload={
+                **payload,
+                "matches": found[:max_results],
+                "exit_code": 0 if found else 1,
+            }
+        )
+
     def get_value(self, app, selector, **kwargs):
         self.calls.append(("read", selector, kwargs["window_handle"]))
         return self.result(text="Exact text")
@@ -59,16 +86,17 @@ class FakeUI:
         return self.result(hasFocus=True, element=self.focused)
 
 
-def test_scoped_search_uses_local_tree_and_returns_real_selector():
+def test_scoped_search_is_winapps_window_scoped_search_and_returns_real_selector():
     ui = FakeUI()
     result = execute_scoped_ui(
         ui, "Example", {"action": "search", "query": "Search"}, {}
     )
     assert result["verification_passed"] is True
     assert result["interactive_ui"]["controls"] == [CONTROL]
+    # No full-tree inspect: winapp searches the whole window tree itself.
     assert ui.calls == [
         ("windows", "Example"),
-        ("inspect", 123),
+        ("search", "Search", 123),
         ("windows", "Example"),
     ]
 

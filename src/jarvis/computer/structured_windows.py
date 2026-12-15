@@ -135,7 +135,8 @@ class WinAppCliBackend:
         stderr = (completed.stderr or "").strip()
         if len(stdout) > self.MAX_STDOUT_CHARACTERS:
             raise StructuredWindowsError(
-                f"winapp {operation} exceeded bounded output limit"
+                f"winapp {operation} exceeded bounded output limit",
+                code="output_limit",
             )
         payload: dict[str, Any] = {}
         if stdout and expect_json:
@@ -257,8 +258,9 @@ class WinAppCliBackend:
         query: str,
         *,
         max_results: int = 10,
+        window_handle: int | None = None,
     ) -> StructuredCommandResult:
-        target = self._validate_target(app)
+        target = self._window_target_args(app, window_handle)
         value = self._validate_query(query)
         if not 1 <= int(max_results) <= 25:
             raise ValueError("search max_results must be between 1 and 25")
@@ -267,8 +269,7 @@ class WinAppCliBackend:
                 "ui",
                 "search",
                 value,
-                "-a",
-                target,
+                *target,
                 "--max",
                 str(int(max_results)),
                 "--json",

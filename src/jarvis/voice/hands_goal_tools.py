@@ -67,8 +67,10 @@ from jarvis.voice.hands_transaction import (
 from jarvis.voice.interactive_ui import (
     InteractiveDesktopContext,
     direct_proposal,
-    enabled as interactive_ui_enabled,
     execute_interactive_ui,
+)
+from jarvis.voice.interactive_ui import (
+    enabled as interactive_ui_enabled,
 )
 from jarvis.voice.request_binding import (
     VoiceInvocation,
@@ -1280,7 +1282,13 @@ class HandsGoalAgentTools:
         )
         self._record_context(generation, turn.text, action_log)
         if interactive_ui_enabled():
-            if not is_current() or not result.get("ok"):
+            # A refusal that ran nothing leaves the verified desktop unchanged;
+            # every later action revalidates window, process and selector anyway.
+            ran_nothing = result.get("execution_outcome") in {
+                "not_started",
+                "no_effect",
+            }
+            if not is_current() or (not result.get("ok") and not ran_nothing):
                 self._interactive_desktop.clear()
             elif result.get("completion_mode") != "interactive_ui":
                 self._interactive_desktop.remember_open(

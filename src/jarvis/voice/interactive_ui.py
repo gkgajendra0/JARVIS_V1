@@ -291,6 +291,23 @@ async def execute_interactive_ui(
             or _named(control["selector"], transcript)
         ):
             return _failure("Please explicitly name the control to use.")
+        # Same visible name on several observed controls: the owner, not the
+        # provider, must say which one (by its control type or exact selector).
+        namesakes = [
+            item
+            for item in previous.controls
+            if control.get("name")
+            and item.get("name", "").casefold() == control["name"].casefold()
+        ]
+        if len(namesakes) > 1 and not _named(control["selector"], transcript):
+            same_type = [
+                item for item in namesakes if item.get("type") == control["type"]
+            ]
+            if len(same_type) > 1 or not _named(control["type"], transcript):
+                return _failure(
+                    f"{len(namesakes)} observed controls are named "
+                    f"{control['name']!r}; please say which one."
+                )
         if action == "focus" and admission.question:
             return _failure("Please give an explicit instruction to focus the control.")
         step["selector"] = selector
@@ -331,6 +348,9 @@ async def execute_interactive_ui(
             "action": evidence["action"],
             "controls": evidence["controls"][:12],
             "bounded": True,
+            # More matched than are listed: never read a short list as "absent".
+            "truncated": bool(evidence.get("truncated"))
+            or len(evidence["controls"]) > 12,
             **({"value": evidence["value"]} if "value" in evidence else {}),
         }
         payload["observations"] = [
@@ -344,6 +364,9 @@ async def execute_interactive_ui(
     if result.status in {CapabilityStatus.DENIED, CapabilityStatus.INVALID}:
         payload["status"] = result.status.value
         payload["execution_outcome"] = "not_started"
+    elif not ok and result.data.get("effect") == "none":
+        # Refused or failed before anything on screen could change.
+        payload["execution_outcome"] = "no_effect"
     elif not ok and result.data.get("effect") == "unknown" and action == "focus":
         payload["status"] = "outcome_unknown"
         payload["execution_outcome"] = "unknown"

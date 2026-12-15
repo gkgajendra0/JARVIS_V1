@@ -24,7 +24,11 @@ from jarvis.capabilities.models import (
     CapabilityStatus,
 )
 from jarvis.computer.executor import MssPyAutoGuiExecutor
-from jarvis.computer.interactive_windows import execute_scoped_ui, normalize_scope
+from jarvis.computer.interactive_windows import (
+    InteractiveNoEffect,
+    execute_scoped_ui,
+    normalize_scope,
+)
 from jarvis.computer.providers import build_computer_use_provider
 from jarvis.computer.service import ComputerUseService
 from jarvis.computer.structured_windows import (
@@ -505,11 +509,17 @@ class WindowsStructuredControlExecutor:
             try:
                 data = execute_scoped_ui(ui, app, plan[0], payload["interactive_scope"])
             except (StructuredWindowsError, ValueError) as exc:
+                # Only a failure after `ui focus` ran can have changed anything.
+                effect = (
+                    "none"
+                    if isinstance(exc, (InteractiveNoEffect, ValueError))
+                    else "unknown"
+                )
                 return CapabilityResult(
                     status=CapabilityStatus.FAILED,
                     capability_key=self.capability_key,
                     operation=prepared.request.operation,
-                    data={"effect": "unknown", "verification_passed": False},
+                    data={"effect": effect, "verification_passed": False},
                     reason=str(exc),
                     elapsed_ms=(time.monotonic() - started) * 1000,
                 )
