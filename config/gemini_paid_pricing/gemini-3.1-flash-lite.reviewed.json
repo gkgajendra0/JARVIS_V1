@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "prices": [
+    {
+      "schema_version": 1,
+      "profile": {
+        "profile_id": "gemini-3.1-flash-lite-standard-20261213",
+        "version": 1,
+        "effective_from_epoch": 1797120000.0,
+        "effective_to_epoch": 1804896000.0,
+        "input_usd_per_million_tokens": 0.25,
+        "output_usd_per_million_tokens": 1.5
+      },
+      "model_id": "gemini-3.1-flash-lite",
+      "service_key": "structured",
+      "source": "ai.google.dev/gemini-api/docs/pricing Standard paid tier, text, output incl. thinking (checked 2026-12-13)",
+      "inr_per_usd": "97.00",
+      "fx_source": "FBIL USD/INR reference 93.0431 (2026-12-04) rounded up above the 2026 record 96.97",
+      "fx_version": "fbil-20261204-ceil97",
+      "fx_effective_from_epoch": 1797120000.0,
+      "fx_effective_to_epoch": 1804896000.0,
+      "margin_bps": 1000
+    }
+  ]
+}

@@ -320,8 +320,22 @@ def build_default_work_targets(
 
 
 class RoutingUnavailableError(RuntimeError):
+    # Planner-facing classification: nothing was sent; every target is excluded
+    # (cooldown, blocked credential, missing price).
+    failure_kind = "unavailable"
+
     def __init__(self, snapshot: EligibilitySnapshot) -> None:
-        super().__init__("no eligible model target is available")
+        reasons = sorted(
+            {
+                str(getattr(reason, "value", reason))
+                for exclusion in getattr(snapshot, "exclusions", ())
+                for reason in getattr(exclusion, "reason_codes", ())
+            }
+        )
+        super().__init__(
+            "no eligible model target is available"
+            + (f" ({', '.join(reasons)})" if reasons else "")
+        )
         self.snapshot = snapshot
 
 

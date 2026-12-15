@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -16,6 +17,7 @@ from jarvis.capabilities.authority_bridge import (
     CapabilityAuthorityBroker,
     CapabilityAuthorizationError,
 )
+from jarvis.capabilities.browser_chrome_tab import ChromeTabExecutor
 from jarvis.capabilities.browser_playwright import BrowserPlanExecutor
 from jarvis.capabilities.development_git import (
     DevelopmentGitError,
@@ -32,6 +34,7 @@ from jarvis.capabilities.local_writes import (
 )
 from jarvis.capabilities.models import (
     CapabilityCatalog,
+    CapabilityOutcomeUnknown,
     CapabilityRequest,
     CapabilityResult,
     CapabilityStatus,
@@ -56,8 +59,12 @@ from jarvis.capabilities.windows_sources import WinAppCliSchemaSource, WindowsOd
 from jarvis.hands.models import ExecutionSubstrate
 from jarvis.hands.registry import HandsCapabilityRegistry
 from jarvis.machine_config import configured_text, load_machine_settings
+from jarvis.performance import stages as perf_timing
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class AuthorityBroker(Protocol):
@@ -122,6 +129,48 @@ class CapabilityRuntime:
         if any(not callable(callback) for callback in self._close_callbacks):
             raise TypeError("close_callbacks must contain callable values")
         self._catalog: CapabilityCatalog | None = None
+
+    def side_effect_profile(
+        self, *, session_id: str, operation: str, parameters: dict
+    ) -> ActionAttributes | None:
+        """The executor's own side-effect attributes for a prospective request.
+
+        Uses ``prepare`` (validation only; no authority, permit or execution), so
+        scheduling decisions come from the governed executor, never from a model's
+        claim that an action is safe to run concurrently. ``None`` = unknown.
+        """
+
+        capability_key = self.capability_for_operation(operation)
+        executor = self._executors.get(capability_key) if capability_key else None
+        if executor is None or operation not in executor.operations:
+            return None
+        try:
+            prepared = executor.prepare(
+                CapabilityRequest(
+                    session_id=session_id,
+                    capability_key=capability_key,
+                    operation=operation,
+                    parameters=parameters,
+                )
+            )
+        except (ValueError, TypeError):
+            return None
+        return prepared.attributes
+
+    def prewarm_authority(self) -> None:
+        """Prepare the canonical broker's infrastructure without authorizing."""
+
+        prewarm = getattr(self._authority, "prewarm", None)
+        if not callable(prewarm):
+            return
+        timer = perf_timing.StageTimer("prewarm", component="authority")
+        outcome = "error"
+        try:
+            with perf_timing.bound(timer):
+                prewarm()
+            outcome = "ready"
+        finally:
+            timer.emit(outcome)
 
     def authorize_personal_context(
         self,
@@ -372,6 +421,7 @@ class CapabilityRuntime:
         operation: str,
         parameters: dict,
         origin: ActionOrigin = ActionOrigin.DIRECT_USER,
+        execution_current: Callable[[], bool] | None = None,
     ) -> CapabilityResult:
         capability_key = self.capability_for_operation(operation)
         if capability_key is None:
@@ -391,11 +441,48 @@ class CapabilityRuntime:
                 operation=operation,
                 parameters=parameters,
                 origin=origin,
-            )
+            ),
+            **({"execution_current": execution_current} if execution_current else {}),
         )
 
-    def execute(self, request: CapabilityRequest) -> CapabilityResult:
+    def execute(
+        self,
+        request: CapabilityRequest,
+        *,
+        execution_current: Callable[[], bool] | None = None,
+    ) -> CapabilityResult:
+        timer = perf_timing.StageTimer(
+            "capability",
+            operation=request.operation,
+            origin=getattr(request.origin, "value", request.origin),
+        )
+        outcome = "error"
+        try:
+            with perf_timing.bound(timer):
+                result = self._execute(request, execution_current=execution_current)
+            outcome = result.status.value
+            if result.status is CapabilityStatus.DENIED and "superseded" in str(
+                result.reason
+            ):
+                outcome = "cancelled"
+            return result
+        except CapabilityOutcomeUnknown:
+            outcome = "outcome_unknown"
+            raise
+        finally:
+            timer.emit(outcome)
+
+    def _execute(
+        self,
+        request: CapabilityRequest,
+        *,
+        execution_current: Callable[[], bool] | None = None,
+    ) -> CapabilityResult:
         started = time.monotonic()
+        if execution_current is not None and not execution_current():
+            return self._failure(
+                request, CapabilityStatus.DENIED, started, "voice request superseded"
+            )
         descriptor = self.catalog.by_key(request.capability_key)
         if descriptor is None:
             return self._failure(
@@ -437,7 +524,8 @@ class CapabilityRuntime:
                 "operation is not registered for this capability",
             )
         try:
-            prepared = executor.prepare(request)
+            with perf_timing.stage("prepare"):
+                prepared = executor.prepare(request)
         except (ValueError, TypeError) as exc:
             return self._failure(
                 request,
@@ -445,9 +533,15 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
+        if execution_current is not None and not execution_current():
+            return self._failure(
+                request, CapabilityStatus.DENIED, started, "voice request superseded"
+            )
         try:
-            authorized = self._authority.authorize(prepared)
-            self._authority.consume(authorized)
+            with perf_timing.stage("authorize"):
+                authorized = self._authority.authorize(prepared)
+            with perf_timing.stage("consume_permit"):
+                self._authority.consume(authorized)
         except CapabilityAuthorizationError as exc:
             return self._failure(
                 request,
@@ -455,7 +549,49 @@ class CapabilityRuntime:
                 started,
                 str(exc),
             )
-        result = executor.execute(prepared)
+        # Owner verification can block. Recheck voice identity after consuming
+        # the one-use permit and audit a denied result rather than starting a
+        # stale mutation. Once the executor begins it owns atomic completion.
+        if execution_current is not None and not execution_current():
+            result = CapabilityResult(
+                status=CapabilityStatus.DENIED,
+                capability_key=request.capability_key,
+                operation=request.operation,
+                data={},
+                reason="voice request superseded before executor dispatch",
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
+        else:
+            try:
+                with perf_timing.stage("execute_and_verify"):
+                    result = executor.execute(prepared)
+            except Exception as exc:
+                # The permit is consumed and the executor was invoked, so the
+                # side effect may already have happened. Settle it as unknown
+                # (never "failed"), audit that, and fail stop: the typed error
+                # ends the goal, so nothing plans a retry of the action.
+                unknown = CapabilityResult(
+                    status=CapabilityStatus.OUTCOME_UNKNOWN,
+                    capability_key=request.capability_key,
+                    operation=request.operation,
+                    data={},
+                    reason=(
+                        f"capability executor raised {type(exc).__name__} after "
+                        "invocation; the action outcome is unknown"
+                    ),
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                )
+                try:
+                    self._authority.audit_result(
+                        session_id=request.session_id,
+                        authorized=authorized,
+                        result=unknown,
+                    )
+                except AuditError:
+                    LOGGER.exception("Could not audit an unknown capability outcome")
+                self._record_result(unknown)
+                raise CapabilityOutcomeUnknown(unknown) from exc
+        audit_started = time.perf_counter()
         try:
             self._authority.audit_result(
                 session_id=request.session_id,
@@ -463,6 +599,7 @@ class CapabilityRuntime:
                 result=result,
             )
         except AuditError:
+            perf_timing.record("audit_result", perf_timing.elapsed_ms(audit_started))
             return self._record_result(
                 CapabilityResult(
                     status=CapabilityStatus.FAILED,
@@ -473,6 +610,7 @@ class CapabilityRuntime:
                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                 )
             )
+        perf_timing.record("audit_result", perf_timing.elapsed_ms(audit_started))
         return self._record_result(result)
 
     def _record_result(self, result: CapabilityResult) -> CapabilityResult:
@@ -547,6 +685,8 @@ def build_default_capability_runtime(
     catalog_projection: CapabilityCatalogProjection | None = None,
     close_callbacks: tuple[Callable[[], None], ...] = (),
     routing_runtime=None,
+    hands_provider_retries: bool = True,
+    hands_pooled_connection: bool = False,
 ) -> CapabilityRuntime:
     project = LocalProjectReadExecutor()
     system = SystemReadExecutor()
@@ -596,6 +736,7 @@ def build_default_capability_runtime(
             )
         )
     executors.append(BrowserPlanExecutor(write_roots=write_roots))
+    executors.append(ChromeTabExecutor())
 
     try:
         executors.append(DevelopmentGitExecutor())
@@ -622,6 +763,8 @@ def build_default_capability_runtime(
                 if routing_runtime is not None
                 else {}
             ),
+            **({} if hands_provider_retries else {"provider_retries": False}),
+            **({"pooled_connection": True} if hands_pooled_connection else {}),
         )
     return CapabilityRuntime(
         executors=executor_tuple,

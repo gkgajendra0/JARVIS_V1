@@ -18,11 +18,13 @@ from types import SimpleNamespace
 
 import pytest
 import test_project_voice as project_voice_tests
+from livekit.agents.llm import ChatMessage
+from livekit.agents.voice.speech_handle import SpeechHandle
 from test_project_voice import Wake, settle
 from test_project_voice_fast_path import FastWake, nepal
 
 from jarvis.config import JarvisConfig
-from jarvis.conversation import ConversationRole, ConversationTurn
+from jarvis.conversation import ConversationRole, ConversationSession
 from jarvis.voice import silent_audio_recovery as recovery_module
 from jarvis.voice.media_devices_audio import PlaybackQualitySnapshot
 from jarvis.voice.silent_audio_recovery import SilentRealtimeAudioRecovery
@@ -33,11 +35,18 @@ REPLY = "Understood, I've noted that."
 
 
 class Output:
-    """The physical output: counts playback segments that started."""
+    """The physical output: counts playback segments that started.
+
+    Exposes the renderer contract recovery relies on: a playback generation
+    that a clear advances, and exact started/completed segment evidence.
+    """
 
     def __init__(self):
         self.started_segment_sequence = 0
         self.last_completed_quality = None
+        self.playback_generation = 0
+        self.frames = 0
+        self.clears = 0
 
     def play(self, *, rms=-20.0, peak=12000):
         self.started_segment_sequence += 1
@@ -49,14 +58,31 @@ class Output:
             interrupted=False,
         )
 
+    async def capture_frame(self, frame, *, lease_current=None):
+        if lease_current is not None and not lease_current():
+            raise asyncio.CancelledError
+        self.frames += 1
+
+    def flush(self):
+        pass
+
+    def clear_buffer(self):
+        self.clears += 1
+        self.playback_generation += 1
+
 
 class Speech:
-    def __init__(self, output, *, fail=False):
+    def __init__(self, output, *, fail=False, fail_after_audio=False):
         self.output, self.fail, self.spoken = output, fail, []
+        self.fail_after_audio = fail_after_audio
 
     async def speak(self, output, text):
         if self.fail:
             raise RuntimeError("tts unavailable")
+        await output.capture_frame(object())
+        if self.fail_after_audio:
+            raise RuntimeError("tts stream broke after audio")
+        output.flush()
         self.spoken.append(text)
         self.output.play()
 
@@ -64,22 +90,53 @@ class Speech:
         pass
 
 
-def recovery(output, speech, **policy):
+def active_conversation():
+    conversation = ConversationSession()
+    conversation.start()
+    return conversation
+
+
+def recovery(output, speech, conversation=None, **policy):
     r = SilentRealtimeAudioRecovery(
-        JarvisConfig(), output_getter=lambda: output, speech_factory=lambda _: speech
+        JarvisConfig(),
+        conversation=conversation or active_conversation(),
+        output_getter=lambda: output,
+        speech_factory=lambda _: speech,
     )
     if policy:
         r.bind_unplayed_turn_policy(**policy)
     return r
 
 
-def assistant(text=REPLY, *, interrupted=False):
-    return ConversationTurn(ConversationRole.ASSISTANT, text, interrupted=interrupted)
+def request(r, text="Remember that my car is a Suzuki Jimny."):
+    """An owner request and the bound realtime response answering it."""
+    conversation = r._conversation
+    conversation.begin_user_activity()
+    conversation.accept_turn(ConversationRole.USER, text)
+    return respond(r)
+
+
+def respond(r):
+    handle = SpeechHandle.create()
+    r._conversation.bind_response_request(handle.id)
+    r.observe_speech(SimpleNamespace(source="generate_reply", speech_handle=handle))
+    return handle
+
+
+def assistant(r, handle, text=REPLY, *, interrupted=False):
+    message = ChatMessage(role="assistant", content=[text])
+    handle._item_added([message])
+    return r._conversation.accept_turn(
+        ConversationRole.ASSISTANT,
+        text,
+        interrupted=interrupted,
+        external_item_id=message.id,
+    )
 
 
 async def finish(r):
     while r._tasks:
-        await asyncio.gather(*tuple(r._tasks))
+        await asyncio.gather(*tuple(r._tasks), return_exceptions=True)
 
 
 @pytest.fixture(autouse=True)
@@ -97,13 +154,15 @@ async def test_text_only_reply_is_replayed_once_when_the_gate_allows():
     speech = Speech(output)
     replayed = []
     r = recovery(output, speech, allow=lambda t: True, replayed=replayed.append)
-    turn = assistant()
+    handle = request(r)
+    turn = assistant(r, handle)
     r.observe_turn(turn)
+    r.observe_turn(turn)  # a duplicate commit schedules nothing more
     await finish(r)
     assert speech.spoken == [REPLY] and replayed == [turn]
-    # The replay's own segment is not mistaken for the next turn's audio.
-    nxt = assistant("Anything else?")
-    r.observe_turn(nxt)
+    # The replay's own segment is not mistaken for the next response's audio.
+    nxt = respond(r)
+    r.observe_turn(assistant(r, nxt, "Anything else?"))
     await finish(r)
     assert speech.spoken == [REPLY, "Anything else?"]
 
@@ -113,7 +172,8 @@ async def test_a_reply_the_gate_withheld_is_never_replayed():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: False, replayed=pytest.fail)
-    r.observe_turn(assistant())
+    handle = request(r)
+    r.observe_turn(assistant(r, handle))
     await finish(r)
     assert speech.spoken == []
 
@@ -123,8 +183,9 @@ async def test_a_played_reply_is_not_replayed():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: True, replayed=pytest.fail)
+    handle = request(r)
     output.play()  # Gemini's audio played normally
-    r.observe_turn(assistant())
+    r.observe_turn(assistant(r, handle))
     await finish(r)
     assert speech.spoken == []
 
@@ -134,25 +195,60 @@ async def test_an_interrupted_reply_is_not_replayed():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: True, replayed=pytest.fail)
-    r.observe_turn(assistant(interrupted=True))
+    handle = request(r)
+    r.observe_turn(assistant(r, handle, interrupted=True))
     await finish(r)
     assert speech.spoken == []
 
 
 @pytest.mark.asyncio
-async def test_failed_tts_uses_the_single_fallback():
+async def test_a_reply_to_a_superseded_request_is_not_replayed():
     output = Output()
-    spoken = []
+    speech = Speech(output)
+    r = recovery(output, speech, allow=lambda t: True, replayed=pytest.fail)
+    handle = request(r)
+    r._conversation.begin_user_activity()  # the owner speaks again
+    r._conversation.accept_turn(ConversationRole.USER, "Actually, never mind.")
+    r.observe_turn(assistant(r, handle))
+    await finish(r)
+    assert speech.spoken == []
+
+
+@pytest.mark.asyncio
+async def test_failed_tts_has_no_realtime_fallback():
+    """The former realtime re-request fallback ran without this response's
+    lease; recovery failure is now silent and leaves nothing unsettled."""
+    output = Output()
     r = recovery(
         output,
         Speech(output, fail=True),
         allow=lambda t: True,
-        replayed=lambda t: None,
-        fallback=spoken.append,
+        replayed=pytest.fail,
     )
-    r.observe_turn(assistant())
+    handle = request(r)
+    r.observe_turn(assistant(r, handle))
     await finish(r)
-    assert spoken == [REPLY]
+    assert output.frames == 0 and output.clears == 0  # nothing reached the speaker
+    assert r._active_replay is None
+
+
+@pytest.mark.asyncio
+async def test_tts_failure_after_audio_settles_the_replay_segment():
+    output = Output()
+    r = recovery(
+        output,
+        Speech(output, fail_after_audio=True),
+        allow=lambda t: True,
+        replayed=pytest.fail,
+    )
+    handle = request(r)
+    r.observe_turn(assistant(r, handle))
+    await finish(r)
+    assert output.frames == 1
+    assert output.clears == 1  # the partial replay was settled exactly once
+    assert r._active_replay is None
+    r.invalidate()  # a later invalidation does not clear again
+    assert output.clears == 1
 
 
 @pytest.mark.asyncio
@@ -162,11 +258,13 @@ async def test_without_project_memory_recovery_is_unchanged():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech)
-    r.observe_turn(assistant())
+    handle = request(r)
+    r.observe_turn(assistant(r, handle))
     await finish(r)
     assert speech.spoken == []
+    handle = respond(r)
     output.play(rms=-70.0, peak=50)  # near-silent PCM: the existing recovery
-    r.observe_turn(assistant("Yes?"))
+    r.observe_turn(assistant(r, handle, "Yes?"))
     await finish(r)
     assert speech.spoken == ["Yes?"]
 
@@ -193,9 +291,9 @@ async def test_tool_follow_up_without_audio_is_replayed_and_saved_once(lab):
     r = recovery(
         output,
         speech,
+        wake.conversation,
         allow=wake.turns.allow_unplayed_reply,
         replayed=wake.turns.observe_replayed,
-        fallback=wake.turns.speak_text,
     )
     said = "Remember that my car is a Suzuki Jimny."
     wake.speech()
@@ -203,8 +301,11 @@ async def test_tool_follow_up_without_audio_is_replayed_and_saved_once(lab):
     wake.transcript(said)  # finalised at the remember_memory call
     remember_ran(wake)
     await settle(voice)
-    # Gemini's follow-up is committed as transcript; no frame reached the gate.
-    turn = wake.reply(REPLY)
+    # Gemini's tool follow-up response, bound to the same request, is
+    # committed as transcript; no frame reached the gate.
+    handle = respond(r)
+    turn = assistant(r, handle)
+    wake.turns.observe_turn(turn)
     r.observe_turn(turn)
     await finish(r)
     await settle(voice)

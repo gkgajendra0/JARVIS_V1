@@ -247,9 +247,16 @@ def gemini_fallback_status(runtime) -> dict:
         "pricing_error": runtime.pricing_error
         if valid or not runtime.prices
         else "reviewed_pricing_expired",
-        "live_paid_available": not runtime.config.budget_enforced
-        or GeminiLiveBudget.available,
-        "live_paid_reason": GeminiLiveBudget.reason
+        "paid_scope": runtime.config.paid_scope,
+        "paid_hands_model": runtime.config.paid_hands_model,
+        "free_attempt_timeout_seconds": runtime.config.free_attempt_timeout_seconds,
+        "daily_cap_inr_minor": runtime.config.daily_cap_inr_minor,
+        "monthly_cap_inr_minor": runtime.config.monthly_cap_inr_minor,
+        "live_paid_available": runtime.config.paid_scope == "all"
+        and (not runtime.config.budget_enforced or GeminiLiveBudget.available),
+        "live_paid_reason": "paid_scope_hands_only"
+        if runtime.config.paid_scope != "all"
+        else GeminiLiveBudget.reason
         if runtime.config.budget_enforced
         else "automatic_fallback_without_local_spending_gate",
         "target_health": health,
