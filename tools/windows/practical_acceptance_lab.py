@@ -34,7 +34,8 @@ from jarvis.voice.project_voice_lab import (
     voice_lab_config,
 )
 
-LAB_TOOLS = frozenset({"use_computer", "enter_standby"})
+# operate_app exists only when JARVIS_HANDS_DESKTOP_ENGINE selects an engine.
+LAB_TOOLS = frozenset({"use_computer", "operate_app", "enter_standby"})
 
 
 def main() -> None:
@@ -70,6 +71,9 @@ def main() -> None:
     # Stage B: physical Hands from exact text (production entry point, no audio).
     parser.add_argument("--hands-text-acceptance", type=Path, default=None)
     parser.add_argument("--hands-text-cases", default="")
+    # HCU desktop engine: model-free physical stage, or the voice log report.
+    parser.add_argument("--hcu-hands-acceptance", type=Path, default=None)
+    parser.add_argument("--hcu-voice-report", action="store_true")
     args = parser.parse_args()
 
     verify_source(args.source, args.commit)
@@ -155,6 +159,21 @@ def main() -> None:
             raise SystemExit(planner_diagnostic.main(paid_args))
         if config.gemini_fallback.enabled:
             raise SystemExit("Paid Gemini fallback must be disabled for this lab.")
+        if args.hcu_hands_acceptance is not None:
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import hcu_hands_acceptance
+
+            log_path = profile.parent / f"acceptance-{args.run_label}.jsonl"
+            configure_logging(config.log_level, jsonl_path=log_path)
+            raise SystemExit(
+                hcu_hands_acceptance.main(
+                    ["--out-dir", str(args.hcu_hands_acceptance)]
+                    + (["--voice-report"] if args.hcu_voice_report else []),
+                    config=config,
+                )
+            )
         paid_lab = None
         if (
             args.paid_hands

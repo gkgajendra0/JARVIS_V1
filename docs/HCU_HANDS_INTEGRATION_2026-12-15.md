@@ -1,0 +1,221 @@
+# JARVIS Hands — HCU desktop engine integration (15 Dec 2026)
+
+Candidate branch `claude/hcu-hands-integration-20261215`, based on
+`07898526` (the last physically tested interactive candidate). Disabled by
+default: nothing changes unless `JARVIS_HANDS_DESKTOP_ENGINE=hcu`.
+
+## 1. Historical audit and research gaps
+
+| Period | Decision | What was not done |
+|---|---|---|
+| Sep 2026 (`docs/research/*` at `3b9ab611`) | Native Windows operations, winapp CLI, Playwright, visual Computer Use | No comparison with FlaUI, pywinauto, Windows-MCP, UFO or any persistent UIA engine. winapp was chosen as a CLI, not evaluated as a library. |
+| 12–14 Dec (`GENERIC_HANDS_INTELLIGENCE`, `HANDS_CORRECTNESS`, `HANDS_RELEASE_QUALIFICATION`, `PLANNER_RELIABILITY`) | Improve the secondary planner and the local executor | The execution substrate was assumed fixed. Every interactive UI action still spawned a winapp process, with no persistent element identity. |
+| 15 Dec (`SILENT_INTERACTIVE`, `INTERACTIVE_UI`) | A direct lane carried as a JSON string inside `use_computer` | Gemini Live had to hand-write JSON in a string field. Typing still needed the planner, and context was lost after unrelated failures. |
+
+The 15 Dec physical log, taken from source and log rather than from this summary:
+
+- All four secondary-planner goals hit the 8 s deadline (one HTTP 503).
+- Four direct requests were refused in about 2 ms because Live sent no app or reference.
+- A Calculator request was answered verbally.
+- `remember_open()` cleared the interactive context after a goal that had executed nothing, at `interactive_ui.py`, called from `hands_goal_tools.py`.
+
+That clearing bug is fixed in this candidate: a goal with an empty action log keeps its context.
+
+## 2. Technology comparison
+
+Execution libraries and engines are kept separate from complete agents.
+
+| Option | What it is | Windows / identity / refs | Python 3.11 integration | Licence | Verdict |
+|---|---|---|---|---|---|
+| **Microsoft Hybrid Computer Use (HCU)** <https://github.com/microsoft/Hybrid-Computer-Use> | Persistent Go core plus a native Windows provider (FlaUI UIA3 and Win32). Public `AX`/`GUI` contract, Python SDK. | Short-lived refs resolved against live canonical state before input; a replaced target fails as `stale_ref` before input. Per-request `request_id` replay protection. `input_emitted`/`completed`/`requested` on every error. Persisted ref counters across restart. AF_UNIX socket in a directory with a protected DACL. | Stdlib-only SDK, `Desktop(transport)` | MIT | **Selected** as the generic accessibility engine |
+| winapp CLI v0.7.1 / its .NET UIA library <https://github.com/microsoft/winappCli> | CLI over UIA; the library is .NET | Selector slugs; no element lifecycle or effect evidence. Measured 100–400 ms per process spawn. | Subprocess per call, or our own .NET host | MIT | Kept only for existing structured paths. Rebuilding HCU's ref and evidence model on its library would duplicate HCU. |
+| FlaUI <https://github.com/FlaUI/FlaUI> | .NET wrapper over UIA2/UIA3 | Library only: no daemon, refs or effect model | Needs a .NET host process | MIT | Reused indirectly: HCU's Windows provider is built on FlaUI UIA3 |
+| pywinauto <https://github.com/pywinauto/pywinauto> | Python UIA/Win32 automation | In-process COM. No identity registry or effect evidence. Blocking calls. | Native | BSD-3 | Rejected. Its README calls it a hobby project, and its roadmap is dated. |
+| CursorTouch Windows-MCP <https://github.com/CursorTouch/Windows-MCP> | MCP server exposing Click/Type/Snapshot/PowerShell/FileSystem tools to a model | UIA-based | Requires Python 3.14+ (JARVIS is 3.11.9) | MIT; anonymous telemetry on by default | Rejected: Python incompatibility, model-facing unrestricted tools including PowerShell, and default telemetry |
+| Cua Driver <https://github.com/trycua/cua> | Execution layer ("bring your own agent and model") for macOS, Windows and Linux | Background operation depends on app and platform | Separate driver stack | Driver MIT; some parts FSL/AGPL | Credible future alternative. Not evaluated physically, and it would add a second stack. Reassess if HCU fails acceptance. |
+| Microsoft UFO² <https://github.com/microsoft/UFO> | Complete desktop agent: HostAgent plus per-app AppAgents, ReAct loop, its own LLM configuration | UIA, Win32, WinCOM | Python 3.10/3.11 | MIT | Rejected as a component: it is a second orchestrator and planner, which the brief forbids. Its API-first plus GUI-fallback hierarchy matches what JARVIS already does. |
+| Playwright <https://playwright.dev/python/> | Browser automation | DOM-level | Native | Apache-2.0 | Unchanged: it stays the governed browser path |
+
+The figures above are published facts or source-read facts. The only measurements on the owner's machine are the 15 Dec HCU lab results (Notepad and Calculator): warm discovery 12–16 ms, targeted actions about 41–228 ms, typing plus verification 184 ms.
+
+## 3. HCU batched `stale_ref` investigation
+
+The pinned core captures an observation between batched actions, even when `observe="none"` is set (`ax_batch.go`, `ax_batch_observation.go`). After that capture, refs are re-minted against the new snapshot (`ax_ref_snapshot_assignment.go`). Any earlier ref is marked superseded in either of two cases:
+
+- it is absent from a complete canonical inventory of its window;
+- its provider continuity changed: process-instance binding, window, or semantic object (`ax_ref_provider_continuity.go`, `ax_ref_registry.go`).
+
+All of these causes surface as the same public message ("target identity was replaced"), so the owner's record cannot tell which branch fired.
+
+The cause is HCU's identity protection working as designed, not a defect. Calculator's UI changes after each click, so later refs in the same batch can be superseded after earlier steps have already run. This leaves `partial_sequence`/`mutation_unknown` behind.
+
+**Integration decision:** JARVIS sends exactly one input step per `act` request, with its own deterministic `request_id`. A `stale_ref` is then always a pre-input refusal of that one step (`input_emitted=false`). JARVIS reports `no_effect` and asks for a fresh observe, and never replays. HCU's identity protection is not disabled.
+
+The 11.7 s spent on bulk reference revalidation in the 15 Dec Calculator benchmark is not reproduced. JARVIS re-observes only after a stale or unknown result.
+
+## 4. Architecture
+
+```
+Gemini Live ──operate_app(action, step_number, app?, element?, text?, …)──┐
+                                                                          │ typed tool, no JSON strings
+DesktopSession (voice/desktop_tool.py)                                    │
+  • binds the call to the canonical USER utterance (generation, epoch)
+  • per-utterance step ledger: identical step => already_handled
+  • verified DesktopContext: window, process identity, observed refs,
+    engine instance; survives no-effect failures; cleared on window
+    close / process restart / engine restart / 10 min idle
+  • resolves the window: named app (catalogue + OS process identity) |
+    just-opened app | bound app (asks if the owner switched windows) |
+    the foreground window
+        │  one governed step, off the event loop
+        ▼
+CapabilityRuntime → Authority/OPA → permit → lease → audit
+        ▼
+DesktopInteractExecutor (capabilities/desktop_interact.py)
+  • revalidates window + engine instance (+ process on observe)
+  • live-reads the target before input: blocked commands, password
+    fields, line breaks only where no submit control was observed
+  • one engine step, deterministic request_id, honest effect/verification
+        ▼
+HcuDesktopEngine (computer/hcu_engine.py) → vendored HCU SDK → HCU daemon
+```
+
+The execution hierarchy is preserved:
+
+1. Native operations (`use_computer`: open/close apps, volume, windows).
+2. Governed programmatic tools.
+3. Playwright for the browser.
+4. HCU accessibility steps (`operate_app`).
+5. Visual Computer Use, which stays governed and opt-in.
+6. Truthful clarification.
+
+The secondary planner remains only for autonomous multi-step goals through `use_computer`. When the engine is enabled, the Live instructions route work inside applications to `operate_app`.
+
+**Application identity** (`computer/window_identity.py`). For packaged apps, the process AppUserModelID must equal the catalogue AUMID. For desktop apps, the full image path must equal the catalogue path (KNOWNFOLDERID resolved). The process creation time is recorded with the identity, so a restarted app is a new identity. Titles and process names are used only to shortlist candidate windows, never to decide. An app whose identity cannot be verified may be read but not changed.
+
+**Verification and honesty.** Results are classified as follows:
+
+- `state`: an independent readback shows the requested text or value.
+- `delivered`: input was sent and the effect was not independently read.
+- `mismatch`: input was sent and the state differs; reported as `unknown`.
+
+Engine errors report whether input was emitted:
+
+- `false` → `no_effect`;
+- `true` or unknown → `unknown`; the context drops its refs and Live is told to observe and never repeat blindly.
+
+**Generated text.** `text_origin="generated"` lets Live type text it composed at the owner's request (up to 2,000 characters, never submitted). Line breaks are allowed only into a textbox, and only when the latest complete observation of the window shows no send, post, reply, comment or submit control. HCU itself rejects line breaks into standard single-line controls before sending any text.
+
+**Not permitted through this capability:**
+
+- Enter, or Alt, Windows or Ctrl+S/P/W chords;
+- clicks on controls named send, delete, save, pay, install, sign in, settings and similar;
+- typing into password or protected fields.
+
+None of these are app-specific rules.
+
+**Silence.** A verified (`state`) final step returns `reply_required=False` when the provider supports it (`JARVIS_HANDS_SILENT_INTERACTIVE=1`). Reads and failures are always answered.
+
+## 5. Safety review of the HCU daemon
+
+- The socket directory DACL allows the current user, SYSTEM and Administrators (`daemon_socket_windows.go`). There is no peer-process check on Windows. Any process of the same user can drive the daemon, which is equivalent to that process calling `SendInput` itself. JARVIS therefore uses a private socket path, never exposes the daemon or its MCP surface to a model, and the acceptance launcher stops the daemon at the end. The daemon exits after its idle timeout.
+- The provider runs at the user's integrity level. It does not bypass UAC, secure desktops or session isolation (HCU `docs/PLATFORMS.md`).
+- `computer-use-input-ack.dll` is loaded into the target application's thread through thread-scoped message and idle hooks to acknowledge receipt. It never injects input or calls application code (`native/windows/input-ack/input_ack.c`). Security software or Smart App Control could object to it. It ran on the owner's machine on 15 Dec.
+- HCU is an execution substrate, not an authorization boundary. Every step passes Authority, OPA, permit, lease and audit, and the executor's own action-time checks.
+
+## 6. Dependencies and licences
+
+| Item | Pin | Licence | Where |
+|---|---|---|---|
+| HCU Python SDK (`__init__.py`, `_windows_socket.py`), unmodified | `3dce91a97018837ea4bf5522924e6851ec2cb4a0`, upstream 1.0.1 | MIT | `src/jarvis/third_party/hcu_sdk/` with `LICENSE` and `PROVENANCE.json` (SHA-256 per file; a test enforces them) |
+| HCU native bundle (`computer-use.exe`, Windows provider, input-ack DLL) | Same revision; artifact `hcu-windows-x64-3dce91a`, SHA-256 `789efdad…449b9b` | MIT | Not committed. Used read-only from `E:\Jarvis\Temp\HCU-Lab\bundle`; the launcher verifies its manifest and that its SDK matches the vendored copy byte for byte. |
+
+No new Python package and no new paid provider is added.
+
+## 7. Configuration (lab only; production defaults unchanged)
+
+| Variable | Meaning |
+|---|---|
+| `JARVIS_HANDS_DESKTOP_ENGINE=hcu` | Register `windows:desktop.interact` and expose `operate_app` |
+| `JARVIS_HCU_BIN` | Path to the verified `computer-use.exe` |
+| `JARVIS_HCU_SOCKET` | Private daemon socket path (at most 107 bytes) |
+| `JARVIS_HANDS_SILENT_INTERACTIVE=1` | Silent verified final steps |
+
+## 8. Automated evidence
+
+- `tests/test_desktop_engine_integration.py` (25 tests). These run the real `operate_app` tool through DesktopSession, the real CapabilityRuntime (real OPA in one test), the executor, `HcuDesktopEngine` and the unmodified SDK, against a fake daemon speaking the v1 records contract (`tests/hcu_fake_daemon.py`). Covered:
+  - discovery, reading, typing, click and selection;
+  - a generated document;
+  - Calculator 3 × 15;
+  - identity versus a lookalike title;
+  - an app that is not running;
+  - duplicate and renumbered steps;
+  - unobserved refs;
+  - stale-ref recovery;
+  - transport loss after input;
+  - engine restart;
+  - manual foreground change;
+  - a closed window;
+  - no-effect failures keeping context;
+  - send controls and line breaks;
+  - partial coverage;
+  - stop and supersession;
+  - password fields and disallowed chords;
+  - an unverifiable identity.
+- `tests/test_desktop_engine_units.py`: SDK provenance hashes, key policy, blocked controls, identity matching, error translation, replay, registration, instruction selection and the context-clearing fix.
+- `tests/test_hcu_hands_acceptance.py`: the owner-machine Stage 1 harness, run end to end on the fake engine, plus truthful failure reporting.
+
+These are mocked-engine tests. They prove the JARVIS side of the contract, not Windows UI Automation behaviour.
+
+## 9. Owner-machine acceptance
+
+One command, run from Windows PowerShell on the owner's machine:
+
+```powershell
+git -C E:\Jarvis\App fetch origin claude/hcu-hands-integration-20261215
+& E:\Jarvis\App\..\<lab>\Start-JarvisHcuHandsAcceptance.ps1 -Commit <candidate sha>
+```
+
+(The exact form, with the launcher extracted from the candidate commit, is given in the pull request.)
+
+The launcher works in three steps:
+
+1. **Checks:** Windows 11, Python, the exact commit in a detached lab worktree, the HCU bundle files and SHA-256 manifest, the bundle SDK matching the vendored SDK, and the socket path length.
+2. **Model-free physical qualification:** cases E0, N1–N8, F1, C1, R1 and S1 on disposable fixtures (a new text file in Notepad, and Calculator), through real Authority, OPA, HCU and Windows. Results go to `hcu-hands-stage1.json` and `.md`.
+3. **Voice:** a Gemini Live session with `operate_app` enabled. Speak the checklist below and press Ctrl+C at the end. Results go to `hcu-hands-voice-report.md`.
+
+Evidence also includes `provenance.json` and `installed-state.json` (installed HEAD and working tree unchanged).
+
+### Pass criteria
+
+- **Stage 1:** every case passes. A refusal, an unknown effect or an unverified action is never counted as a pass.
+- **Latency:** warm window discovery has a median under 50 ms (E0), and five warm end-to-end targeted actions through Authority have a median under 300 ms (N6).
+- **Voice:**
+  - every checklist line is executed in the application, or truthfully refused where the checklist says so;
+  - no planner call for routine lines;
+  - no duplicate or wrong-target input;
+  - normal open/close still works.
+- **Installed state:** `installed_tree_unchanged` is true.
+
+### Voice checklist
+
+1. "Open Notepad." (native open; silent)
+2. "Type hello world." (dictated; typed into Notepad)
+3. "Change world to JARVIS." (select and replace)
+4. "Write a three line note about tea." (generated multi-line text)
+5. "What does it say now?" (reads the actual text back)
+6. "Open Calculator and calculate 3 times 15." (operates Calculator; does not answer verbally)
+7. "Go back to Notepad and add done at the end." (switches apps and continues)
+8. Click Calculator yourself, then say "type more." (JARVIS asks which app)
+9. "Press enter." (refused; nothing typed)
+10. Start a long request, then say "Stop." (nothing further runs)
+11. "Close Calculator." (native close)
+
+## 10. Remaining limitations and risks
+
+- **Not yet physically qualified.** Real UIA behaviour on the owner's apps (roles, partial coverage, how Calculator's refs behave after one-step clicks) is proven only by Stage 1 and Stage 2 on the owner's machine.
+- **Partial accessibility coverage.** Positive matches are usable. Absence and uniqueness are not established, and the newline guard stays closed.
+- **Click verification.** A click is `delivered` unless Live reads the result. Live is instructed to read when the outcome matters (for example the Calculator display).
+- **Same-user access to the daemon.** Any process running as the owner can use the HCU daemon (see §5).
+- **Visual fallback.** HCU's GUI channel is not exposed through `operate_app`. Scoped visual control remains JARVIS's existing opt-in path.
+- **Windows Hello.** Unchanged. Direct USER reads and reversible changes are `direct_intent` at trust 2, and the session verification happens at most once (asserted with real OPA).

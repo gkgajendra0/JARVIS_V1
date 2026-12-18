@@ -352,10 +352,15 @@ contract.
 def build_instructions(*, default_media_target: str | None = None) -> str:
     """Compose bounded machine-owned routing context without changing Authority."""
 
+    from jarvis.computer.hcu_engine import engine_selected
+    from jarvis.voice.desktop_tool import DESKTOP_INSTRUCTIONS
     from jarvis.voice.interactive_ui import INTERACTIVE_UI_INSTRUCTIONS, enabled
 
     instructions = INSTRUCTIONS
-    if enabled():
+    if engine_selected():
+        # Typed desktop steps supersede the JSON-in-a-string direct lane.
+        instructions += "\n\n" + DESKTOP_INSTRUCTIONS
+    elif enabled():
         instructions += "\n\n" + INTERACTIVE_UI_INSTRUCTIONS
     if default_media_target is None:
         return instructions

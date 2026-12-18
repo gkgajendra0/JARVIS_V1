@@ -263,3 +263,18 @@ requirements / owner goal / incident
 Do not merge merely because a branch is green. Hardware acceptance and explicit owner authorization remain required where the active slice calls for them.
 
 Development supervisors/agents may detect, research, implement, test and prepare changes, but they do not weaken repository governance or gain autonomous protected-main merge authority.
+
+## 17. Research-First Technology Gate
+
+Every major capability or architectural change, including a change of execution substrate, provider, engine or library that a capability depends on, records before material implementation:
+
+1. **Repository and historical audit:** the current source, tests and earlier research/decisions for that capability (recover history from Git where documents were archived).
+2. **Current external research:** official documentation, exact upstream source at a pinned revision, releases, issue trackers, licences and integration limits, checked at the time of the decision.
+3. **Comparison of mature alternatives:** execution libraries kept separate from complete agents and from model providers; published claims kept separate from measurements on the owner's machine.
+4. **Explicit reuse-versus-build decision:** reuse an existing mature implementation unless the record shows why it cannot meet the requirement.
+5. **Evidence-backed proof of concept or justified exclusion** for the selected option and for every serious alternative.
+6. **Implementation of only the missing capabilities** around the reused component, behind a narrow replaceable boundary.
+7. **Physical acceptance** on the owner's machine where the capability touches hardware, desktop, audio or other real-world state.
+
+**Reassessment trigger:** when two acceptance runs fail for the same capability, or a failure shows a limitation of the chosen substrate rather than a defect in JARVIS code, the next slice starts again at step 1 for that substrate instead of adding another local workaround. The decision record lives in the slice's dated document under `docs/` and is linked from the pull request.
+

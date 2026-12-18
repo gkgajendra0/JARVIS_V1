@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import platform
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -673,6 +674,24 @@ def _visual_computer_use_enabled(configured: bool | None) -> bool:
     return bool(raw and raw.strip().casefold() in _TRUE_VALUES)
 
 
+def _desktop_engine_executor():
+    """The governed generic desktop executor when an engine is selected.
+
+    Disabled unless JARVIS_HANDS_DESKTOP_ENGINE=hcu; the engine daemon starts
+    lazily on the first desktop step, never at runtime construction.
+    """
+
+    from jarvis.computer.hcu_engine import HcuDesktopEngine, engine_selected
+
+    if not engine_selected():
+        return None
+    from jarvis.capabilities.desktop_interact import DesktopInteractExecutor
+
+    return DesktopInteractExecutor(
+        HcuDesktopEngine, execution_enabled=platform.system() == "Windows"
+    )
+
+
 def build_default_capability_runtime(
     *,
     ai_provider: str | None = None,
@@ -721,6 +740,9 @@ def build_default_capability_runtime(
         power,
         software,
     ]
+    desktop_engine = _desktop_engine_executor()
+    if desktop_engine is not None:
+        executors.append(desktop_engine)
     executors.extend(extra_executors)
 
     write_roots: ApprovedWriteRootPolicy | None = None

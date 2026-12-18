@@ -474,6 +474,25 @@ class HandsGoalAgentTools:
         self._interactive_desktop = InteractiveDesktopContext()
         self._unavailable_activity_epoch: int | None = None
         self._execution_lock = asyncio.Lock()
+        self._desktop = self._build_desktop_session()
+
+    def _build_desktop_session(self):
+        """Typed desktop steps for Live, only when a desktop engine executes them."""
+
+        if self._runtime.capability_for_operation("desktop_interact") is None:
+            return None
+        from jarvis.hands.app_catalog import WindowsAppsFolderCatalog
+        from jarvis.hands.entities import AppEntityResolver
+        from jarvis.voice.desktop_tool import DesktopSession
+
+        return DesktopSession(
+            runtime=self._runtime,
+            conversation=self._conversation,
+            execution_lock=self._execution_lock,
+            turn_for_activity=self._turn_for_activity,
+            app_resolver_factory=lambda: AppEntityResolver(WindowsAppsFolderCatalog()),
+            transcript_wait_seconds=self._transcript_wait_seconds,
+        )
 
     @property
     def tools(self) -> list:
@@ -742,6 +761,28 @@ class HandsGoalAgentTools:
                         time.monotonic(),
                     )
                 )
+
+    def _note_desktop_lifecycle(self, action_log) -> None:
+        """Tell desktop context which app was verifiably opened or closed."""
+
+        if self._desktop is None:
+            return
+        for operation, _parameters, result in action_log or ():
+            if operation not in {"open_app", "close_app"} or not result.ok:
+                continue
+            data = result.data if isinstance(result.data, dict) else {}
+            if data.get("verification_passed") is not True:
+                continue
+            app = data.get("app")
+            if not isinstance(app, dict):
+                continue
+            name, app_id = app.get("display_name"), app.get("app_id")
+            if not (isinstance(name, str) and isinstance(app_id, str) and app_id):
+                continue
+            if operation == "open_app":
+                self._desktop.context.note_opened(name, app_id)
+            else:
+                self._desktop.context.note_closed(app_id)
 
     def _contextual_close_target(self, generation: int) -> _AppOutcome | None:
         """The app a contextual close refers to, or ``None`` when ambiguous.
@@ -1280,6 +1321,7 @@ class HandsGoalAgentTools:
         self._record_app_outcomes(
             generation, None if self._orchestrator is not None else ledger
         )
+        self._note_desktop_lifecycle(action_log)
         self._record_context(generation, turn.text, action_log)
         if interactive_ui_enabled():
             # A refusal that ran nothing leaves the verified desktop unchanged;

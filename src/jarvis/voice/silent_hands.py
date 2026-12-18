@@ -145,3 +145,25 @@ def interactive_tool_result(
     }
     LOGGER.info("Hands verified interactive success | reply_required=False")
     return ToolResult(output=payload, reply_required=False)
+
+
+def desktop_tool_result(
+    context: Any, result: dict[str, object], *, eligible: bool
+) -> dict[str, object] | ToolResult:
+    """Silence a verified final desktop step; everything else is answered."""
+
+    if (
+        not eligible
+        or os.environ.get(SILENT_INTERACTIVE_ENV) != "1"
+        or not _provider_supports_silence(context)
+    ):
+        return result
+    payload = {
+        **result,
+        "guidance": (
+            "Verified desktop action completed. Remain silent and listen for the "
+            "next user instruction. Do not repeat this action."
+        ),
+    }
+    LOGGER.info("Desktop verified final step | reply_required=False")
+    return ToolResult(output=payload, reply_required=False)

@@ -1,0 +1,201 @@
+"""Unit contracts of the desktop engine integration (no Windows required)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from tests.hcu_fake_daemon import FakeHcuDaemon, notepad
+
+from jarvis.capabilities.desktop_interact import blocked_control, normalize_keys
+from jarvis.computer.desktop_engine import DesktopEngineError, EngineElement
+from jarvis.computer.hcu_engine import HcuDesktopEngine, _translate
+from jarvis.computer.window_identity import ProcessIdentity, identity_matches_app
+from jarvis.third_party import hcu_sdk as hcu
+
+SDK_DIR = Path(__file__).resolve().parents[1] / "src/jarvis/third_party/hcu_sdk"
+
+
+def test_vendored_sdk_is_byte_identical_to_its_pinned_upstream_files():
+    provenance = json.loads((SDK_DIR / "PROVENANCE.json").read_text())
+    assert provenance["commit"] == "3dce91a97018837ea4bf5522924e6851ec2cb4a0"
+    assert provenance["modified"] is False
+    for name, digest in provenance["files"].items():
+        assert hashlib.sha256((SDK_DIR / name).read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        ("ctrl+a", ("CTRL", "A")),
+        ("BACKSPACE", ("BACKSPACE",)),
+        ("shift+down", ("SHIFT", "DOWN")),
+        ("ctrl+z", ("CTRL", "Z")),
+        ("7", ("7",)),
+    ],
+)
+def test_editing_chords_are_allowed(keys, expected):
+    assert normalize_keys(keys) == expected
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        "ENTER",
+        "RETURN",
+        "CTRL+S",
+        "CTRL+P",
+        "CTRL+W",
+        "ALT+F4",
+        "ALT+TAB",
+        "WIN+R",
+        "CTRL+ALT+DELETE",
+        "F5",
+        "",
+        "CTRL+SHIFT+ESC",
+        "A+B",
+    ],
+)
+def test_submitting_saving_closing_and_system_chords_are_refused(keys):
+    with pytest.raises(ValueError):
+        normalize_keys(keys)
+
+
+@pytest.mark.parametrize(
+    ("name", "blocked"),
+    [
+        ("Send", "send"),
+        ("Delete message", "delete"),
+        ("Save as", "save"),
+        ("Sign in", "sign in"),
+        ("Equals", ""),
+        ("Sender name", ""),  # whole words only
+        ("Settings", "settings"),
+    ],
+)
+def test_blocked_controls_are_whole_word_matches(name, blocked):
+    assert blocked_control(EngineElement(ref="r1", role="button", name=name)) == blocked
+
+
+def test_packaged_app_identity_is_an_exact_aumid_match():
+    identity = ProcessIdentity(
+        1, r"C:\x\Notepad.exe", 5, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+    )
+    assert identity_matches_app("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", identity)
+    assert not identity_matches_app(
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", identity
+    )
+    no_aumid = ProcessIdentity(1, r"C:\x\notepad.exe", 5, "")
+    assert (
+        identity_matches_app("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", no_aumid)
+        is False
+    )
+
+
+def test_desktop_app_identity_is_the_full_image_path_via_known_folder():
+    identity = ProcessIdentity(1, r"C:\Program Files\Notepad++\notepad++.exe", 5)
+    app_id = r"{905E63B6-C1BF-494E-B29C-65B732D3D21A}\Notepad++\notepad++.exe"
+    folders = {"905E63B6-C1BF-494E-B29C-65B732D3D21A": r"C:\Program Files"}
+    assert identity_matches_app(app_id, identity, known_folder=folders.get)
+    other = ProcessIdentity(1, r"C:\Temp\notepad++.exe", 5)
+    assert identity_matches_app(app_id, other, known_folder=folders.get) is False
+
+
+def test_unverifiable_catalogue_ids_are_reported_as_unknown():
+    identity = ProcessIdentity(1, r"C:\x\app.exe", 5)
+    assert identity_matches_app("Vendor.SomeShortcut", identity) is None
+    assert identity_matches_app("", identity) is None
+
+
+def test_partial_batch_error_reports_input_as_emitted():
+    record = hcu.Record.wrap(
+        {
+            "ok": False,
+            "code": "stale_ref",
+            "message": 'actions[2].ref: short AX ref "r61" is superseded',
+            "input_emitted": True,
+            "completed": 2,
+            "requested": 5,
+            "evidence": {"mutation_unknown": True, "partial_sequence": True},
+        }
+    )
+    error = _translate(hcu.error_class("stale_ref")(record), mutation=True)
+    assert error.input_emitted is True and error.effect == "unknown"
+    assert (error.completed, error.requested) == (2, 5)
+
+
+def test_pre_input_refusal_reports_no_effect():
+    record = hcu.Record.wrap(
+        {"ok": False, "code": "stale_ref", "message": "gone", "input_emitted": False}
+    )
+    error = _translate(hcu.error_class("stale_ref")(record), mutation=True)
+    assert error.input_emitted is False and error.effect == "none"
+
+
+def test_transport_loss_after_input_is_unknown_and_reconnects():
+    daemon = FakeHcuDaemon(notepad())
+    engine = HcuDesktopEngine(transport_factory=lambda: daemon)
+    daemon.transport_drop_after_input = True
+    with pytest.raises(DesktopEngineError) as caught:
+        engine.act("w1", {"type": "type", "ref": "r2", "text": "x"}, request_id="id-1")
+    assert caught.value.code == "effect_unknown" and caught.value.input_emitted is None
+    assert engine.windows()  # a new connection serves the next call
+
+
+def test_repeated_request_id_replays_without_new_input():
+    daemon = FakeHcuDaemon(notepad())
+    engine = HcuDesktopEngine(transport_factory=lambda: daemon)
+    first = engine.act(
+        "w1", {"type": "type", "ref": "r2", "text": "x"}, request_id="id-2"
+    )
+    second = engine.act(
+        "w1", {"type": "type", "ref": "r2", "text": "x"}, request_id="id-2"
+    )
+    assert not first.replayed and second.replayed
+    assert daemon.input_count() == 1
+
+
+def test_engine_requires_a_configured_binary(monkeypatch, tmp_path):
+    monkeypatch.delenv("JARVIS_HCU_BIN", raising=False)
+    engine = HcuDesktopEngine(socket_path=str(tmp_path / "s" / "d.sock"))
+    with pytest.raises(DesktopEngineError) as caught:
+        engine.windows()
+    assert caught.value.code == "engine_unavailable"
+    assert caught.value.input_emitted is False
+
+
+def test_executor_is_registered_only_when_the_engine_is_selected(monkeypatch):
+    from jarvis.capabilities import runtime as runtime_module
+
+    monkeypatch.delenv("JARVIS_HANDS_DESKTOP_ENGINE", raising=False)
+    assert runtime_module._desktop_engine_executor() is None
+    monkeypatch.setenv("JARVIS_HANDS_DESKTOP_ENGINE", "hcu")
+    executor = runtime_module._desktop_engine_executor()
+    assert executor is not None and executor.operations == ("desktop_interact",)
+
+
+def test_live_instructions_switch_to_typed_desktop_steps(monkeypatch):
+    from jarvis.voice.agent import build_instructions
+    from jarvis.voice.desktop_tool import DESKTOP_INSTRUCTIONS
+    from jarvis.voice.interactive_ui import (
+        INTERACTIVE_UI_ENV,
+        INTERACTIVE_UI_INSTRUCTIONS,
+    )
+
+    monkeypatch.setenv(INTERACTIVE_UI_ENV, "1")
+    monkeypatch.delenv("JARVIS_HANDS_DESKTOP_ENGINE", raising=False)
+    assert INTERACTIVE_UI_INSTRUCTIONS in build_instructions()
+    monkeypatch.setenv("JARVIS_HANDS_DESKTOP_ENGINE", "hcu")
+    text = build_instructions()
+    assert DESKTOP_INSTRUCTIONS in text and INTERACTIVE_UI_INSTRUCTIONS not in text
+
+
+def test_nothing_executed_keeps_interactive_desktop_context():
+    from jarvis.voice.interactive_ui import DesktopState, InteractiveDesktopContext
+
+    context = InteractiveDesktopContext()
+    context._state = DesktopState("Notepad", "Notepad!App", "open notepad", 1, 0.0)
+    context.remember_open(2, "type hello", [])  # e.g. a planner timeout
+    assert context._state is not None

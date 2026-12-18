@@ -26,7 +26,7 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareHandsPlanner,
 )
 from jarvis.voice.request_binding import bind_invocation, unbound_invocation_result
-from jarvis.voice.silent_hands import interactive_tool_result
+from jarvis.voice.silent_hands import desktop_tool_result, interactive_tool_result
 
 # Derived from the registry-backed proposable set: no hand-maintained duplicate.
 FastHandsMode = Literal[("planner", *sorted(LIVE_PROPOSABLE_OPERATIONS))]  # type: ignore[valid-type]
@@ -75,6 +75,90 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                 self._runtime, is_current, ledger=ledger, action_log=action_log
             ),
             LeaseAwareHandsPlanner(planner, is_current),
+        )
+
+    @property
+    def tools(self) -> list:
+        if self._desktop is None:
+            return [self.use_computer]
+        return [self.use_computer, self.operate_app]
+
+    @function_tool()
+    async def operate_app(
+        self,
+        context: RunContext,
+        action: Literal[
+            "observe",
+            "find",
+            "read",
+            "click",
+            "type",
+            "replace_text",
+            "select_text",
+            "scroll",
+            "press_keys",
+            "activate",
+            "wait",
+            "list_windows",
+        ],
+        step_number: int,
+        app: str = "",
+        element: str = "",
+        query: str = "",
+        role: str = "",
+        text: str = "",
+        text_origin: Literal["dictated", "generated"] = "dictated",
+        keys: str = "",
+        direction: Literal["none", "up", "down", "left", "right"] = "none",
+        last_step: bool = True,
+    ) -> dict[str, object] | ToolResult:
+        """Do one step inside an application window; decide the next from the result.
+
+        action: observe (list the window's controls with refs), find (search
+        controls by query and optional role), read (full text of element),
+        click (element), type (insert text at the cursor or into element),
+        replace_text (replace element's whole content with text), select_text
+        (select text inside element), scroll (element, direction), press_keys
+        (one editing/navigation chord such as CTRL+A, BACKSPACE, DOWN; never
+        Enter), activate (bring the window forward), wait (until text appears),
+        list_windows (what is open).
+        step_number: 1, 2, 3... in order within one user request.
+        app: only when the user names the application, else empty.
+        element: a ref such as "r12" returned by observe or find in this app.
+        text_origin: dictated when the user said the exact words, generated
+        when you composed them at the user's request.
+        last_step: false while further steps of this request will follow.
+
+        Results are authoritative. execution_outcome no_effect or not_started:
+        nothing changed. unknown: the step may have happened; observe before
+        anything else and never repeat it blindly. verification state: the new
+        state was read back; delivered: input sent, result not independently
+        read. already_handled: this exact step already ran; do not call again.
+        """
+        invocation = bind_invocation(context, self._conversation)
+        if invocation is None:
+            return unbound_invocation_result(self._conversation)
+        if self._desktop is None:
+            raise ToolError("desktop control is not enabled")
+        result = await self._desktop.run(
+            invocation=invocation,
+            action=str(action),
+            step_number=int(step_number),
+            app=app,
+            element=element,
+            query=query,
+            role=role,
+            text=text,
+            text_origin=str(text_origin),
+            keys=keys,
+            direction=str(direction),
+        )
+        from jarvis.voice.desktop_tool import silent_success_eligible
+
+        return desktop_tool_result(
+            context,
+            result,
+            eligible=silent_success_eligible(result, last_step=bool(last_step)),
         )
 
     @function_tool()

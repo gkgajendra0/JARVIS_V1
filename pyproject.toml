@@ -170,6 +170,7 @@ where = ["src"]
 "jarvis.memory" = ["migrations/*.sql"]
 "jarvis.incidents" = ["migrations/*.sql"]
 "jarvis.capability_registry" = ["migrations/*.sql"]
+"jarvis.third_party.hcu_sdk" = ["LICENSE", "PROVENANCE.json"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
@@ -180,6 +181,8 @@ testpaths = ["tests"]
 target-version = "py311"
 line-length = 88
 src = ["src"]
+# Vendored upstream source is kept byte-identical to its pinned revision.
+extend-exclude = ["src/jarvis/third_party"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["jarvis"]

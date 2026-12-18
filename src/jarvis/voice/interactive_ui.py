@@ -83,6 +83,10 @@ class InteractiveDesktopContext:
     def remember_open(
         self, generation: int, source: str, action_log: list[Any]
     ) -> None:
+        if not action_log:
+            # Nothing executed (planner timeout, refusal, clarification): the
+            # verified desktop did not change, so its context stays valid.
+            return
         self.clear()
         if len(action_log) != 1:
             return
