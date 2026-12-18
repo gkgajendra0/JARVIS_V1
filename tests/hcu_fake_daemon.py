@@ -35,6 +35,8 @@ class FakeWindow:
     aumid: str = ""
     elements: list[dict[str, Any]] = field(default_factory=list)
     partial: bool = False
+    # UWP: HCU reports the ApplicationFrameHost owner's PID, names the app.
+    host_pid: int = 0
 
 
 def el(ref, role, name="", value="", **extra):
@@ -87,6 +89,7 @@ def calculator() -> FakeWindow:
         [el("r10", "text", "Display is 0", actions=[])]
         + [el(ref, "button", name) for ref, name in names],
         partial=True,  # keyboard_focus_unsupported in the owner's evidence
+        host_pid=900,  # ApplicationFrameHost.exe owns the frame (owner run)
     )
 
 
@@ -163,11 +166,30 @@ class FakeHcuDaemon:
             return None
         return next(e for e in window.elements if e["ref"] == ref)
 
-    def identity(self, pid: int) -> ProcessIdentity | None:
+    def identity(self, pid: int, *, title: str = "", app: str = ""):
+        """Like window_identity.process_identity: a frame host resolves to
+        the hosted app whose frame has this title."""
+
         for window in self.windows.values():
+            if window.host_pid and window.host_pid == pid:
+                if window.title == title and window.app == app:
+                    return ProcessIdentity(
+                        window.pid, window.image, 1000 + window.pid, window.aumid
+                    )
+                return ProcessIdentity(pid, r"C:\Windows\ApplicationFrameHost.exe", 1)
             if window.pid == pid:
                 return ProcessIdentity(pid, window.image, 1000 + pid, window.aumid)
         return None
+
+    @staticmethod
+    def _record_element(element: dict[str, Any]) -> dict[str, Any]:
+        shown = copy.deepcopy(element)
+        if shown.pop("text_only", False):
+            shown["value"] = ""  # TextPattern-only document
+        # HCU records collapse whitespace in names and values.
+        shown["value"] = " ".join(str(shown["value"]).split())
+        shown["name"] = " ".join(str(shown["name"]).split())
+        return shown
 
     def rebuild(self, ref: str) -> str:
         """The app replaced a control: same control, new identity/ref."""
@@ -243,13 +265,17 @@ class FakeHcuDaemon:
                 "tool": "AX",
                 "mode": "observe",
                 "snapshot_id": f"s{next(self._snapshots)}",
-                "app": {"ref": window.app_ref, "name": window.app, "pid": window.pid},
+                "app": {
+                    "ref": window.app_ref,
+                    "name": window.app,
+                    "pid": window.host_pid or window.pid,
+                },
                 "window": {
                     "ref": window.ref,
                     "title": window.title,
                     "active": window.ref == self.active,
                 },
-                "elements": copy.deepcopy(window.elements),
+                "elements": [self._record_element(e) for e in window.elements],
                 "evidence": {"coverage": "partial" if window.partial else "complete"},
             }
         if mode == "find":
@@ -257,7 +283,7 @@ class FakeHcuDaemon:
             query = args["query"]
             needle = query.get("name_contains") or query.get("text_contains") or ""
             matches = [
-                copy.deepcopy(e)
+                self._record_element(e)
                 for e in window.elements
                 if needle.casefold() in (e["name"] + " " + e["value"]).casefold()
                 and (not query.get("role") or e["role"] == query["role"])
@@ -277,9 +303,7 @@ class FakeHcuDaemon:
                 if element is None:
                     out.append({"ref": ref, "ok": False, "code": "stale_ref"})
                 else:
-                    shown = copy.deepcopy(element)
-                    if shown.pop("text_only", False):
-                        shown["value"] = ""  # TextPattern-only document
+                    shown = self._record_element(element)
                     out.append({"ref": ref, "ok": True, "element": shown})
             return {"ok": True, "tool": "AX", "mode": "read", "read": out}
         if mode == "act":

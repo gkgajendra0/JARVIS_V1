@@ -236,7 +236,15 @@ class HcuDesktopEngine:
         with self._lock:
             try:
                 desktop = self._connect()
-                return desktop.call(tool, args, request_id=request_id)
+                try:
+                    return desktop.call(tool, args, request_id=request_id)
+                except hcu.DaemonUnavailable:
+                    # Raised before the request was sent: the daemon stopped
+                    # (idle timeout, restart). Start it again and retry once.
+                    self._desktop = None
+                    self._transport = None
+                    desktop = self._connect()
+                    return desktop.call(tool, args, request_id=request_id)
             except DesktopEngineError:
                 raise
             except Exception as exc:

@@ -124,7 +124,91 @@ def known_folder_path(guid: str) -> str:
             ole32.CoTaskMemFree(ctypes.cast(path, ctypes.c_void_p))
 
 
-def process_identity(pid: int) -> ProcessIdentity | None:
+_FRAME_HOST = "applicationframehost.exe"
+
+
+def process_identity(
+    pid: int, *, title: str = "", app: str = ""
+) -> ProcessIdentity | None:
+    """Identity of the application a window shows; None if unknown.
+
+    HCU reports the HWND owner's PID. For a UWP app that owner is
+    ApplicationFrameHost.exe while the app runs in the process of the
+    CoreWindow inside the frame (HCU names that process as the app). In that
+    case the frame with this title is found among the host's top-level windows
+    and the identity of its hosted CoreWindow process is returned instead.
+    """
+
+    owner = _raw_process_identity(pid)
+    if owner is None or ntpath.basename(owner.image_path).casefold() != _FRAME_HOST:
+        return owner
+    hosted = _hosted_process_ids(pid, title)
+    candidates = [
+        identity
+        for identity in (_raw_process_identity(item) for item in hosted)
+        if identity is not None
+        and (
+            not app
+            or ntpath.splitext(ntpath.basename(identity.image_path))[0].casefold()
+            == app.casefold()
+        )
+    ]
+    # Exactly one hosted app process, or the frame host itself (which can never
+    # match an application identity, so callers refuse rather than guess).
+    return candidates[0] if len(candidates) == 1 else owner
+
+
+def _hosted_process_ids(host_pid: int, title: str) -> list[int]:
+    if os.name != "nt":  # pragma: no cover - exercised on Windows only
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = (wintypes.HWND, callback_type, wintypes.LPARAM)
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowThreadProcessId.argtypes = (
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+
+    def owner_of(hwnd) -> int:
+        value = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(value))
+        return int(value.value)
+
+    frames: list[int] = []
+
+    def visit_top(hwnd, _):
+        if owner_of(hwnd) == host_pid:
+            buffer = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, buffer, 512)
+            if not title or buffer.value == title:
+                frames.append(hwnd)
+        return True
+
+    user32.EnumWindows(callback_type(visit_top), 0)
+    hosted: list[int] = []
+    for frame in frames:
+
+        def visit_child(hwnd, _):
+            name = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, name, 256)
+            if name.value == "Windows.UI.Core.CoreWindow":
+                child_pid = owner_of(hwnd)
+                if child_pid and child_pid != host_pid and child_pid not in hosted:
+                    hosted.append(child_pid)
+            return True
+
+        user32.EnumChildWindows(frame, callback_type(visit_child), 0)
+    return hosted
+
+
+def _raw_process_identity(pid: int) -> ProcessIdentity | None:
     """Image path, creation time and AUMID of a live process; None if unknown."""
 
     if os.name != "nt" or not isinstance(pid, int) or pid <= 0:

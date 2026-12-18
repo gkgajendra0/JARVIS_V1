@@ -199,3 +199,56 @@ def test_nothing_executed_keeps_interactive_desktop_context():
     context._state = DesktopState("Notepad", "Notepad!App", "open notepad", 1, 0.0)
     context.remember_open(2, "type hello", [])  # e.g. a planner timeout
     assert context._state is not None
+
+
+def test_frame_host_owner_resolves_to_the_single_hosted_app(monkeypatch):
+    from jarvis.computer import window_identity as wi
+
+    host = ProcessIdentity(900, r"C:\Windows\System32\ApplicationFrameHost.exe", 1)
+    calc = ProcessIdentity(
+        5151,
+        r"C:\Program Files\WindowsApps\Calc\CalculatorApp.exe",
+        2,
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+    )
+    other = ProcessIdentity(5252, r"C:\Program Files\WindowsApps\X\Other.exe", 3)
+    table = {900: host, 5151: calc, 5252: other}
+    monkeypatch.setattr(wi, "_raw_process_identity", table.get)
+    monkeypatch.setattr(wi, "_hosted_process_ids", lambda pid, title: [5151, 5252])
+    assert wi.process_identity(900, title="Calculator", app="CalculatorApp") == calc
+    # Ambiguous or unmatched hosting falls back to the host, which never
+    # matches an application identity (callers refuse instead of guessing).
+    assert wi.process_identity(900, title="Calculator", app="Nope") == host
+    assert wi.process_identity(5151) == calc
+
+
+def test_daemon_unavailable_restarts_the_engine_and_retries_once():
+    daemon = FakeHcuDaemon(notepad())
+    connects = []
+
+    def factory():
+        connects.append(1)
+        return daemon
+
+    engine = HcuDesktopEngine(transport_factory=factory)
+    engine.windows()
+    original = daemon.__call__
+    calls = {"n": 0}
+
+    class Flaky:
+        hello = daemon.hello
+
+        def __call__(self, method, params):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise hcu.DaemonUnavailable("cannot connect")
+            return original(method, params)
+
+        def close(self):
+            pass
+
+    flaky = Flaky()
+    engine._transport_factory = lambda: (connects.append(1), flaky)[1]
+    engine._desktop = None
+    assert engine.windows()
+    assert calls["n"] == 2 and len(connects) == 3

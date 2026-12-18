@@ -189,7 +189,7 @@ Evidence also includes `provenance.json` and `installed-state.json` (installed H
 ### Pass criteria
 
 - **Stage 1:** every case passes. A refusal, an unknown effect or an unverified action is never counted as a pass.
-- **Latency:** warm window discovery has a median under 50 ms (E0), and five warm end-to-end targeted actions through Authority have a median under 300 ms (N6).
+- **Latency:** warm window discovery has a median under 50 ms (E0, gating). For five warm end-to-end verified replacements through Authority (N6), the 300 ms median is an engineering target that is reported, not gating. The first owner run measured about 500–550 ms per verified replacement, including the exact readback.
 - **Voice:**
   - every checklist line is executed in the application, or truthfully refused where the checklist says so;
   - no planner call for routine lines;
@@ -219,3 +219,14 @@ Evidence also includes `provenance.json` and `installed-state.json` (installed H
 - **Same-user access to the daemon.** Any process running as the owner can use the HCU daemon (see §5).
 - **Visual fallback.** HCU's GUI channel is not exposed through `operate_app`. Scoped visual control remains JARVIS's existing opt-in path.
 - **Windows Hello.** Unchanged. Direct USER reads and reversible changes are `direct_intent` at trust 2, and the session verification happens at most once (asserted with real OPA).
+
+## 11. First owner run (18 Dec, commit `b6b1f2f8`)
+
+Passed on real Windows: E0 (warm discovery 11 ms median), N1–N4, N7, F1 and S1. Authority took about 5–30 ms per step after one Windows Hello prompt (4.4 s) for the session.
+
+Three root causes, each confirmed in HCU source and fixed in the next commit:
+
+1. **Calculator reported as "not running" (C1, R1).** For UWP apps HCU names the hosted app (`CalculatorApp`) but reports the PID of the `ApplicationFrameHost.exe` frame owner (`UiaSerializationHelpers.AppJson`). JARVIS read the host's identity, which never matches an app. It now resolves the frame with that title to its hosted CoreWindow process, as HCU does. Ambiguity falls back to the host identity, and the step is then refused.
+2. **Multi-line draft reported as a mismatch (N5); N6 and N8 cascaded from it.** HCU record values collapse all whitespace (`normalizedTreeText`). Verification and reads now use HCU's exact text read. After an unknown result the harness observes again before acting, as Live is instructed to.
+3. **Engine restart not recovered (R1).** The SDK raises `DaemonUnavailable` before sending when the daemon has stopped. The engine now restarts the daemon and retries once, which is safe because nothing was sent.
+

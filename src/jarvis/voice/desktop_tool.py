@@ -72,6 +72,7 @@ _MAX_STEPS_PER_UTTERANCE = 24
 _MAX_REMEMBERED_STEPS = 256
 _MAX_CANDIDATE_WINDOWS = 4
 _MODEL_CONTROLS = 40
+_NEEDS_ELEMENT = frozenset({"read", "click", "replace_text", "select_text", "scroll"})
 _REBIND_CODES = frozenset(
     {"engine_restarted", "window_gone", "window_changed", "process_changed"}
 )
@@ -445,6 +446,11 @@ class DesktopSession:
                 f"{binding.label}; I will only read it, not change it."
             )
         element = str(args.get("element") or "").strip()
+        if not element and action in _NEEDS_ELEMENT:
+            raise _rejected(
+                f"{action} needs a control from a current observation.",
+                guidance="Call operate_app with action=observe, then pass element=<ref>.",
+            )
         if element and element not in self.context.controls:
             raise _rejected(
                 "That control was not observed in this window; observe it first.",

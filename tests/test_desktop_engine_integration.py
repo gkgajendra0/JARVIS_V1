@@ -569,3 +569,36 @@ async def test_text_pattern_only_document_is_verified_by_text_read(world):
     assert typed["verification"] == "state", typed
     read = await world.step(ctx, "read", 3, element="r2")
     assert read["text"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_uwp_app_behind_a_frame_host_binds_by_the_hosted_identity(world):
+    # HCU reports ApplicationFrameHost's PID for Calculator (owner run).
+    assert world.daemon.windows["w2"].host_pid
+    world.daemon.active = "w2"
+    ctx = world.utter("Click Clear in Calculator.")
+    observed = await world.step(ctx, "observe", 1, app="Calculator", last_step=False)
+    assert observed["ok"] is True and observed["app"] == "Calculator", observed
+    clicked = await world.step(ctx, "click", 2, app="Calculator", element="r11")
+    assert clicked["status"] == "succeeded", clicked
+
+
+@pytest.mark.asyncio
+async def test_multiline_text_is_verified_exactly_despite_collapsed_values(world):
+    ctx = world.utter("Write a two line note.")
+    await world.step(ctx, "observe", 1, last_step=False)
+    text = "Line one\n  Line two"
+    typed = await world.step(
+        ctx, "replace_text", 2, element="r2", text=text, text_origin="generated"
+    )
+    assert typed["verification"] == "state", typed
+    read = await world.step(ctx, "read", 3, element="r2")
+    assert read["text"] == text  # exact, not the collapsed record value
+
+
+@pytest.mark.asyncio
+async def test_missing_element_asks_for_an_observation(world):
+    ctx = world.utter("Click it.")
+    result = await world.step(ctx, "click", 1)
+    assert result["status"] == "clarification_required", result
+    assert "observe" in result["guidance"]

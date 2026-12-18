@@ -212,7 +212,7 @@ class DesktopInteractExecutor:
         self,
         engine_factory: Callable[[], DesktopEngine],
         *,
-        identity_lookup: Callable[[int], ProcessIdentity | None] = process_identity,
+        identity_lookup: Callable[..., ProcessIdentity | None] = process_identity,
         execution_enabled: bool = True,
     ) -> None:
         self._engine_factory = engine_factory
@@ -457,10 +457,14 @@ class DesktopInteractExecutor:
         return window
 
     def _check_process(
-        self, binding: dict[str, Any], pid: int | None
+        self, binding: dict[str, Any], pid: int | None, window: EngineWindow
     ) -> ProcessIdentity | None:
         expected = binding.get("process")
-        identity = self._identity_lookup(pid) if pid else None
+        identity = (
+            self._identity_lookup(pid, title=window.title, app=window.app)
+            if pid
+            else None
+        )
         if (
             expected
             and identity is not None
@@ -478,7 +482,7 @@ class DesktopInteractExecutor:
     def _observe(self, prepared, started, engine, binding, window):
         observation = engine.observe(binding["window_ref"])
         pid = observation.window.pid if observation.window else None
-        identity = self._check_process(binding, pid)
+        identity = self._check_process(binding, pid, observation.window or window)
         actionable = [
             item
             for item in observation.elements
@@ -548,12 +552,12 @@ class DesktopInteractExecutor:
 
     def _read(self, prepared, started, engine, step):
         element = self._live(engine, step["ref"])
+        # Record values are whitespace-collapsed; the text read is exact.
         text = element.value
-        if len(text) >= 120 or not text:
-            try:
-                text = engine.read_text(step["ref"], limit=MAX_READ_TEXT) or text
-            except DesktopEngineError:
-                pass
+        try:
+            text = engine.read_text(step["ref"], limit=MAX_READ_TEXT) or text
+        except DesktopEngineError:
+            pass
         return self._result(
             prepared,
             CapabilityStatus.SUCCEEDED,
@@ -676,21 +680,31 @@ class DesktopInteractExecutor:
         except DesktopEngineError:
             return "delivered", {}
         expected = _normal_text(step["text"])
-        actual = _normal_text(after.value)
-        if not actual:
-            # Documents often expose text through TextPattern, not Value.
-            try:
-                actual = _normal_text(
-                    engine.read_text(step["ref"], limit=MAX_READ_TEXT)
-                )
-            except DesktopEngineError:
-                actual = ""
-        if not actual and not (before and before.value):
-            # The control does not expose its text; nothing to compare.
+
+        def satisfied(actual: str) -> bool:
+            if action == "replace_text":
+                return actual == expected
+            return expected in actual
+
+        # Record values are whitespace-collapsed (HCU), so an exact match on
+        # the value is proof, and anything else is decided by the exact text
+        # read (TextPattern); a collapsed match alone is only "delivered".
+        value = _normal_text(after.value)
+        if value and satisfied(value):
+            return "state", {}
+        try:
+            exact = _normal_text(engine.read_text(step["ref"], limit=MAX_READ_TEXT))
+        except DesktopEngineError:
+            exact = ""
+        if exact:
+            return ("state" if satisfied(exact) else "mismatch"), {}
+        if not value and not (before and before.value):
+            # The control exposes no text; nothing to compare.
             return "delivered", {}
-        if action == "replace_text":
-            return ("state" if actual == expected else "mismatch"), {}
-        return ("state" if expected in actual else "mismatch"), {}
+        collapsed = " ".join(expected.split())
+        if (value == collapsed) if action == "replace_text" else (collapsed in value):
+            return "delivered", {}
+        return "mismatch", {}
 
 
 def payload_key(step_key: str, step: dict[str, Any]) -> str:
