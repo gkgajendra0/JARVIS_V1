@@ -22,6 +22,19 @@ $ErrorActionPreference = "Stop"
 $HcuCommit = "3dce91a97018837ea4bf5522924e6851ec2cb4a0"
 
 function Fail([string]$message) { throw "ACCEPTANCE STOPPED: $message" }
+# SHA-256 with CRLF folded to LF: the CI-built bundle was checked out on Windows
+# (autocrlf), the vendored copy keeps upstream LF bytes; content must be equal.
+function Get-LfSha256([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $out = New-Object System.IO.MemoryStream
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        if ($bytes[$i] -eq 13 -and ($i + 1) -lt $bytes.Length -and $bytes[$i + 1] -eq 10) { continue }
+        $out.WriteByte($bytes[$i])
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($out.ToArray())) -replace "-", "").ToLowerInvariant() }
+    finally { $sha.Dispose(); $out.Dispose() }
+}
 
 # ---- STEP 1: compatibility, candidate and provenance ------------------------
 Write-Host "STEP 1/3: compatibility, candidate commit and HCU bundle provenance"
@@ -65,12 +78,19 @@ Get-ChildItem -Path $bundle -Recurse -File | Sort-Object FullName | ForEach-Obje
 $manifestText = Get-Content -Raw (Join-Path $bundle "build-manifest.json")
 $manifestNamesCommit = $manifestText.Contains($HcuCommit) -or $manifestText.Contains($HcuCommit.Substring(0, 7))
 if (-not $manifestNamesCommit) { Fail "build-manifest.json does not name HCU revision $HcuCommit." }
-# The SDK JARVIS vendors must be byte-identical to the SDK in this bundle.
-$vendored = Get-Content -Raw (Join-Path $source "src\jarvis\third_party\hcu_sdk\PROVENANCE.json") | ConvertFrom-Json
+# The vendored SDK must be byte-identical to its pinned upstream files, and the
+# bundle's SDK must have the same content (line endings aside).
+$vendoredDir = Join-Path $source "src\jarvis\third_party\hcu_sdk"
+$vendored = Get-Content -Raw (Join-Path $vendoredDir "PROVENANCE.json") | ConvertFrom-Json
+$sdkLineEndings = "lf"
 foreach ($name in "__init__.py", "_windows_socket.py") {
-    $bundled = $hashes["sdk\python\hcu_sdk\$name"]
     $expected = $vendored.files.$name
-    if ($bundled -ne $expected) { Fail "Vendored SDK $name differs from the bundle ($bundled vs $expected)." }
+    $local = (Get-FileHash -Algorithm SHA256 (Join-Path $vendoredDir $name)).Hash.ToLowerInvariant()
+    if ($local -ne $expected) { Fail "Vendored SDK $name in the worktree is not the pinned upstream file ($local vs $expected)." }
+    $bundlePath = Join-Path $bundle "sdk\python\hcu_sdk\$name"
+    $bundledLf = Get-LfSha256 $bundlePath
+    if ($bundledLf -ne $expected) { Fail "Bundle SDK $name differs in content from the pinned upstream file ($bundledLf vs $expected)." }
+    if ($hashes["sdk\python\hcu_sdk\$name"] -ne $expected) { $sdkLineEndings = "crlf (Windows checkout)" }
 }
 $socketDir = Join-Path ([IO.Path]::GetTempPath()) "jhcuacc"
 $socket = Join-Path $socketDir "d.sock"
@@ -88,9 +108,10 @@ $provenance = [ordered]@{
     bundle = $bundle
     bundle_sha256 = $hashes
     socket = $socket
+    bundle_sdk_line_endings = $sdkLineEndings
 }
 $provenance | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidence "provenance.json")
-Write-Host "  candidate $Commit, Python $pyVersion, Windows build $build, HCU $HcuCommit (SDK hashes match)"
+Write-Host "  candidate $Commit, Python $pyVersion, Windows build $build, HCU $HcuCommit (SDK content matches; bundle line endings: $sdkLineEndings)"
 if ($pyVersion -ne "3.11.9") { Write-Warning "Python $pyVersion differs from the qualified 3.11.9." }
 
 # ---- isolated environment ---------------------------------------------------

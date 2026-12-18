@@ -106,6 +106,14 @@ def known_folder_path(guid: str) -> str:
     path = ctypes.c_wchar_p()
     shell32 = ctypes.WinDLL("shell32")
     ole32 = ctypes.WinDLL("ole32")
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    shell32.SHGetKnownFolderPath.argtypes = (
+        ctypes.POINTER(GUID),
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    )
+    ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
     result = shell32.SHGetKnownFolderPath(
         ctypes.byref(value), 0, None, ctypes.byref(path)
     )
@@ -113,7 +121,7 @@ def known_folder_path(guid: str) -> str:
         return path.value or "" if result == 0 else ""
     finally:
         if path:
-            ole32.CoTaskMemFree(path)
+            ole32.CoTaskMemFree(ctypes.cast(path, ctypes.c_void_p))
 
 
 def process_identity(pid: int) -> ProcessIdentity | None:
@@ -125,6 +133,26 @@ def process_identity(pid: int) -> ProcessIdentity | None:
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Explicit signatures: untyped HANDLE results are truncated to 32 bits.
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (
+        ctypes.POINTER(wintypes.FILETIME),
+    ) * 4
+    if hasattr(kernel32, "GetApplicationUserModelId"):
+        kernel32.GetApplicationUserModelId.restype = ctypes.c_long
+        kernel32.GetApplicationUserModelId.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_uint32),
+            wintypes.LPWSTR,
+        )
     process_query_limited = 0x1000
     handle = kernel32.OpenProcess(process_query_limited, False, pid)
     if not handle:
@@ -147,7 +175,7 @@ def process_identity(pid: int) -> ProcessIdentity | None:
             return None
         created_value = (created.dwHighDateTime << 32) | created.dwLowDateTime
         aumid = ""
-        length = wintypes.UINT32(0)
+        length = ctypes.c_uint32(0)
         get_aumid = getattr(kernel32, "GetApplicationUserModelId", None)
         # ERROR_INSUFFICIENT_BUFFER (122) returns the required length.
         if (

@@ -677,6 +677,14 @@ class DesktopInteractExecutor:
             return "delivered", {}
         expected = _normal_text(step["text"])
         actual = _normal_text(after.value)
+        if not actual:
+            # Documents often expose text through TextPattern, not Value.
+            try:
+                actual = _normal_text(
+                    engine.read_text(step["ref"], limit=MAX_READ_TEXT)
+                )
+            except DesktopEngineError:
+                actual = ""
         if not actual and not (before and before.value):
             # The control does not expose its text; nothing to compare.
             return "delivered", {}

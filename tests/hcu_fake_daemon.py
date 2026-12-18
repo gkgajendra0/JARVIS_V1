@@ -277,9 +277,10 @@ class FakeHcuDaemon:
                 if element is None:
                     out.append({"ref": ref, "ok": False, "code": "stale_ref"})
                 else:
-                    out.append(
-                        {"ref": ref, "ok": True, "element": copy.deepcopy(element)}
-                    )
+                    shown = copy.deepcopy(element)
+                    if shown.pop("text_only", False):
+                        shown["value"] = ""  # TextPattern-only document
+                    out.append({"ref": ref, "ok": True, "element": shown})
             return {"ok": True, "tool": "AX", "mode": "read", "read": out}
         if mode == "act":
             return self._act(args, params.get("request_id"))

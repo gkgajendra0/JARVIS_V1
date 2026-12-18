@@ -558,3 +558,14 @@ async def test_unverifiable_named_app_may_be_read_but_not_changed(monkeypatch):
     assert typed["status"] == "clarification_required", typed
     assert "could not verify" in typed["reason"]
     assert daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_text_pattern_only_document_is_verified_by_text_read(world):
+    world.daemon.windows["w1"].elements[0]["text_only"] = True
+    ctx = world.utter("Type hello.")
+    await world.step(ctx, "observe", 1, last_step=False)
+    typed = await world.step(ctx, "type", 2, element="r2", text="hello")
+    assert typed["verification"] == "state", typed
+    read = await world.step(ctx, "read", 3, element="r2")
+    assert read["text"] == "hello"
