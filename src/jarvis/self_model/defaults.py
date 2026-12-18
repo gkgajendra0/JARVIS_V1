@@ -661,14 +661,26 @@ def build_default_self_model() -> SelfModelRegistry:
         ),
         C(
             "hands.desktop",
-            "Structured desktop UI Automation and governed visual fallback.",
+            "Structured desktop UI Automation, the opt-in HCU desktop engine "
+            "and governed visual fallback.",
             (
                 "src/jarvis/capabilities/window_scoped_computer.py",
                 "src/jarvis/capabilities/visual_desktop.py",
+                "src/jarvis/capabilities/desktop_interact.py",
                 "src/jarvis/computer/executor.py",
+                "src/jarvis/computer/desktop_engine.py",
+                "src/jarvis/computer/hcu_engine.py",
+                "src/jarvis/computer/window_identity.py",
+                "src/jarvis/voice/desktop_tool.py",
+                "src/jarvis/third_party",
             ),
             parent_component_id="hands",
-            logger_prefixes=("jarvis.computer", "jarvis.capabilities.visual_desktop"),
+            logger_prefixes=(
+                "jarvis.computer",
+                "jarvis.capabilities.visual_desktop",
+                "jarvis.capabilities.desktop_interact",
+                "jarvis.voice.desktop_tool",
+            ),
         ),
         C(
             "hands.browser",

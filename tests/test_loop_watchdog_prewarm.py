@@ -82,8 +82,10 @@ def test_sdk_prewarm_removes_the_cold_import_from_first_client_construction():
     cold = _first_client_ms(prewarm=False)
     warmed = _first_client_ms(prewarm=True)
     # Measured: Linux 1,198 -> 61-130 ms; Windows CI 1,179 -> 433 ms (the rest is
-    # per-client TLS context setup, moved off the loop below).
-    assert warmed < cold - 400, (cold, warmed)
+    # per-client TLS context setup, moved off the loop below); a fast Linux CI
+    # runner 403 -> 18 ms. The import cost varies by runner, so the effect is
+    # asserted relative to this runner's own cold measurement.
+    assert warmed < cold * 0.5, (cold, warmed)
 
 
 def test_warm_up_constructs_the_planner_client_off_the_event_loop():
