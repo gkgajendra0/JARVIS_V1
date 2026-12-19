@@ -273,3 +273,10 @@ The owner chose to run JARVIS without Windows Hello and to confirm consequential
 - **Still never available through `operate_app`:** payments, sign-in and sign-out, passwords, permissions, security, settings, installs, reset or format, and power.
 - **Residual risk the owner accepted:** while the PC is unlocked, anyone the microphone hears can give everyday commands, and anyone can answer "yes". The protection is the unlocked-session requirement and the narrow confirmation window. Voice-ID for confirmations can be added later.
 
+
+## 14. Owner run on `9586bb05` (19 Dec) and fixes in `121d358c`
+
+Stage 1 passed 14/14 with no Windows Hello prompt; the voice session showed no Hello prompt either. Two voice failures, both fixed with generic rules (no app names in production code):
+
+- **"Close calculator and notepad"** went to the planner and timed out, because the bare clause "notepad" has no verb. A short clause that only names a target now shares the previous clause's verb, for the same operation only (a "close" can never become an "open"). Applies to any list of apps.
+- **"Open WhatsApp"** reported success while nothing appeared: the app was running in the tray, so the launch was skipped. `open_app` now checks for a visible window; a running app with none is activated so its window appears. Applies to every tray-resident app.
