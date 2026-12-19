@@ -807,3 +807,25 @@ async def test_spoken_mode_does_nothing_while_windows_is_locked(spoken):
     assert result["ok"] is False, result
     assert result["execution_outcome"] == "not_started"
     assert spoken.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_close_two_apps_in_one_sentence_needs_no_planner(world):
+    import json
+
+    world.utter("close calculator and notepad")
+    result = await world.tools.execute_goal(
+        operation_hint="",
+        parameters_json="{}",
+        evidence="",
+        reference="none",
+        actions_json=json.dumps(
+            [
+                {"operation": "close_app", "parameters": {"app": "Calculator"}},
+                {"operation": "close_app", "parameters": {"app": "Notepad"}},
+            ]
+        ),
+    )
+    result = getattr(result, "output", result)
+    assert result["ok"] is True, result
+    assert world.planner.calls == 0

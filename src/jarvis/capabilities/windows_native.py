@@ -936,8 +936,9 @@ class CatalogAppLifecycleBackend:
         started = time.perf_counter()
         status = ui.status(app.ui_target, check=False)
         status_ms = (time.perf_counter() - started) * 1000
-        if int(status.payload.get("exit_code", 1)) == 0:
-            # A successful live status already establishes the open-app postcondition.
+        running = int(status.payload.get("exit_code", 1)) == 0
+        if running and self._has_window(ui, app):
+            # Running with a visible window: already open, nothing to launch.
             LOGGER.info("App open stages | launched=False | status_ms=%.1f", status_ms)
             return {
                 "app": app.payload(),
@@ -945,6 +946,8 @@ class CatalogAppLifecycleBackend:
                 "running": True,
                 "stage_ms": {"status": round(status_ms, 1)},
             }
+        # Not running, or running with no window (minimised to the tray, as
+        # chat apps do): activating the app identity shows its window.
         launch_started = time.perf_counter()
         self._catalog.launch(app)
         launch_ms = (time.perf_counter() - launch_started) * 1000
@@ -968,6 +971,19 @@ class CatalogAppLifecycleBackend:
                 "wait_running": round(wait_ms, 1),
             },
         }
+
+    @staticmethod
+    def _has_window(ui, app: InstalledApp) -> bool:
+        try:
+            result = ui.list_windows(app.ui_target)
+        except Exception:  # noqa: BLE001 - unknown means "show it": activation is safe
+            return False
+        if int(result.payload.get("exit_code", 1)) != 0:
+            return False
+        records = result.payload.get("value")
+        return isinstance(records, list) and any(
+            isinstance(item, dict) for item in records
+        )
 
     def close(self, app: InstalledApp) -> dict[str, Any]:
         data = self._window_backend_factory().close(app.display_name)

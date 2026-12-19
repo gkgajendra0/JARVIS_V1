@@ -437,6 +437,7 @@ def bind(
     order: list[int] = []
     explanations: list[Corroboration] = []
     used: set[int] = set()
+    previous: tuple[str, str, dict[str, Any]] | None = None
     for clause in clauses:
         found = None
         best: Corroboration | None = None
@@ -446,6 +447,17 @@ def bind(
             result = explain_corroboration(
                 operation, parameters, clause, target_text=target_text
             )
+            if not result.ok and previous is not None and previous[0] == operation:
+                # Coordinated ellipsis: "close calculator and notepad". A
+                # clause that only names a target shares the verb of the
+                # clause before it, for the same operation only.
+                for elided in _with_shared_verb(clause, previous[1], previous[2]):
+                    retry = explain_corroboration(
+                        operation, parameters, elided, target_text=target_text
+                    )
+                    if retry.ok:
+                        result = retry
+                        break
             if result.ok:
                 found = index
                 best = result
@@ -457,7 +469,36 @@ def bind(
             return None, explanations
         used.add(found)
         order.append(found)
+        previous = (candidates[found][0], clause, candidates[found][1])
     return order, explanations
+
+
+def _with_shared_verb(
+    clause: str, previous_clause: str, previous_parameters: dict[str, Any]
+) -> list[str]:
+    """``clause`` completed with the previous clause's verb words.
+
+    Only a short clause (at most three words) that is not itself a request is
+    completed; the verb words are the previous clause minus its own target.
+    """
+
+    tokens = _normalise(clause).split()
+    if not tokens or len(tokens) > 3:
+        return []
+    target = previous_parameters.get("app")
+    if not isinstance(target, str) or not target.strip():
+        return []
+    target_tokens = set(_normalise(target).split())
+    previous_tokens = _normalise(previous_clause).split()
+    verb = [token for token in previous_tokens if token not in target_tokens]
+    if not verb or len(verb) == len(previous_tokens):
+        return []
+    position = next(
+        (i for i, token in enumerate(previous_tokens) if token in target_tokens), 0
+    )
+    before = [t for t in previous_tokens[:position] if t not in target_tokens]
+    after = [t for t in previous_tokens[position:] if t not in target_tokens]
+    return [" ".join(before + tokens + after)]
 
 
 _RANK = {"no_parse": 0, "operation_mismatch": 1, "parameter_mismatch": 2, "agreed": 3}
