@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from jarvis.performance import stages as perf_timing
+
 
 class AuditError(RuntimeError):
     pass
@@ -134,7 +136,7 @@ class SqliteAuditEventStore:
         self._connection.commit()
 
     def append(self, event: AuditEvent) -> None:
-        with self._lock:
+        with perf_timing.stage("audit_write"), self._lock:
             try:
                 self._connection.execute(
                     """

@@ -50,15 +50,22 @@ def test_hands_fallback_after_action_does_not_execute_it_twice(
     from jarvis.hands.orchestrator import HandsOrchestrator
     from jarvis.hands.planner import build_hands_planner
 
+    # Provider answers use the stable planner envelope (15 Dec 2026).
     action = {
-        "actions": [
-            {
-                "operation": "open_app",
-                "parameters": {"app": "Calculator"},
-                "evidence": "Open Calculator",
-            }
-        ],
-        "goal_complete": False,
+        "decision": "action",
+        "operation": "open_app",
+        "parameters_json": '{"app": "Calculator"}',
+        "evidence": "Open Calculator",
+        "clarification_question": None,
+        "goal_requirements_json": None,
+    }
+    complete = {
+        "decision": "complete",
+        "operation": None,
+        "parameters_json": None,
+        "evidence": None,
+        "clarification_question": None,
+        "goal_requirements_json": None,
     }
     runtime, env = shared(
         tmp_path,
@@ -69,7 +76,7 @@ def test_hands_fallback_after_action_does_not_execute_it_twice(
                 response(action),
                 APIError(status, {}),
             ],
-            "paid-private-canary": [response({"actions": [], "goal_complete": True})],
+            "paid-private-canary": [response(complete)],
         },
     )
     planner = build_hands_planner(

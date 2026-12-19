@@ -1,0 +1,855 @@
+"""Governed generic desktop interaction through a desktop execution engine.
+
+One request is one step: discover windows, observe or search a bound window,
+read a control, or perform exactly one input action. The capability runtime
+applies Authority, the one-use permit, the execution lease and auditing before
+``execute`` runs. This executor adds what only it can check at action time:
+
+* the bound window still exists with the same engine app identity, and its
+  process is still the process (image path and creation time) that was bound;
+* the target control is read live before input; its role and name decide the
+  safety rules (no blocked commands such as send/delete/save, no typing into
+  password fields, line breaks only into documents);
+* each input step carries a deterministic request id, so a duplicate dispatch
+  is answered from the engine's replay cache instead of sending input again;
+* the reported effect is honest: ``none`` only when the engine guarantees no
+  input was sent, ``unknown`` otherwise; a success is ``state``-verified only
+  when an independent read shows the requested state, else ``delivered``.
+
+There is no application-specific logic here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from jarvis.authority.types import ActionAttributes, ActionScope
+from jarvis.capabilities.execution import PreparedCapability
+from jarvis.capabilities.models import (
+    CapabilityDescriptor,
+    CapabilityKind,
+    CapabilityRequest,
+    CapabilityResult,
+    CapabilityStatus,
+)
+from jarvis.computer.desktop_engine import (
+    DesktopEngine,
+    DesktopEngineError,
+    EngineElement,
+    EngineWindow,
+)
+from jarvis.computer.window_identity import ProcessIdentity, process_identity
+
+OPERATION = "desktop_interact"
+CAPABILITY_KEY = "windows:desktop.interact"
+
+READ_ACTIONS = frozenset({"list_windows", "observe", "find", "read", "wait"})
+INPUT_ACTIONS = frozenset(
+    {"click", "type", "replace_text", "select_text", "scroll", "press_keys"}
+)
+WINDOW_ACTIONS = frozenset({"activate"})
+ACTIONS = READ_ACTIONS | INPUT_ACTIONS | WINDOW_ACTIONS
+
+MAX_TEXT = 2_000
+MAX_QUERY = 200
+MAX_CONTROLS = 60
+MAX_READ_TEXT = 4_000
+_WAIT_TIMEOUT_MS = 8_000
+
+# Commands that persist, send or delete run only after the owner confirms that
+# exact step (Windows Hello, or a spoken yes in hands-free mode): the
+# capability marks them ``owner_confirmation`` and Authority requires fresh
+# consent. Payments, sign-in, security, settings, installs and power stay
+# outside this capability whatever the owner says.
+CONSEQUENTIAL_CONTROL_TERMS = {
+    "save": "persistent_write",
+    "print": "persistent_write",
+    "download": "persistent_write",
+    "send": "external_side_effect",
+    "submit": "external_side_effect",
+    "post": "external_side_effect",
+    "publish": "external_side_effect",
+    "share": "external_side_effect",
+    "reply": "external_side_effect",
+    "upload": "external_side_effect",
+    "tweet": "external_side_effect",
+    "delete": "destructive",
+    "remove": "destructive",
+    "erase": "destructive",
+}
+BLOCKED_CONTROL_TERMS = (
+    "pay",
+    "purchase",
+    "buy",
+    "checkout",
+    "install",
+    "uninstall",
+    "sign in",
+    "sign out",
+    "log in",
+    "log out",
+    "password",
+    "permission",
+    "security",
+    "settings",
+    "reset",
+    "format",
+    "shut down",
+    "restart",
+)
+CONSEQUENCES = frozenset(CONSEQUENTIAL_CONTROL_TERMS.values())
+
+_MODIFIERS = {"CTRL", "SHIFT", "ALT"}
+_NAVIGATION_KEYS = {
+    "UP",
+    "DOWN",
+    "LEFT",
+    "RIGHT",
+    "HOME",
+    "END",
+    "PAGEUP",
+    "PAGEDOWN",
+    "PAGE_UP",
+    "PAGE_DOWN",
+    "TAB",
+    "BACKSPACE",
+    "DELETE",
+    "ESCAPE",
+    "SPACE",
+}
+# Ctrl chords limited to editing and in-app navigation. Enter is excluded
+# everywhere: in many applications it submits or sends.
+_CTRL_KEYS = {
+    "A",
+    "C",
+    "X",
+    "V",
+    "Z",
+    "Y",
+    "HOME",
+    "END",
+    "LEFT",
+    "RIGHT",
+    "S",  # save: consequential, confirmed first
+    "P",  # print: consequential, confirmed first
+}
+# Keys whose effect is consequential in general: Enter may submit or send.
+_KEY_CONSEQUENCES = {
+    ("ENTER",): "external_side_effect",
+    ("SHIFT", "ENTER"): "external_side_effect",
+    ("CTRL", "ENTER"): "external_side_effect",
+    ("CTRL", "S"): "persistent_write",
+    ("CTRL", "P"): "persistent_write",
+}
+_SINGLE_CHARACTER = re.compile(r"^[A-Z0-9]$")
+_PASSWORD_ROLES = {"password", "password text", "secure text field"}
+_TEXT_ROLES = {"textbox", "document", "text area"}
+# Controls whose presence means Enter (a typed line break) may submit.
+SUBMIT_TERMS = ("send", "submit", "post", "reply", "comment", "publish", "tweet")
+
+
+def normalize_keys(value: object) -> tuple[str, ...]:
+    """Validate one chord against the editing/navigation allowlist."""
+
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 40:
+        raise ValueError("keys must be one short chord such as CTRL+A")
+    parts = tuple(part.strip().upper() for part in raw.split("+"))
+    if not all(parts) or len(parts) > 3 or len(set(parts)) != len(parts):
+        raise ValueError("keys must be one chord such as CTRL+A")
+    *modifiers, key = parts
+    if any(item not in _MODIFIERS for item in modifiers):
+        raise ValueError("only CTRL, SHIFT and ALT may modify a key")
+    if "ALT" in modifiers:
+        raise ValueError("ALT chords are not available here")
+    if "CTRL" in modifiers:
+        if key not in _CTRL_KEYS and key != "ENTER":
+            raise ValueError(f"CTRL+{key} is not an editing or navigation chord")
+        return parts
+    if (
+        key in _NAVIGATION_KEYS
+        or key == "ENTER"
+        or (not modifiers and _SINGLE_CHARACTER.match(key) is not None)
+    ):
+        return parts
+    raise ValueError(f"{raw} is not an allowed editing or navigation key")
+
+
+def _named(term: str, label: str) -> bool:
+    return re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", label) is not None
+
+
+def blocked_control(element: EngineElement) -> str:
+    """The never-allowed term named by a control, or an empty string."""
+
+    label = " ".join(
+        part for part in (element.name, element.description) if part
+    ).casefold()
+    for term in BLOCKED_CONTROL_TERMS:
+        if _named(term, label):
+            return term
+    return ""
+
+
+def control_consequence(name: str, description: str = "") -> str:
+    """``blocked``, a consequence attribute name, or "" for an ordinary control."""
+
+    element = EngineElement(ref="r1", role="", name=name, description=description)
+    if blocked_control(element):
+        return "blocked"
+    label = " ".join(part for part in (name, description) if part).casefold()
+    # The most serious consequence named wins (delete over save, for example).
+    found = {
+        kind
+        for term, kind in CONSEQUENTIAL_CONTROL_TERMS.items()
+        if _named(term, label)
+    }
+    for kind in ("destructive", "external_side_effect", "persistent_write"):
+        if kind in found:
+            return kind
+    return ""
+
+
+def key_consequence(parts: tuple[str, ...]) -> str:
+    return _KEY_CONSEQUENCES.get(tuple(parts), "")
+
+
+def _ref(value: object, *, prefix: str = "r") -> str:
+    text = str(value or "").strip()
+    if not re.fullmatch(prefix + r"[1-9][0-9]{0,8}", text):
+        raise ValueError(f"expected an observed {prefix}N reference")
+    return text
+
+
+def _bounded_text(value: object, *, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise ValueError(f"{field} must be 1 to {limit} characters")
+    if "\x00" in value:
+        raise ValueError(f"{field} contains a NUL character")
+    return value
+
+
+def _binding(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise TypeError("a bound window is required")
+    window_ref = _ref(value.get("window_ref"), prefix="w")
+    app_ref = str(value.get("app_ref") or "")
+    if app_ref and not re.fullmatch(r"a[1-9][0-9]{0,8}", app_ref):
+        raise ValueError("invalid app reference")
+    process = value.get("process")
+    if process is not None and not isinstance(process, dict):
+        raise ValueError("invalid process identity")
+    return {
+        "window_ref": window_ref,
+        "app_ref": app_ref,
+        "title": str(value.get("title") or "")[:200],
+        "app": str(value.get("app") or "")[:120],
+        "app_id": str(value.get("app_id") or "")[:400],
+        "display_name": str(value.get("display_name") or "")[:120],
+        "process": dict(process) if isinstance(process, dict) else None,
+        "engine_instance": str(value.get("engine_instance") or ""),
+    }
+
+
+def _normal_text(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+class DesktopInteractExecutor:
+    """Execute one governed step through the configured desktop engine."""
+
+    capability_key = CAPABILITY_KEY
+    operations = (OPERATION,)
+
+    def __init__(
+        self,
+        engine_factory: Callable[[], DesktopEngine],
+        *,
+        identity_lookup: Callable[..., ProcessIdentity | None] = process_identity,
+        execution_enabled: bool = True,
+    ) -> None:
+        self._engine_factory = engine_factory
+        self._identity_lookup = identity_lookup
+        self._engine: DesktopEngine | None = None
+        self._engine_lock = threading.Lock()
+        self.descriptor = CapabilityDescriptor.create(
+            capability_id="desktop.interact",
+            source_id="windows",
+            kind=CapabilityKind.STRUCTURED_AUTOMATION,
+            name="Governed Generic Desktop Interaction",
+            description=(
+                "One observed, bounded accessibility step in a bound application "
+                "window through a persistent desktop execution engine."
+            ),
+            operations=self.operations,
+            metadata={
+                "backend": "desktop execution engine (Microsoft HCU)",
+                "raw_shell": False,
+                "browser_control": False,
+                "one_step_per_request": True,
+            },
+            execution_enabled=bool(execution_enabled),
+        )
+
+    @property
+    def engine(self) -> DesktopEngine:
+        with self._engine_lock:
+            if self._engine is None:
+                self._engine = self._engine_factory()
+            return self._engine
+
+    def close(self) -> None:
+        with self._engine_lock:
+            if self._engine is not None:
+                self._engine.close()
+                self._engine = None
+
+    # -- prepare -----------------------------------------------------------
+
+    def prepare(self, request: CapabilityRequest) -> PreparedCapability:
+        if request.operation != OPERATION:
+            raise ValueError("unsupported desktop interaction operation")
+        params = request.parameters
+        action = str(params.get("action") or "")
+        if action not in ACTIONS:
+            raise ValueError("unsupported desktop action")
+        step: dict[str, Any] = {"action": action}
+        binding: dict[str, Any] | None = None
+        if action != "list_windows":
+            binding = _binding(params.get("binding"))
+        if (
+            action in {"read", "click", "replace_text", "select_text", "scroll"}
+            or action in {"type", "press_keys"}
+            and params.get("ref")
+        ):
+            step["ref"] = _ref(params.get("ref"))
+        if action == "find":
+            query = _bounded_text(params.get("query"), field="query", limit=MAX_QUERY)
+            step["query"] = query
+            role = str(params.get("role") or "").strip()
+            if role:
+                step["role"] = role[:40]
+        if action in {"type", "replace_text"}:
+            step["text"] = _bounded_text(
+                params.get("text"), field="text", limit=MAX_TEXT
+            )
+            origin = str(params.get("text_origin") or "dictated")
+            if origin not in {"dictated", "generated"}:
+                raise ValueError("text_origin must be dictated or generated")
+            step["text_origin"] = origin
+            step["newline_safe"] = params.get("newline_safe") is True
+        if action == "select_text":
+            step["text"] = _bounded_text(
+                params.get("text"), field="text", limit=MAX_QUERY
+            )
+        consequence = ""
+        if action == "press_keys":
+            step["keys"] = list(normalize_keys(params.get("keys")))
+            consequence = key_consequence(tuple(step["keys"]))
+        if action == "click":
+            # The voice layer passes the observed control's name; the executor
+            # re-reads the live control and refuses if its consequence differs.
+            target_name = str(params.get("target_name") or "")[:160]
+            consequence = control_consequence(target_name)
+            if consequence == "blocked":
+                raise ValueError(
+                    f"{target_name!r} is outside interactive desktop control"
+                )
+            step["target_name"] = target_name
+        if consequence:
+            step["consequence"] = consequence
+        if action == "scroll":
+            direction = str(params.get("direction") or "")
+            if direction not in {"up", "down", "left", "right"}:
+                raise ValueError("scroll needs a direction")
+            step["direction"] = direction
+        if action == "wait":
+            step["text"] = _bounded_text(
+                params.get("text"), field="wait text", limit=MAX_QUERY
+            )
+        step_key = str(params.get("step_key") or "")
+        if action in INPUT_ACTIONS | WINDOW_ACTIONS and not re.fullmatch(
+            r"[A-Za-z0-9:_-]{8,120}", step_key
+        ):
+            raise ValueError("an input step requires its stable step key")
+        mutating = action in INPUT_ACTIONS | WINDOW_ACTIONS
+        target_label = (
+            (binding or {}).get("display_name") or (binding or {}).get("app") or ""
+        )
+        return PreparedCapability(
+            request=request,
+            target={
+                "strategy": "desktop_engine",
+                "action": action,
+                "app": target_label,
+                **(
+                    {"window_ref": binding["window_ref"], "app_ref": binding["app_ref"]}
+                    if binding
+                    else {}
+                ),
+                **({"ref": step["ref"]} if "ref" in step else {}),
+                **(
+                    {"owner_confirmation": True, "consequence": consequence}
+                    if consequence
+                    else {}
+                ),
+            },
+            parameters={"step": dict(step), "binding": binding},
+            material_summary=_summary(action, step, target_label),
+            attributes=ActionAttributes(
+                private_read=True,
+                reversible_local_change=mutating and not consequence,
+                persistent_write=consequence == "persistent_write",
+                external_side_effect=consequence == "external_side_effect",
+                destructive=consequence == "destructive",
+                scope=ActionScope.LIMITED,
+            ),
+            execution_payload={
+                "step": step,
+                "binding": binding,
+                "step_key": step_key,
+            },
+        )
+
+    # -- execute -----------------------------------------------------------
+
+    def _result(
+        self,
+        prepared: PreparedCapability,
+        status: CapabilityStatus,
+        started: float,
+        data: dict[str, Any],
+        reason: str = "",
+    ) -> CapabilityResult:
+        return CapabilityResult(
+            status=status,
+            capability_key=self.capability_key,
+            operation=prepared.request.operation,
+            data=data,
+            reason=reason,
+            elapsed_ms=(time.monotonic() - started) * 1000,
+            provenance=("desktop engine accessibility execution",),
+        )
+
+    def _failure(
+        self,
+        prepared: PreparedCapability,
+        started: float,
+        code: str,
+        reason: str,
+        *,
+        effect: str = "none",
+        extra: dict[str, Any] | None = None,
+    ) -> CapabilityResult:
+        return self._result(
+            prepared,
+            CapabilityStatus.FAILED,
+            started,
+            {
+                "desktop": {"code": code, **(extra or {})},
+                "effect": effect,
+                "input_emitted": {"none": False, "unknown": None}.get(effect, True),
+                "verification_passed": False,
+            },
+            reason,
+        )
+
+    def execute(self, prepared: PreparedCapability) -> CapabilityResult:
+        started = time.monotonic()
+        payload = prepared.execution_payload
+        step = dict(payload["step"])
+        binding = payload["binding"]
+        action = step["action"]
+        try:
+            engine = self.engine
+            if action == "list_windows":
+                windows = engine.windows()
+                return self._result(
+                    prepared,
+                    CapabilityStatus.SUCCEEDED,
+                    started,
+                    {
+                        "desktop": {
+                            "action": action,
+                            "windows": [_window_payload(w) for w in windows][:30],
+                            "engine_instance": engine.instance_id,
+                        },
+                        "effect": "none",
+                        "verification_passed": True,
+                    },
+                )
+            window = self._revalidate_window(engine, binding)
+            if action == "observe":
+                return self._observe(prepared, started, engine, binding, window)
+            if action == "find":
+                return self._find(prepared, started, engine, binding, step)
+            if action == "read":
+                return self._read(prepared, started, engine, step)
+            if action == "wait":
+                return self._wait(prepared, started, engine, binding, step)
+            return self._input(prepared, started, engine, binding, window, step)
+        except DesktopEngineError as exc:
+            return self._failure(
+                prepared,
+                started,
+                exc.code,
+                exc.message,
+                effect="none" if action in READ_ACTIONS else exc.effect,
+                extra={
+                    k: v
+                    for k, v in {
+                        "completed": exc.completed,
+                        "requested": exc.requested,
+                    }.items()
+                    if v is not None
+                },
+            )
+
+    def _revalidate_window(
+        self, engine: DesktopEngine, binding: dict[str, Any]
+    ) -> EngineWindow:
+        if (
+            binding.get("engine_instance")
+            and engine.instance_id
+            and binding["engine_instance"] != engine.instance_id
+        ):
+            raise DesktopEngineError(
+                "engine_restarted",
+                "the desktop engine restarted; its references are no longer valid",
+            )
+        windows = {item.ref: item for item in engine.windows()}
+        window = windows.get(binding["window_ref"])
+        if window is None:
+            raise DesktopEngineError(
+                "window_gone", "the bound window is no longer open"
+            )
+        if binding.get("app_ref") and window.app_ref != binding["app_ref"]:
+            raise DesktopEngineError(
+                "window_changed", "the bound window now belongs to another application"
+            )
+        return window
+
+    def _check_process(
+        self, binding: dict[str, Any], pid: int | None, window: EngineWindow
+    ) -> ProcessIdentity | None:
+        expected = binding.get("process")
+        identity = (
+            self._identity_lookup(pid, title=window.title, app=window.app)
+            if pid
+            else None
+        )
+        if (
+            expected
+            and identity is not None
+            and (
+                int(expected.get("pid") or 0) != identity.pid
+                or int(expected.get("created") or 0) != identity.created
+            )
+        ):
+            raise DesktopEngineError(
+                "process_changed",
+                "the application was closed or restarted since it was bound",
+            )
+        return identity
+
+    def _observe(self, prepared, started, engine, binding, window):
+        observation = engine.observe(binding["window_ref"])
+        pid = observation.window.pid if observation.window else None
+        identity = self._check_process(binding, pid, observation.window or window)
+        actionable = [
+            item
+            for item in observation.elements
+            if item.ref and (item.name or item.value or item.role in _TEXT_ROLES)
+        ]
+        controls = [item.summary() for item in actionable[:MAX_CONTROLS]]
+        return self._result(
+            prepared,
+            CapabilityStatus.SUCCEEDED,
+            started,
+            {
+                "desktop": {
+                    "action": "observe",
+                    "window": _window_payload(window),
+                    "pid": pid,
+                    "process": identity.payload() if identity else None,
+                    "controls": controls,
+                    "control_count": len(actionable),
+                    "truncated": len(actionable) > MAX_CONTROLS,
+                    "coverage_complete": observation.coverage_complete,
+                    "snapshot_id": observation.snapshot_id,
+                    "engine_instance": engine.instance_id,
+                    "timing_ms": observation.timing_ms,
+                },
+                "effect": "none",
+                "verification_passed": True,
+            },
+        )
+
+    def _find(self, prepared, started, engine, binding, step):
+        query = {"name_contains": step["query"]}
+        if step.get("role"):
+            query["role"] = step["role"]
+        search = engine.find(binding["window_ref"], query, limit=20)
+        if not search.matches and "role" not in step:
+            search = engine.find(
+                binding["window_ref"], {"text_contains": step["query"]}, limit=20
+            )
+        return self._result(
+            prepared,
+            CapabilityStatus.SUCCEEDED,
+            started,
+            {
+                "desktop": {
+                    "action": "find",
+                    "matches": [item.summary() for item in search.matches],
+                    "total": search.total,
+                    # Partial coverage or paging: absence and uniqueness are
+                    # not established by this result.
+                    "complete": search.complete,
+                    "timing_ms": search.timing_ms,
+                },
+                "effect": "none",
+                "verification_passed": True,
+            },
+        )
+
+    def _live(self, engine: DesktopEngine, ref: str) -> EngineElement:
+        reads = engine.read((ref,))
+        if not reads or not reads[0].ok or reads[0].element is None:
+            code = reads[0].code if reads else "stale_ref"
+            raise DesktopEngineError(
+                code or "stale_ref",
+                "the observed control is no longer current; observe again",
+            )
+        return reads[0].element
+
+    def _read(self, prepared, started, engine, step):
+        element = self._live(engine, step["ref"])
+        # Record values are whitespace-collapsed; the text read is exact.
+        text = element.value
+        try:
+            text = engine.read_text(step["ref"], limit=MAX_READ_TEXT) or text
+        except DesktopEngineError:
+            pass
+        return self._result(
+            prepared,
+            CapabilityStatus.SUCCEEDED,
+            started,
+            {
+                "desktop": {
+                    "action": "read",
+                    "element": element.summary(value_chars=0),
+                    "text": text[:MAX_READ_TEXT],
+                    "truncated": len(text) > MAX_READ_TEXT,
+                },
+                "effect": "none",
+                "verification_passed": True,
+            },
+        )
+
+    def _wait(self, prepared, started, engine, binding, step):
+        engine.act(
+            binding["window_ref"],
+            {"type": "wait", "text": step["text"], "timeout_ms": _WAIT_TIMEOUT_MS},
+            request_id="wait-"
+            + hashlib.sha256(repr(time.time()).encode()).hexdigest()[:16],
+        )
+        return self._result(
+            prepared,
+            CapabilityStatus.SUCCEEDED,
+            started,
+            {
+                "desktop": {"action": "wait", "text_present": True},
+                "effect": "none",
+                "verification_passed": True,
+            },
+        )
+
+    def _input(self, prepared, started, engine, binding, window, step):
+        action = step["action"]
+        ref = step.get("ref", "")
+        before: EngineElement | None = self._live(engine, ref) if ref else None
+        if before is not None and action == "click":
+            live = control_consequence(before.name, before.description)
+            if live == "blocked":
+                return self._failure(
+                    prepared,
+                    started,
+                    "blocked_control",
+                    f"{before.name!r} is outside interactive desktop control",
+                )
+            if live != step.get("consequence", ""):
+                # Not the control (or not the consequence) that was authorized.
+                return self._failure(
+                    prepared,
+                    started,
+                    "control_changed",
+                    "the control is not the one that was authorized; observe again",
+                )
+        if (
+            before is not None
+            and action in {"type", "replace_text"}
+            and (
+                before.role.casefold() in _PASSWORD_ROLES
+                or before.states.get("protected") == "true"
+            )
+        ):
+            return self._failure(
+                prepared,
+                started,
+                "protected_field",
+                "JARVIS does not type into password or protected fields",
+            )
+        if (
+            action in {"type", "replace_text"}
+            and "\n" in _normal_text(step["text"])
+            and (
+                before is None
+                or before.role.casefold() not in _TEXT_ROLES
+                or not step.get("newline_safe")
+            )
+        ):
+            return self._failure(
+                prepared,
+                started,
+                "line_break_not_allowed",
+                "a line break could submit here; type the lines separately "
+                "or ask the user to add line breaks",
+            )
+        engine_action = _engine_action(step, window)
+        request_id = (
+            "jarvis-"
+            + hashlib.sha256(
+                payload_key(prepared.execution_payload["step_key"], step).encode()
+            ).hexdigest()[:32]
+        )
+        acted = engine.act(binding["window_ref"], engine_action, request_id=request_id)
+        verification, detail = self._verify(engine, step, before, window)
+        data = {
+            "desktop": {
+                "action": action,
+                "ref": ref,
+                "verification": verification,
+                "replayed": acted.replayed,
+                "timing_ms": acted.timing_ms,
+                **detail,
+            },
+            "effect": "applied",
+            "input_emitted": acted.input_emitted,
+            "verification_passed": verification == "state",
+        }
+        if action in {"type", "replace_text"}:
+            data["desktop"]["text_origin"] = step["text_origin"]
+            data["desktop"]["characters"] = len(step["text"])
+        if verification == "mismatch":
+            return self._result(
+                prepared,
+                CapabilityStatus.FAILED,
+                started,
+                {**data, "effect": "unknown"},
+                "the input was sent but the expected state was not observed",
+            )
+        return self._result(prepared, CapabilityStatus.SUCCEEDED, started, data)
+
+    def _verify(self, engine, step, before, window) -> tuple[str, dict[str, Any]]:
+        action = step["action"]
+        if action == "activate":
+            current = {item.ref: item for item in engine.windows()}.get(window.ref)
+            return (
+                "state" if current is not None and current.active else "delivered"
+            ), {}
+        if action not in {"type", "replace_text"} or not step.get("ref"):
+            return "delivered", {}
+        try:
+            after = self._live(engine, step["ref"])
+        except DesktopEngineError:
+            return "delivered", {}
+        expected = _normal_text(step["text"])
+
+        def satisfied(actual: str) -> bool:
+            if action == "replace_text":
+                return actual == expected
+            return expected in actual
+
+        # Record values are whitespace-collapsed (HCU), so an exact match on
+        # the value is proof, and anything else is decided by the exact text
+        # read (TextPattern); a collapsed match alone is only "delivered".
+        value = _normal_text(after.value)
+        if value and satisfied(value):
+            return "state", {}
+        try:
+            exact = _normal_text(engine.read_text(step["ref"], limit=MAX_READ_TEXT))
+        except DesktopEngineError:
+            exact = ""
+        if exact:
+            return ("state" if satisfied(exact) else "mismatch"), {}
+        if not value and not (before and before.value):
+            # The control exposes no text; nothing to compare.
+            return "delivered", {}
+        collapsed = " ".join(expected.split())
+        if (value == collapsed) if action == "replace_text" else (collapsed in value):
+            return "delivered", {}
+        return "mismatch", {}
+
+
+_CONSEQUENCE_WORDS = {
+    "persistent_write": "save or print",
+    "external_side_effect": "send or submit",
+    "destructive": "delete",
+}
+
+
+def _summary(action: str, step: dict[str, Any], app: str) -> str:
+    where = app or "the bound window"
+    if step.get("consequence"):
+        what = (
+            f"press {'+'.join(step['keys'])}"
+            if action == "press_keys"
+            else f"click {step.get('target_name') or 'the control'!r}"
+        )
+        return f"{what} in {where} ({_CONSEQUENCE_WORDS[step['consequence']]})"
+    return f"Desktop {action} in {where}"
+
+
+def payload_key(step_key: str, step: dict[str, Any]) -> str:
+    return step_key + "|" + repr(sorted(step.items()))
+
+
+def _window_payload(window: EngineWindow) -> dict[str, Any]:
+    return {
+        "window_ref": window.ref,
+        "title": window.title[:160],
+        "app": window.app,
+        "app_ref": window.app_ref,
+        "active": window.active,
+    }
+
+
+def _engine_action(step: dict[str, Any], window: EngineWindow) -> dict[str, Any]:
+    action = step["action"]
+    if action == "click":
+        return {"type": "click", "ref": step["ref"]}
+    if action == "type":
+        out = {"type": "type", "text": step["text"]}
+        if step.get("ref"):
+            out["ref"] = step["ref"]
+        return out
+    if action == "replace_text":
+        return {"type": "set_value", "ref": step["ref"], "value": step["text"]}
+    if action == "select_text":
+        return {"type": "select", "ref": step["ref"], "text": step["text"]}
+    if action == "scroll":
+        return {"type": "scroll", "ref": step["ref"], "direction": step["direction"]}
+    if action == "press_keys":
+        out = {"type": "keypress", "keys": list(step["keys"])}
+        if step.get("ref"):
+            out["ref"] = step["ref"]
+        return out
+    if action == "activate":
+        return {"type": "activate", "ref": window.ref}
+    raise ValueError("unsupported desktop input action")

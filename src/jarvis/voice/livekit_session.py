@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+from collections import OrderedDict
 from collections.abc import Callable
+from typing import Any
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -22,6 +26,7 @@ from livekit.agents import (
 )
 from livekit.agents.llm import ChatMessage
 from livekit.plugins import google, openai
+from livekit.plugins.google.realtime import realtime_api as google_realtime_api
 from openai.types.beta.realtime.session import TurnDetection
 from openai.types.realtime import RealtimeTruncationRetentionRatio
 from openai.types.realtime.realtime_truncation_retention_ratio import TokenLimits
@@ -42,6 +47,8 @@ from jarvis.voice.voice_output_safety import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+_RESPONSE_HANDLE_LIMIT = 64
 
 AcceptedTurnObserver = Callable[[ConversationTurn], None]
 ConversationCloseObserver = Callable[[], None]
@@ -151,7 +158,9 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             options["conn_options"] = APIConnectOptions(max_retry=0)
             # A fresh model starts with no resumption handle from another project.
             options["session_resumption"] = google_types.SessionResumptionConfig()
-        model = google.realtime.RealtimeModel(
+        # Model-initiated generations must not cancel executing tools
+        # (livekit/agents#8003); see JarvisGeminiRealtimeSession below.
+        model = realtime_model_class(google.realtime.RealtimeModel)(
             model=config.gemini_realtime_model if target is None else target.model_id,
             voice=config.gemini_realtime_voice,
             api_key=api_key,
@@ -170,7 +179,7 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
                         google_types.EndSensitivity.END_SENSITIVITY_LOW
                     ),
                     prefix_padding_ms=300,
-                    silence_duration_ms=800,
+                    silence_duration_ms=realtime_silence_duration_ms(),
                 ),
                 activity_handling=(
                     google_types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
@@ -204,6 +213,26 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             interrupt_response=True,
         ),
     )
+
+
+ENDPOINT_SILENCE_ENV = "JARVIS_GEMINI_SILENCE_MS"
+DEFAULT_ENDPOINT_SILENCE_MS = 800
+
+
+def realtime_silence_duration_ms() -> int:
+    """Gemini end-of-speech silence; default unchanged (800 ms).
+
+    ``JARVIS_GEMINI_SILENCE_MS`` exists only for the acceptance A/B of shorter
+    endpointing against Hindi/Hinglish mid-sentence pauses (bounded 400-1200 ms).
+    """
+
+    raw = os.environ.get(ENDPOINT_SILENCE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_ENDPOINT_SILENCE_MS
+    value = int(raw)
+    if not 400 <= value <= 1200:
+        raise ValueError("Gemini endpoint silence must be between 400 and 1200 ms")
+    return value
 
 
 def require_blocking_realtime_tools(llm) -> None:
@@ -264,11 +293,206 @@ class LiveKitConversationBridge:
         self._transcript_committed_user_turn_ids: set[str] = set()
         self._accepted_turn_observers: list[AcceptedTurnObserver] = []
         self._close_observers: list[ConversationCloseObserver] = []
+        # Bounded view of recent response handles, used only to map a tool call
+        # back to the response that issued it. Handles hold their own items.
+        self._response_handles: OrderedDict[str, Any] = OrderedDict()
+        self._explicit_causes: dict[str, int] = {}
+        # >0 while Jarvis itself requests a system utterance (speech_created is
+        # emitted synchronously inside generate_reply).
+        self._system_replies = 0
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("conversation_item_added", self._on_conversation_item_added)
+        session.on("speech_created", self._on_speech_created)
+        session.on("function_tools_executed", self._on_function_tools_executed)
+        session.on("agent_state_changed", self._on_agent_state_changed)
         session.on("error", self._on_error)
         session.on("close", self._on_close)
         _note_instructions_sent(session)
+
+    def _on_speech_created(self, event) -> None:
+        # ``say`` (scripted/system audio) never acquires request authority, and
+        # nothing created while the transport is being replaced is bound.
+        if self._transport_paused or getattr(event, "source", None) != "generate_reply":
+            return
+        handle = event.speech_handle
+        speech_id = getattr(handle, "id", None)
+        if not isinstance(speech_id, str):
+            return
+        self._response_handles[speech_id] = handle
+        while len(self._response_handles) > _RESPONSE_HANDLE_LIMIT:
+            self._response_handles.popitem(last=False)
+        # Provider-initiated handles may be continuations of earlier tool
+        # results; Jarvis's own generate_reply requests receive whichever
+        # generation the plugin gets next. Both are bound by the conversation's
+        # outstanding-cause rule, never by arrival order.
+        # Only an event that says it was requested through generate_reply is an
+        # explicit reply; anything else is treated as provider-initiated.
+        explicit = getattr(event, "user_initiated", False) is True
+        if explicit and self._system_replies > 0:
+            self.conversation.bind_system_reply(speech_id)
+            return
+        cause_id = self.conversation.bind_response_request(
+            speech_id, provider_initiated=not explicit, explicit_reply=explicit
+        )
+        if cause_id is not None:
+            self._explicit_causes[speech_id] = cause_id
+            while len(self._explicit_causes) > _RESPONSE_HANDLE_LIMIT:
+                # Forgetting the handle only loses an early retirement; the
+                # conversation still holds the cause (fails closed).
+                self._explicit_causes.pop(next(iter(self._explicit_causes)))
+            add_done_callback = getattr(handle, "add_done_callback", None)
+            if callable(add_done_callback):
+                add_done_callback(self._explicit_reply_done)
+
+    @contextlib.contextmanager
+    def system_reply(self):
+        """Mark the generate_reply issued inside as a system utterance."""
+
+        self._system_replies += 1
+        try:
+            yield
+        finally:
+            self._system_replies -= 1
+
+    def _explicit_reply_received(self, speech_id: str) -> None:
+        cause_id = self._explicit_causes.pop(speech_id, None)
+        if cause_id is not None:
+            self.conversation.retire_cause(cause_id)
+
+    def _explicit_reply_done(self, handle) -> None:
+        # Completed without error and uninterrupted: it received and finished
+        # its generation. Otherwise a generation may still be on its way.
+        speech_id = getattr(handle, "id", None)
+        exception = getattr(handle, "exception", lambda: None)()
+        if exception is None and getattr(handle, "interrupted", True) is False:
+            self._explicit_reply_received(speech_id)
+
+    def _on_agent_state_changed(self, event) -> None:
+        # Audio of an explicit reply is playing: it has its generation.
+        if getattr(event, "new_state", None) != "speaking":
+            return
+        current = getattr(self.livekit_session, "current_speech", None)
+        speech_id = getattr(current, "id", None)
+        if isinstance(speech_id, str):
+            self._explicit_reply_received(speech_id)
+
+    def _origin_speech_id(self, call_id: str) -> str | None:
+        for speech_id, handle in reversed(self._response_handles.items()):
+            for item in getattr(handle, "chat_items", ()):
+                if (
+                    getattr(item, "type", None) == "function_call"
+                    and getattr(item, "call_id", None) == call_id
+                ):
+                    return speech_id
+        return None
+
+    def _realtime_model(self):
+        try:
+            agent = self.livekit_session.current_agent
+        except (AttributeError, RuntimeError):
+            agent = None
+        return getattr(agent, "llm", None) or getattr(self.livekit_session, "llm", None)
+
+    def _realtime_session(self):
+        try:
+            return self.livekit_session.current_agent.realtime_llm_session
+        except (AttributeError, RuntimeError):
+            return None
+
+    def _tool_options(self):
+        """Plugin options, through Jarvis's model wrappers (bounded depth)."""
+        model = self._realtime_model()
+        options = getattr(model, "_opts", None)
+        for _ in range(4):  # Jarvis wraps the plugin model (GuardedGeminiRealtimeModel)
+            if options is not None:
+                break
+            model = getattr(model, "inner", None)
+            options = getattr(model, "_opts", None)
+        return options
+
+    def _results_sent_silent_when_unreplied(self) -> bool:
+        """Gemini receives no-reply results as SILENT (documented: no generation).
+
+        Mirrors the installed plugin: SILENT is used only for NON_BLOCKING tools
+        outside Vertex AI; BLOCKING results are always answered.
+        """
+        options = self._tool_options()
+        behavior = getattr(options, "tool_behavior", None)
+        behavior = str(getattr(behavior, "value", behavior)).upper()
+        return (
+            options is not None
+            and getattr(options, "vertexai", True) is False
+            and behavior == "NON_BLOCKING"
+        )
+
+    def _provider_continues(self, event) -> bool:
+        """Whether the provider will generate a new response for these results.
+
+        LiveKit reuses the original handle when it requests the tool reply
+        itself (no automatic reply generation), so identity is already exact.
+        Gemini answers every BLOCKING result, and NON_BLOCKING results unless
+        they asked for no reply (sent SILENT). Unknown configuration: assume it
+        continues, which only withholds authority.
+        """
+        capabilities = getattr(self._realtime_model(), "capabilities", None)
+        if getattr(capabilities, "auto_tool_reply_generation", True) is False:
+            return False
+        if getattr(event, "has_tool_reply", True):
+            return True
+        return not self._results_sent_silent_when_unreplied()
+
+    def _results_not_yet_sent(self, outputs) -> bool:
+        """True only when the provider demonstrably has not received them.
+
+        The plugin reads ``reply_required`` and adopts the items into the
+        session's chat context in one synchronous step when it sends them, so
+        their absence from that context means a change now still applies.
+        Unknown session state counts as sent.
+        """
+        rt_session = self._realtime_session()
+        if rt_session is None:
+            return False
+        try:
+            items = rt_session.chat_ctx.items
+        except Exception:  # noqa: BLE001 - unknown provider state counts as sent
+            return False
+        ids = {getattr(item, "id", None) for item in items}
+        return not any(getattr(output, "id", None) in ids for output in outputs)
+
+    def _on_function_tools_executed(self, event) -> None:
+        if self._transport_paused:
+            return
+        calls = tuple(getattr(event, "function_calls", ()) or ())
+        if not calls:
+            return
+        origins = tuple(
+            self._origin_speech_id(call_id)
+            if isinstance(call_id := getattr(call, "call_id", None), str)
+            else None
+            for call in calls
+        )
+        for origin in origins:
+            if origin is not None:
+                # An explicit reply that issued tool calls has its generation.
+                self._explicit_reply_received(origin)
+        if not self._provider_continues(event):
+            return
+        outputs = tuple(getattr(event, "function_call_outputs", ()) or ())
+
+        def silence() -> bool:
+            if not (
+                self._results_sent_silent_when_unreplied()
+                and self._results_not_yet_sent(outputs)
+            ):
+                return False
+            for output in outputs:
+                output.reply_required = False
+            LOGGER.info(
+                "Stale tool results will be sent SILENT | calls=%s", len(outputs)
+            )
+            return True
+
+        self.conversation.note_tool_results(origins, silence=silence)
 
     def project_accepted_context(self):
         from livekit.agents import ChatContext
@@ -300,6 +524,11 @@ class LiveKitConversationBridge:
         if self.conversation.status is not ConversationStatus.ACTIVE:
             raise RuntimeError("Canonical conversation is no longer active")
         self.transport_epoch += 1
+        self.conversation.invalidate_response_requests()
+        self._explicit_causes.clear()
+        recovery = getattr(self, "silent_audio_recovery", None)
+        if recovery is not None:
+            recovery.invalidate()
         self._transport_paused = True
         return self.transport_epoch
 
@@ -564,6 +793,8 @@ def create_voice_session(
         config.ai_provider == "gemini"
         and routing_runtime is not None
         and routing_runtime.config.enabled
+        # Paid Hands planning (scope "hands") never changes the Live session.
+        and routing_runtime.config.paid_scope == "all"
     ):
         from jarvis.voice.gemini_transport import (
             GeminiTransportState,
@@ -582,7 +813,10 @@ def create_voice_session(
         vad=create_user_activity_vad(),
         turn_handling=TurnHandlingOptions(
             turn_detection=None,
-            interruption={"enabled": True},
+            # resume_false_interruption needs an output that can pause; the
+            # MediaDevices renderer cannot, so LiveKit ignored it with a warning
+            # on every session start. Disabled explicitly (same behaviour).
+            interruption={"enabled": True, "resume_false_interruption": False},
             preemptive_generation={"enabled": False},
         ),
     )
@@ -658,3 +892,103 @@ def create_voice_session(
             configure_handoff_diagnostics(handoff, diagnostic_plan)
         bridge.add_close_observer(handoff.close)
     return livekit_session, bridge
+
+
+# ---- Model-initiated Gemini generations are not user barge-ins ---------------
+# Gemini Live generations started by the model are not user barge-ins.
+#
+# livekit-plugins-google 1.8.3 (``RealtimeSession._start_new_generation``) emits a
+# synthetic ``input_speech_started`` whenever the server starts a generation that
+# ``generate_reply`` did not request, "to interrupt the previous audio playout".
+# The plugin ends a generation as soon as the model calls a tool, so any later model
+# output (speech, a transcript, another tool call) arrives as such a generation.
+# ``AgentActivity`` treats the synthetic event as user speech and calls
+# ``interrupt()``, which also interrupts *background* speeches, i.e. handles whose
+# tools are still executing. The executing tool's handle is marked interrupted,
+# its result is never returned to Gemini, and JARVIS's request lease (which
+# requires a non-interrupted handle) reports the current request as superseded.
+#
+# Physical evidence (7bcfc770, 15 Dec 2026): a model reply started while the
+# current Hands request was planning, ``clear_buffer`` ran with no user speech,
+# and the request was "superseded during orchestration". Reproduced with the real
+# ``AgentSession`` and the real plugin session (tests/test_gemini_generation.py).
+# Upstream: livekit/agents#8003 (open; "a model-initiated generation is not a user
+# barge-in"), #8925, PR #8265 (open; skips the event for tool continuations).
+#
+# This correction keeps every *user* signal:
+# * a server ``interrupted`` (Gemini's own VAD heard the user) still emits it;
+# * a generation the server starts for new user input transcription still emits it;
+# * ``generate_reply`` generations are unchanged (the plugin never emits there);
+# * JARVIS's local activity epoch and local barge-in are untouched.
+# Only a generation triggered by model output or a tool call skips the synthetic
+# event, so its speech is queued behind the current one instead of cancelling it.
+
+# The override relies on these private plugin members; the version is pinned in
+# pyproject.toml and asserted by the regression test.
+VALIDATED_PLUGIN_VERSION = "1.8.3"
+
+
+def _user_input_evidence(response: google_types.LiveServerMessage) -> bool:
+    """True when the message that starts a generation carries only user input."""
+
+    if response.tool_call:
+        return False
+    content = response.server_content
+    if content is None:
+        return False
+    if content.model_turn:
+        return False
+    if content.output_transcription and content.output_transcription.text:
+        return False
+    return bool(content.input_transcription and content.input_transcription.text)
+
+
+class JarvisGeminiRealtimeSession(google_realtime_api.RealtimeSession):
+    _jarvis_generation_from_user_input = False
+
+    def _is_new_generation(self, resp: google_types.LiveServerMessage) -> bool:
+        new = super()._is_new_generation(resp)
+        if new:
+            self._jarvis_generation_from_user_input = _user_input_evidence(resp)
+        return new
+
+    def _start_new_generation(self) -> None:
+        requested = (
+            self._pending_generation_fut is not None
+            and not self._pending_generation_fut.done()
+        )
+        if requested or self._jarvis_generation_from_user_input:
+            super()._start_new_generation()
+            return
+        # Shadow the bound method for this one call only: the plugin's only call
+        # inside _start_new_generation is the synthetic barge-in.
+        self._handle_input_speech_started = _no_barge_in  # type: ignore[method-assign]
+        try:
+            super()._start_new_generation()
+        finally:
+            del self._handle_input_speech_started
+        LOGGER.info(
+            "Model-initiated Gemini generation queued without a synthetic barge-in"
+        )
+
+
+def _no_barge_in() -> None:
+    return None
+
+
+class JarvisGeminiRealtimeModel(google.realtime.RealtimeModel):
+    def session(
+        self, *, turn_detection_disabled: bool = False
+    ) -> JarvisGeminiRealtimeSession:
+        del turn_detection_disabled  # same as the plugin: Gemini owns turn detection
+        session = JarvisGeminiRealtimeSession(self)
+        self._sessions.add(session)
+        return session
+
+
+def realtime_model_class(current: type) -> type:
+    """The corrected model unless the plugin class was replaced (test seams)."""
+
+    if current is google_realtime_api.RealtimeModel:
+        return JarvisGeminiRealtimeModel
+    return current

@@ -368,7 +368,22 @@ def _gemini_pressure_metadata(
                 _retry_seconds(headers.get("Retry-After", headers.get("retry-after")))
                 or retry_after
             )
+        # Typed planner evidence (jarvis.hands.provider_limits.ProviderRateLimited)
+        # already parsed from the same documented RPC details.
+        scope = getattr(error, "quota_scope", None)
+        if isinstance(scope, str):
+            if scope == "per_day":
+                period = "day"
+            retry_after = _retry_seconds(getattr(error, "retry_after_s", None)) or (
+                retry_after
+            )
         payload = getattr(error, "details", None)
+        if not isinstance(payload, dict):
+            # Interactions-API errors (google.genai._gaos APIStatusError) carry the
+            # same google.rpc error JSON as ``body``, not ``details``. Without this
+            # a daily free-tier 429 on the default transport was treated as an
+            # unknown-period limit and re-probed every 1-15 minutes.
+            payload = getattr(error, "body", None)
         if not isinstance(payload, dict):
             continue
         payload = payload.get("error", payload)
@@ -410,3 +425,93 @@ def _retry_seconds(value: object) -> float | None:
     except ValueError:
         return None
     return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+# --- Received provider HTTP errors (evidence, billing) ------------------------
+
+# "If your request fails with a 400 or 500 error, you won't be charged for the
+# tokens used." (ai.google.dev/gemini-api/docs/billing, FAQ "Am I charged for
+# failed requests?", checked 2026-12-15). Nothing else is assumed unbilled.
+GEMINI_UNBILLED_HTTP_STATUSES = frozenset({400, 500})
+
+
+def _sdk_http_error_classes() -> tuple[type, ...]:
+    import importlib
+
+    classes: list[type] = []
+    for module, name in (
+        ("google.genai.errors", "APIError"),
+        ("google.genai._gaos.lib.compat_errors", "APIStatusError"),
+    ):
+        try:
+            classes.append(getattr(importlib.import_module(module), name))
+        except (ImportError, AttributeError):  # SDK absent in some environments
+            continue
+    return tuple(classes)
+
+
+def received_http_status(error: object) -> int | None:
+    """Status of an HTTP response the provider SDK actually RECEIVED, else None.
+
+    Only an SDK HTTP error class that carries the response object counts: a
+    timeout, a dropped connection, a local exception or a mere status-like
+    attribute never does.
+    """
+
+    classes = _sdk_http_error_classes()
+    if not classes:
+        return None
+    for item in _error_chain(error):
+        if not isinstance(item, classes):
+            continue
+        response = getattr(item, "response", None)
+        if response is None:
+            continue
+        for attribute in ("status_code", "status"):
+            status = getattr(response, attribute, None)
+            if isinstance(status, int) and not isinstance(status, bool):
+                return status if 100 <= status <= 599 else None
+    return None
+
+
+def gemini_confirmed_unbilled_rejection(error: object) -> bool:
+    """The provider answered with a documented unbilled status (400 or 500)."""
+
+    return received_http_status(error) in GEMINI_UNBILLED_HTTP_STATUSES
+
+
+def provider_error_summary(error: object) -> dict[str, Any]:
+    """Sanitized, content-light provider error details for logs and reports.
+
+    Keeps the received HTTP status, the provider's status enum (e.g.
+    ``INVALID_ARGUMENT``) and a short message with quoted text and key-like
+    tokens redacted. Never includes request content or credentials.
+    """
+
+    import re
+
+    chain = _error_chain(error)
+    summary: dict[str, Any] = {
+        "error_type": type(error).__name__,
+        "http_status": received_http_status(error),
+    }
+    provider_status = None
+    message = None
+    for item in chain:
+        body = getattr(item, "body", None)
+        details = getattr(item, "details", None)
+        for candidate in (body, details):
+            if isinstance(candidate, dict):
+                inner = candidate.get("error", candidate)
+                if isinstance(inner, dict):
+                    provider_status = provider_status or inner.get("status")
+                    message = message or inner.get("message")
+        provider_status = provider_status or getattr(item, "status", None)
+        message = message or getattr(item, "message", None)
+    if isinstance(provider_status, str):
+        summary["provider_status"] = provider_status[:64]
+    if isinstance(message, str) and message:
+        text = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "<key>", message)
+        text = re.sub(r"\"[^\"]{0,400}\"|'[^']{0,400}'", "<quoted>", text)
+        summary["message"] = " ".join(text.split())[:300]
+    return summary

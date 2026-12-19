@@ -1,0 +1,15 @@
+{
+  "name": "hcu_sdk",
+  "source": "https://github.com/microsoft/Hybrid-Computer-Use",
+  "path": "sdk/python/hcu_sdk",
+  "commit": "3dce91a97018837ea4bf5522924e6851ec2cb4a0",
+  "upstream_version": "1.0.1",
+  "license": "MIT",
+  "modified": false,
+  "omitted_upstream_files": ["code.py", "ptc.py"],
+  "files": {
+    "__init__.py": "0cfb593951b419e178bfe7a02e2f8d21e79925f657e5ef26cd0fd5f9867dde77",
+    "_windows_socket.py": "92aa24bb6e3d8f2f97b8f5b1dcd5717d1de2ad4cdc3da85b7efb80358f8c940e",
+    "LICENSE": "00c4af1890432e7972d4e760d99d870edcfd4734f8697166257a780326a5867d"
+  }
+}
