@@ -890,3 +890,61 @@ async def test_repeated_duplicates_are_answered_silently(world, monkeypatch):
     second = await world.tools.operate_app(ctx, action="observe", step_number=1)
     assert isinstance(second, ToolResult) and second.reply_required is False
     assert second.output["status"] == "already_handled"
+
+
+def _open_only(app):
+    import json
+
+    return json.dumps([{"operation": "open_app", "parameters": {"app": app}}])
+
+
+async def _goal(world, text, actions_json):
+    world.utter(text)
+    result = await world.tools.execute_goal(
+        operation_hint="open_app",
+        parameters_json="{}",
+        evidence="",
+        reference="none",
+        actions_json=actions_json,
+    )
+    return getattr(result, "output", result)
+
+
+@pytest.mark.asyncio
+async def test_open_then_in_app_steps_hand_back_to_live_without_planner(world):
+    # Owner run 19 Dec: "Open WhatsApp. Then search for ... and then open the
+    # chat." went to the planner and timed out.
+    result = await _goal(
+        world,
+        "Open Fictional Chat. Then search for Akash and then open the chat.",
+        _open_only("Fictional Chat"),
+    )
+    assert result["ok"] is True, result
+    assert result["completion_mode"] == "in_app_handoff"
+    assert result["request_complete"] is False
+    assert result["remaining_steps"] == ["search for akash", "open the chat"]
+    assert "operate_app" in result["guidance"]
+    assert world.planner.calls == 0
+    # Live continues inside the app it just opened, without naming it again.
+    ctx = _new_request(world)
+    observed = await world.step(ctx, "observe", 1, app="Fictional Chat")
+    assert observed["status"] == "succeeded", observed
+    assert "next" in observed
+
+
+@pytest.mark.asyncio
+async def test_a_second_app_action_is_not_handed_to_live(world):
+    # "... then open Calculator" names an installed app: an app-level action
+    # the model did not propose, so nothing runs on a partial proposal.
+    result = await _goal(
+        world, "Open Fictional Chat then open Calculator", _open_only("Fictional Chat")
+    )
+    assert result.get("completion_mode") != "in_app_handoff"
+    assert world.planner.calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_system_action_after_the_app_is_not_handed_to_live(world):
+    result = await _goal(world, "Open Notepad and mute", _open_only("Notepad"))
+    assert result.get("completion_mode") != "in_app_handoff"
+    assert world.planner.calls >= 1

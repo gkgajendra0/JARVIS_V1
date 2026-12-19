@@ -289,3 +289,13 @@ Stage 1 passed 14/14. In voice, "close calculator and notepad" closed both in 22
 - **A retry loop.** After "Search for Akash Thakur", a breath or echo interrupted the first `operate_app` step (`superseded`, nothing typed). Gemini re-called the identical step about 60 times in 30 seconds; each was refused as a duplicate, and the loop ended with the conversation's tool authority paused, so the next request ("open chat … in WhatsApp") was dropped. Two fixes:
   - a step stopped by speech activity that produced no new instruction may run once more, after the activity has settled for 1.5 s with no newer transcript;
   - from the second identical repeat on, the duplicate is answered silently (no reply requested), so the model cannot keep re-calling.
+
+## 16. Multi-step requests without the planner (owner decision, 19 Dec)
+
+Owner run on `e09f0b88`: single steps worked (two apps closed in 0.18 s, WhatsApp opened, "open chat of Akash Singh Thakur" completed inside WhatsApp with no app-specific code). Every request chaining an app action with steps inside the app ("Open WhatsApp. Then search for … and open the chat") went to the cloud planner, which timed out at 8 s on the free key.
+
+Following the design used by current voice desktop agents (fixed actions run locally; a single live model acts step by step, with no separate planner), the owner chose:
+
+- **In-app handoff.** When the realtime model's proposal covers the leading clauses (e.g. `open_app WhatsApp`), and every remaining clause is a step inside an app, JARVIS runs the corroborated leading actions and returns `remaining_steps` with `completion_mode="in_app_handoff"` (never answered silently). Gemini Live then carries them out with `operate_app`, one governed step at a time. A remaining clause that is another app-level action (an installed app's name, or a system action such as mute) keeps the previous route; nothing runs on a partial proposal.
+- **Fewer wasted steps.** Observe, find and list_windows results carry a `next` hint (act on the refs; do not re-observe or re-list just to check), and the instructions say how to search inside an app.
+- Unchanged: Authority/OPA on every step, spoken confirmation for consequential controls, blocked domains, no new provider or spend. The planner remains as a fallback but no in-app request waits on it.

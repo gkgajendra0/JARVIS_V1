@@ -829,6 +829,7 @@ class HandsGoalAgentTools:
         evidence: str,
         reference: str,
         actions_json: str,
+        clauses_text: str | None = None,
     ) -> dict[str, object] | None:
         """Admit the realtime model's structured proposal(s) without cloud planning.
 
@@ -848,9 +849,32 @@ class HandsGoalAgentTools:
             LOGGER.info("Hands live proposal not used | reason=%s", parsed)
             return None
         admission = await asyncio.to_thread(
-            admit, parsed, turn.text, proposable=LIVE_PROPOSABLE_OPERATIONS
+            admit,
+            parsed,
+            clauses_text if clauses_text is not None else turn.text,
+            proposable=LIVE_PROPOSABLE_OPERATIONS,
         )
         if not admission.ok:
+            handoff = None
+            if clauses_text is None:
+                handoff = await self._in_app_handoff(
+                    admission=admission,
+                    parsed=parsed,
+                    orchestrator=orchestrator,
+                    turn=turn,
+                    generation=generation,
+                    recent_user_turns=recent_user_turns,
+                    is_current=is_current,
+                    ledger=ledger,
+                    governed_ledger=governed_ledger,
+                    operation_hint=operation_hint,
+                    parameters_json=parameters_json,
+                    evidence=evidence,
+                    reference=reference,
+                    actions_json=actions_json,
+                )
+            if handoff is not None:
+                return handoff
             LOGGER.info(
                 "Hands live proposal not admitted | reason=%s", admission.reason
             )
@@ -1064,6 +1088,75 @@ class HandsGoalAgentTools:
             resolved=resolved,
             mode="live_plan_context" if contextual else "live_plan",
         )
+
+    async def _in_app_handoff(
+        self, *, admission, parsed, turn, **kwargs: object
+    ) -> dict[str, object] | None:
+        """Requests like "open WhatsApp, then search Akash and open his chat".
+
+        The leading clauses are app actions the realtime model proposed and the
+        grammar corroborates; the rest are steps INSIDE an app, which the
+        realtime model carries out itself with ``operate_app``, one governed
+        step at a time. Nothing waits on the cloud planner. Returns ``None``
+        (nothing ran) whenever the request does not have exactly that shape.
+        """
+
+        if self._desktop is None or not admission.category.startswith("count_mismatch"):
+            return None
+        clauses = admission.clauses
+        lead, rest = clauses[: len(parsed)], clauses[len(parsed) :]
+        if not lead or not rest:
+            return None
+        for clause in rest:
+            command = parse_canonical_command(clause)
+            if command is None or command.kind == "stop":
+                continue
+            target = command.parameters.get("app")
+            # "open the chat" parses as opening an app called "the chat"; it is
+            # an app-level action only if that app is installed.
+            if (
+                command.kind == "action"
+                and isinstance(target, str)
+                and not await self._desktop.names_installed_app(target)
+                and not await self._desktop.names_installed_app(
+                    target.removeprefix("the ").strip()
+                )
+            ):
+                continue
+            # Another app-level action ("... and mute"): not an in-app step.
+            return None
+        result = await self._execute_live_proposals(
+            turn=turn,
+            clauses_text=". ".join(lead),
+            **kwargs,
+        )
+        if result is None:
+            return None
+        LOGGER.info(
+            "Hands in-app handoff | leading_actions=%s | remaining_steps=%s | ok=%s",
+            len(lead),
+            len(rest),
+            result.get("ok"),
+        )
+        if result.get("ok") is not True or result.get("status") != "succeeded":
+            return result
+        return {
+            **result,
+            # Not a direct completion: the request continues, so it is never
+            # answered silently.
+            "completion_mode": "in_app_handoff",
+            "request_complete": False,
+            "remaining_steps": list(rest),
+            "guidance": (
+                "Done: "
+                + "; ".join(lead)
+                + ". The request is NOT finished. Carry out the remaining steps "
+                "now with operate_app, one step at a time and in this order: "
+                + " | ".join(rest)
+                + ". Do not call execute_goal again for this request, and do "
+                "not speak until the last step is done or a step fails."
+            ),
+        }
 
     async def _execute_live_plan(
         self,
