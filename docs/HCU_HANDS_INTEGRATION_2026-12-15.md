@@ -230,3 +230,32 @@ Three root causes, each confirmed in HCU source and fixed in the next commit:
 2. **Multi-line draft reported as a mismatch (N5); N6 and N8 cascaded from it.** HCU record values collapse all whitespace (`normalizedTreeText`). Verification and reads now use HCU's exact text read. After an unknown result the harness observes again before acting, as Live is instructed to.
 3. **Engine restart not recovered (R1).** The SDK raises `DaemonUnavailable` before sending when the daemon has stopped. The engine now restarts the daemon and retries once, which is safe because nothing was sent.
 
+## 12. Owner runs on `74bd1039` (18–19 Dec)
+
+**Stage 1:** 13/13 passed on real Windows, twice.
+
+- Warm discovery: 9–12 ms.
+- Clicks: 230–400 ms.
+- Verified text replacements: about 550–700 ms (above the 300 ms target).
+- Real Calculator: 3 × 15 = 45 by observed refs.
+- Engine-restart recovery: passed.
+
+**Voice (Gemini Live, no planner for in-app steps):**
+
+- Native open and close stayed silent at 80–750 ms.
+- "Remove all the contents in the notepad" became observe → CTRL+A → BACKSPACE, then a spoken confirmation.
+- "Type hello world" was verified (`state`) and silent in 549 ms.
+- "Save this file" was refused, by design (CTRL+S and the Save control are blocked).
+- "Click on file" opened the File menu.
+
+**Failure:** follow-ups after an app opened through JARVIS were refused when Live carried the app name over ("Select first profile" after "Open Chrome"; "Now click on play" after "Open Vodka"). The resolver requires the app to be named in the latest words, and in the second case it fuzzy-matched "click" to Clock. Live then fell back to the planner, which timed out at 8 s.
+
+**Fix:** a model-supplied app that is the bound app, or the app just opened through JARVIS, is accepted as context. Any other app still needs the owner's words.
+
+**Open owner decisions:**
+
+- **Confirmation for consequential actions.** Save, send and delete are blocked today; a hands-free design needs them allowed after a spoken confirmation or Windows Hello.
+- **Windows Hello once per voice session.** Each new wake started a new Authority session: 8.7 s and 6.4 s prompts in this run.
+- **Secondary planner timeouts.** These persist on the free key (8 s, no response headers).
+- **Garbled transcripts.** A garbled transcript ("nós") was acted on as a read-only observe plus a blocked Save click.
+

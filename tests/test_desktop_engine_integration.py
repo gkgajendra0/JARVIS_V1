@@ -602,3 +602,28 @@ async def test_missing_element_asks_for_an_observation(world):
     result = await world.step(ctx, "click", 1)
     assert result["status"] == "clarification_required", result
     assert "observe" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_may_name_the_app_just_opened_without_repeating_it(world):
+    # Owner run: "Open Chrome." then "Select first profile." with app="Chrome"
+    # from Live was refused because the latest words did not name the app.
+    world.daemon.active = "w2"
+    opened = await world.say("Open Calculator.", hint="open_app")
+    assert opened["ok"] is True, opened
+    ctx = world.utter("Now click on clear.")  # "click" must not match an app
+    observed = await world.step(ctx, "observe", 1, app="calculator", last_step=False)
+    assert observed["ok"] is True and observed["app"] == "Calculator", observed
+    clicked = await world.step(ctx, "click", 2, app="Calculator", element="r11")
+    assert clicked["status"] == "succeeded", clicked
+    assert world.planner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_app_still_needs_the_owner_to_name_it(world):
+    world.daemon.active = "w2"
+    await world.say("Open Calculator.", hint="open_app")
+    ctx = world.utter("Now click on clear.")
+    result = await world.step(ctx, "observe", 1, app="Notepad")
+    assert result["status"] == "clarification_required", result
+    assert world.daemon.inputs == []

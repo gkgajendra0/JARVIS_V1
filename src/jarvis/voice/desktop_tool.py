@@ -496,6 +496,11 @@ class DesktopSession:
             }:
                 # The model repeated the app already bound: no new grounding.
                 return current
+            known = await self._known_app(app, current)
+            if known is not None:
+                if current is not None and current.app_id == known[1]:
+                    return current
+                return await self._bind_named(known[0], known[1], is_current)
             resolved = await self._resolve_app(app, turn.text)
             if current is not None and current.app_id == resolved.app_id:
                 return current
@@ -542,6 +547,43 @@ class DesktopSession:
             f"{current.label} or work in {other['app'] or other['title']}?",
             guidance=("Ask the user. Then pass app=<the application they choose>."),
         )
+
+    async def _known_app(
+        self, app: str, current: DesktopBinding | None
+    ) -> tuple[str, str] | None:
+        """The app already in play (bound, or just opened through JARVIS) when
+        the model's name for it is that app in the catalogue.
+
+        A follow-up such as "select the first profile" after "open Chrome"
+        does not repeat the app's name; the model carries it over. That is
+        context, not a new target, so it needs no fresh grounding in the
+        latest words. Any other app still goes through the resolver.
+        """
+
+        in_play: dict[str, str] = {}
+        if current is not None and current.app_id:
+            in_play[current.app_id] = current.display_name
+        opened = self.context.recently_opened()
+        if opened is not None:
+            in_play[opened[1]] = opened[0]
+        if not in_play:
+            return None
+        for app_id, name in in_play.items():
+            if app.casefold() == name.casefold():
+                return name, app_id
+        if self._resolver is None:
+            self._resolver = self._resolver_factory()
+        catalog = getattr(self._resolver, "_catalog", None)
+        if catalog is None:
+            return None
+        try:
+            entry = await run_atomic_worker(catalog.resolve, app)
+        except Exception:  # noqa: BLE001 - unknown names fall back to grounding
+            return None
+        app_id = getattr(entry, "app_id", "")
+        if app_id in in_play:
+            return in_play[app_id], app_id
+        return None
 
     async def _resolve_app(self, app: str, transcript: str):
         if self._resolver is None:
