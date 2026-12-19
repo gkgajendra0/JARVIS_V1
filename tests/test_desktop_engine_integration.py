@@ -829,3 +829,64 @@ async def test_close_two_apps_in_one_sentence_needs_no_planner(world):
     result = getattr(result, "output", result)
     assert result["ok"] is True, result
     assert world.planner.calls == 0
+
+
+def _new_request(world):
+    handle = types.SimpleNamespace(id=f"retry-{id(object())}", interrupted=False)
+    world.conversation.bind_response_request(handle.id)
+    return types.SimpleNamespace(speech_handle=handle)
+
+
+@pytest.mark.asyncio
+async def test_untranscribed_noise_does_not_cancel_the_request_for_good(
+    world, monkeypatch
+):
+    # Owner run 19 Dec: a breath after "Search for ..." superseded the step,
+    # then every retry was refused as a duplicate.
+    monkeypatch.setattr("jarvis.voice.desktop_tool._TRANSCRIPT_SETTLE_SECONDS", 0.0)
+    ctx = world.utter("Type abc.")
+    session = world.tools._desktop
+    original = session._run_step
+
+    async def interrupted_mid_step(**kwargs):
+        ctx.speech_handle.interrupted = True  # the breath cut the response
+        return await original(**kwargs)
+
+    monkeypatch.setattr(session, "_run_step", interrupted_mid_step)
+    first = await world.step(ctx, "observe", 1, last_step=False)
+    assert first["status"] == "superseded"
+    monkeypatch.setattr(session, "_run_step", original)
+    again = await world.step(_new_request(world), "observe", 1, last_step=False)
+    assert again["status"] == "succeeded", again
+    # Only once: a third identical call is a plain duplicate.
+    third = await world.step(_new_request(world), "observe", 1, last_step=False)
+    assert third["status"] == "already_handled"
+
+
+@pytest.mark.asyncio
+async def test_a_newer_instruction_still_supersedes(world, monkeypatch):
+    monkeypatch.setattr("jarvis.voice.desktop_tool._TRANSCRIPT_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr("jarvis.voice.desktop_tool._SETTLE_WAIT_SECONDS", 0.2)
+    old = world.utter("Type abc.")
+    world.conversation.begin_user_activity()  # still speaking: not settled
+    first = await world.step(old, "type", 1, element="r2", text="abc")
+    assert first["status"] in {"superseded", "clarification_required"}
+    again = await world.step(old, "type", 1, element="r2", text="abc")
+    assert again["status"] != "succeeded"
+    assert world.daemon.input_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_repeated_duplicates_are_answered_silently(world, monkeypatch):
+    from livekit.agents.llm import ToolResult
+
+    monkeypatch.setattr(
+        "jarvis.voice.silent_hands._provider_supports_silence", lambda context: True
+    )
+    ctx = world.utter("Type abc.")
+    await world.step(ctx, "observe", 1, last_step=False)
+    first = await world.tools.operate_app(ctx, action="observe", step_number=1)
+    assert not isinstance(first, ToolResult)  # one answered duplicate
+    second = await world.tools.operate_app(ctx, action="observe", step_number=1)
+    assert isinstance(second, ToolResult) and second.reply_required is False
+    assert second.output["status"] == "already_handled"

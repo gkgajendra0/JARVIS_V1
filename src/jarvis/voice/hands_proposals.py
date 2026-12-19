@@ -438,6 +438,10 @@ def bind(
     explanations: list[Corroboration] = []
     used: set[int] = set()
     previous: tuple[str, str, dict[str, Any]] | None = None
+    if len(clauses) > 1:
+        # "close BOTH calculator and notepad", "notepad dono": coordination
+        # words only say that the clauses belong together.
+        clauses = [_without_coordination(clause) for clause in clauses]
     for clause in clauses:
         found = None
         best: Corroboration | None = None
@@ -471,6 +475,14 @@ def bind(
         order.append(found)
         previous = (candidates[found][0], clause, candidates[found][1])
     return order, explanations
+
+
+_COORDINATION = frozenset({"both", "also", "dono", "donon", "दोनों", "दोनो"})
+
+
+def _without_coordination(clause: str) -> str:
+    tokens = [t for t in _normalise(clause).split() if t not in _COORDINATION]
+    return " ".join(tokens) if tokens else clause
 
 
 def _with_shared_verb(

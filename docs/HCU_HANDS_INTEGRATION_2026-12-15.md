@@ -280,3 +280,12 @@ Stage 1 passed 14/14 with no Windows Hello prompt; the voice session showed no H
 
 - **"Close calculator and notepad"** went to the planner and timed out, because the bare clause "notepad" has no verb. A short clause that only names a target now shares the previous clause's verb, for the same operation only (a "close" can never become an "open"). Applies to any list of apps.
 - **"Open WhatsApp"** reported success while nothing appeared: the app was running in the tray, so the launch was skipped. `open_app` now checks for a visible window; a running app with none is activated so its window appears. Applies to every tray-resident app.
+
+## 15. Owner run on `121d358c` (19 Dec) and fixes
+
+Stage 1 passed 14/14. In voice, "close calculator and notepad" closed both in 224 ms, and "Open WhatsApp" launched the hidden app (690 ms, silent). Found:
+
+- **"Close calculator and notepad both"** still went to the planner: "both" blocked the match. In a compound request, coordination words ("both", "also", "dono") are now ignored.
+- **A retry loop.** After "Search for Akash Thakur", a breath or echo interrupted the first `operate_app` step (`superseded`, nothing typed). Gemini re-called the identical step about 60 times in 30 seconds; each was refused as a duplicate, and the loop ended with the conversation's tool authority paused, so the next request ("open chat … in WhatsApp") was dropped. Two fixes:
+  - a step stopped by speech activity that produced no new instruction may run once more, after the activity has settled for 1.5 s with no newer transcript;
+  - from the second identical repeat on, the duplicate is answered silently (no reply requested), so the model cannot keep re-calling.

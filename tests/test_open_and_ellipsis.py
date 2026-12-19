@@ -26,6 +26,14 @@ def _candidates(*pairs):
             "open notepad and calculator",
             (("open_app", "Notepad"), ("open_app", "Calculator")),
         ),
+        (
+            "Close calculator and notepad both.",
+            (("close_app", "Calculator"), ("close_app", "Notepad")),
+        ),
+        (
+            "close both calculator and notepad",
+            (("close_app", "Calculator"), ("close_app", "Notepad")),
+        ),
     ],
 )
 def test_a_bare_target_shares_the_previous_verb(transcript, pairs):

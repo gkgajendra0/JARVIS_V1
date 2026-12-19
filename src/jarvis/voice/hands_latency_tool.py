@@ -26,7 +26,11 @@ from jarvis.voice.hands_transaction import (
     LeaseAwareHandsPlanner,
 )
 from jarvis.voice.request_binding import bind_invocation, unbound_invocation_result
-from jarvis.voice.silent_hands import desktop_tool_result, interactive_tool_result
+from jarvis.voice.silent_hands import (
+    desktop_tool_result,
+    interactive_tool_result,
+    quiet_repeat_result,
+)
 
 # Derived from the registry-backed proposable set: no hand-maintained duplicate.
 FastHandsMode = Literal[("planner", *sorted(LIVE_PROPOSABLE_OPERATIONS))]  # type: ignore[valid-type]
@@ -157,8 +161,16 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             direction=str(direction),
             confirmed=bool(confirmed),
         )
-        from jarvis.voice.desktop_tool import silent_success_eligible
+        from jarvis.voice.desktop_tool import (
+            QUIET_AFTER_REPEATS,
+            silent_success_eligible,
+        )
 
+        if (
+            result.get("status") == "already_handled"
+            and int(result.get("repeats") or 0) > QUIET_AFTER_REPEATS
+        ):
+            return quiet_repeat_result(context, result)
         return desktop_tool_result(
             context,
             result,

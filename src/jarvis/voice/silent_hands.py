@@ -167,3 +167,22 @@ def desktop_tool_result(
     }
     LOGGER.info("Desktop verified final step | reply_required=False")
     return ToolResult(output=payload, reply_required=False)
+
+
+def quiet_repeat_result(
+    context: Any, result: dict[str, object]
+) -> dict[str, object] | ToolResult:
+    """Answer a repeated, already-handled step without inviting another turn.
+
+    Not a success claim: the payload still carries the earlier result. It
+    only stops the model from re-calling the same step in a loop.
+    """
+
+    if not _provider_supports_silence(context):
+        return result
+    payload = {
+        **result,
+        "guidance": "Already handled. Stop calling tools and wait for the user.",
+    }
+    LOGGER.info("Desktop repeated step answered silently | reply_required=False")
+    return ToolResult(output=payload, reply_required=False)

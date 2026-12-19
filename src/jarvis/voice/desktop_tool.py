@@ -76,6 +76,12 @@ _CONTEXT_IDLE_SECONDS = 600.0
 _OPENED_HINT_SECONDS = 120.0
 _MAX_STEPS_PER_UTTERANCE = 24
 _MAX_REMEMBERED_STEPS = 256
+# Speech that ended this long ago without a transcript produced no instruction.
+_TRANSCRIPT_SETTLE_SECONDS = 1.5
+_SETTLE_WAIT_SECONDS = 3.0
+# Identical repeats of a handled step past this count are answered silently,
+# so a model that keeps re-calling cannot loop.
+QUIET_AFTER_REPEATS = 1
 _MAX_CANDIDATE_WINDOWS = 4
 _MODEL_CONTROLS = 40
 _NEEDS_ELEMENT = frozenset({"read", "click", "replace_text", "select_text", "scroll"})
@@ -299,6 +305,8 @@ class DesktopSession:
         self.context = DesktopContext(clock=clock)
         self._steps: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._step_counts: dict[int, int] = {}
+        self._repeats: dict[str, int] = {}
+        self._reanchored: set[str] = set()
         self._clock = clock
         # The one consequential step the owner was asked to confirm.
         self._pending_confirmation: dict[str, Any] | None = None
@@ -338,13 +346,41 @@ class DesktopSession:
             }
         key = self._step_key(generation, args)
         earlier = self._steps.get(key)
+        if (
+            earlier is not None
+            and earlier.get("status") == "superseded"
+            and key not in self._reanchored
+            and await self._only_noise_since(generation)
+        ):
+            # The step was stopped by speech activity that produced no new
+            # instruction (a breath, an echo, a word fragment). The owner's
+            # latest instruction is still this one, so the step may run once
+            # more, bound to the current activity.
+            self._reanchored.add(key)
+            while len(self._reanchored) > _MAX_REMEMBERED_STEPS:
+                self._reanchored.pop()
+            activity_epoch = self._conversation.user_activity_epoch
+            earlier = None
+            LOGGER.info(
+                "Desktop step resumed after untranscribed activity | generation=%s",
+                generation,
+            )
         if earlier is not None:
-            LOGGER.info("Desktop step duplicate ignored | generation=%s", generation)
+            repeats = self._repeats.get(key, 0) + 1
+            self._repeats[key] = repeats
+            while len(self._repeats) > _MAX_REMEMBERED_STEPS:
+                self._repeats.pop(next(iter(self._repeats)))
+            LOGGER.info(
+                "Desktop step duplicate ignored | generation=%s | repeats=%s",
+                generation,
+                repeats,
+            )
             return {
                 "ok": earlier.get("ok", False),
                 "status": "already_handled",
                 "execution_outcome": "not_started",
                 "earlier_result": earlier,
+                "repeats": repeats,
                 "guidance": "This exact step already ran for this request; do not call it again.",
             }
         count = self._step_counts.get(generation, 0)
@@ -400,6 +436,27 @@ class DesktopSession:
             (time.perf_counter() - started) * 1000,
         )
         return result
+
+    async def _only_noise_since(self, generation: int) -> bool:
+        """True once speech activity has settled without a newer instruction."""
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _SETTLE_WAIT_SECONDS
+        conversation = self._conversation
+        while True:
+            if conversation.user_utterance_generation != generation:
+                return False
+            ended = conversation.user_activity_ended_at
+            if (
+                not conversation.user_speaking
+                and ended is not None
+                and time.monotonic() - ended >= _TRANSCRIPT_SETTLE_SECONDS
+            ):
+                # Re-check after the settle: a transcript may have just landed.
+                return conversation.user_utterance_generation == generation
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
 
     async def _turn(self, invocation: Any):
         loop = asyncio.get_running_loop()
