@@ -118,7 +118,8 @@ if ($pyVersion -ne "3.11.9") { Write-Warning "Python $pyVersion differs from the
 $saved = @{}
 $envNames = "PYTHONPATH", "PYTHONNOUSERSITE", "JARVIS_HANDS_DESKTOP_ENGINE", "JARVIS_HCU_BIN",
     "JARVIS_HCU_SOCKET", "JARVIS_HANDS_SILENT_INTERACTIVE", "JARVIS_HANDS_INTERACTIVE_UI",
-    "JARVIS_COMTYPES_GEN_DIR", "JARVIS_HANDS_DIAGNOSTICS", "JARVIS_STARTUP_PREWARM"
+    "JARVIS_COMTYPES_GEN_DIR", "JARVIS_HANDS_DIAGNOSTICS", "JARVIS_STARTUP_PREWARM",
+    "JARVIS_OWNER_VERIFICATION"
 foreach ($name in $envNames) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 $stage1Code = $null
 try {
@@ -132,11 +133,13 @@ try {
     $env:JARVIS_COMTYPES_GEN_DIR = Join-Path $profile "comtypes-gen"
     $env:JARVIS_HANDS_DIAGNOSTICS = "1"
     $env:JARVIS_STARTUP_PREWARM = "1"
+    # Owner decision: hands-free, no Windows Hello; consequential steps need a spoken yes.
+    $env:JARVIS_OWNER_VERIFICATION = "spoken"
     $lab = Join-Path $source "tools\windows\practical_acceptance_lab.py"
 
     # ---- STEP 2: model-free physical qualification ---------------------------
     Write-Host ""
-    Write-Host "STEP 2/3: model-free physical qualification. Notepad (a new fixture file) and Calculator will open and be operated. Approve Windows Hello if it asks; keep hands off the keyboard and mouse until STEP 3."
+    Write-Host "STEP 2/3: model-free physical qualification. Notepad (a new fixture file) and Calculator will open and be operated. No Windows Hello prompt is expected (hands-free mode); keep hands off the keyboard and mouse until STEP 3."
     Push-Location $source
     try {
         & $python -X utf8 $lab --source $source --profile $profile --commit $Commit --run-label ("hcu-stage1-" + (Get-Date -Format "yyyyMMdd-HHmmss")) --hcu-hands-acceptance $evidence

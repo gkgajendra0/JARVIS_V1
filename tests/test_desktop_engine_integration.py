@@ -347,7 +347,7 @@ async def test_closed_window_clears_context(world):
 async def test_failed_step_that_changed_nothing_keeps_context(world):
     ctx = world.utter("Type a.")
     await world.step(ctx, "observe", 1, last_step=False)
-    blocked = await world.step(ctx, "press_keys", 2, element="r2", keys="ENTER")
+    blocked = await world.step(ctx, "press_keys", 2, element="r2", keys="ALT+F4")
     assert blocked["execution_outcome"] == "not_started", blocked
     assert world.tools._desktop.context.binding is not None
     ctx = world.utter("Type b.")
@@ -356,7 +356,7 @@ async def test_failed_step_that_changed_nothing_keeps_context(world):
 
 
 @pytest.mark.asyncio
-async def test_send_controls_and_line_breaks_in_chat_are_refused(world):
+async def test_line_breaks_in_chat_are_refused(world):
     ctx = world.utter("Write a note to Asha in Fictional Chat and send it.")
     observed = await world.step(
         ctx, "observe", 1, app="Fictional Chat", last_step=False
@@ -382,9 +382,6 @@ async def test_send_controls_and_line_breaks_in_chat_are_refused(world):
         text_origin="generated",
     )
     assert one["status"] == "succeeded" and one["text_origin"] == "generated"
-    send = await world.step(ctx, "click", 4, app="Fictional Chat", element="r21")
-    assert send["code"] == "blocked_control", send
-    assert send["execution_outcome"] == "no_effect"
     assert [a["type"] for a in world.daemon.inputs] == ["type"]
 
 
@@ -465,7 +462,7 @@ async def test_password_fields_are_never_typed_into(world):
 async def test_disallowed_chords_never_reach_the_engine(world):
     ctx = world.utter("Save it.")
     await world.step(ctx, "observe", 1, last_step=False)
-    for n, keys in enumerate(["CTRL+S", "ALT+F4", "WIN+R", "ENTER"], start=2):
+    for n, keys in enumerate(["ALT+F4", "WIN+R", "CTRL+W", "F5"], start=2):
         result = await world.step(ctx, "press_keys", n, keys=keys)
         assert result["execution_outcome"] == "not_started", (keys, result)
     assert world.daemon.inputs == []
@@ -627,3 +624,186 @@ async def test_an_unrelated_app_still_needs_the_owner_to_name_it(world):
     result = await world.step(ctx, "observe", 1, app="Notepad")
     assert result["status"] == "clarification_required", result
     assert world.daemon.inputs == []
+
+
+@pytest.fixture
+def spoken(monkeypatch, tmp_path):
+    """Real Authority + OPA in hands-free mode: no Windows Hello at all."""
+
+    opa = os.environ.get("JARVIS_TEST_OPA_BINARY") or "/home/claude/opa"
+    if not Path(opa).is_file():
+        pytest.skip("real OPA binary not available")
+    from jarvis.authority import verifier as verifier_module
+    from jarvis.authority.session import AuthoritySession
+    from jarvis.authority.spoken_confirmation import BROKER
+    from jarvis.capabilities import authority_bridge
+
+    def no_hello(*_args, **_kwargs):
+        raise AssertionError("Windows Hello must not be used in spoken mode")
+
+    monkeypatch.setenv("JARVIS_OWNER_VERIFICATION", "spoken")
+    monkeypatch.setenv("JARVIS_OPA_PATH", opa)
+    monkeypatch.setenv("JARVIS_AUTHORITY_AUDIT_DB", str(tmp_path / "audit.sqlite3"))
+    monkeypatch.setattr(verifier_module.WindowsHelloVerifier, "verify", no_hello)
+    BROKER.clear("desktop")
+    session = AuthoritySession(
+        session_id="wts:1",
+        windows_session_id=1,
+        windows_user_sid_hash="owner",
+        active_unlocked=True,
+        generation=0,
+        created_at_monotonic=1.0,
+    )
+    holder = {"session": session}
+    broker = authority_bridge.CapabilityAuthorityBroker(
+        session_provider=types.SimpleNamespace(
+            current_session=lambda: holder["session"], close=lambda: None
+        )
+    )
+    daemon = FakeHcuDaemon(notepad(), calculator(), chat(), active="w1")
+    daemon.windows["w3"].elements.append(
+        {
+            "ref": "r22",
+            "role": "button",
+            "name": "Delete message",
+            "value": "",
+            "states": {},
+            "actions": ["click"],
+        }
+    )
+    world = _world(monkeypatch, daemon, broker)
+    world.windows_session = holder
+    yield world
+    broker.close()
+    BROKER.clear("desktop")
+
+
+@pytest.mark.asyncio
+async def test_spoken_mode_runs_everyday_steps_without_any_prompt(spoken):
+    ctx = spoken.utter("Type hello in Notepad.")
+    await spoken.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    typed = await spoken.step(ctx, "type", 2, app="Notepad", element="r2", text="hello")
+    assert typed["status"] == "succeeded", typed
+    assert typed["verification"] == "state"
+
+
+@pytest.mark.asyncio
+async def test_enter_needs_a_spoken_yes_for_that_exact_step(spoken):
+    ctx = spoken.utter("Press enter in Notepad.")
+    await spoken.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    asked = await spoken.step(
+        ctx, "press_keys", 2, app="Notepad", element="r2", keys="ENTER"
+    )
+    assert asked["status"] == "confirmation_required", asked
+    assert asked["execution_outcome"] == "not_started"
+    assert "ENTER" in asked["confirm"]
+    assert spoken.daemon.inputs == []
+    ctx = spoken.utter("Yes.")
+    done = await spoken.step(
+        ctx, "press_keys", 1, app="Notepad", element="r2", keys="ENTER", confirmed=True
+    )
+    assert done["status"] == "succeeded", done
+    assert [a["keys"] for a in spoken.daemon.inputs] == [["ENTER"]]
+    # The yes was used up: the same step asks again next time.
+    again = await spoken.step(
+        ctx, "press_keys", 2, app="Notepad", element="r2", keys="ENTER", confirmed=True
+    )
+    assert again["execution_outcome"] == "not_started", again
+    assert len(spoken.daemon.inputs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply", ["No.", "Wait, don't.", "nós", "Yes but first open Calculator please now"]
+)
+async def test_anything_but_a_plain_yes_confirms_nothing(spoken, reply):
+    ctx = spoken.utter("Press enter in Notepad.")
+    await spoken.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    await spoken.step(ctx, "press_keys", 2, app="Notepad", element="r2", keys="ENTER")
+    ctx = spoken.utter(reply)
+    result = await spoken.step(
+        ctx, "press_keys", 1, app="Notepad", element="r2", keys="ENTER", confirmed=True
+    )
+    assert result["execution_outcome"] == "not_started", result
+    assert spoken.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_the_model_cannot_confirm_on_its_own(spoken):
+    ctx = spoken.utter("Press enter in Notepad.")
+    await spoken.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    await spoken.step(ctx, "press_keys", 2, app="Notepad", element="r2", keys="ENTER")
+    # Same utterance, no yes from the owner.
+    result = await spoken.step(
+        ctx, "press_keys", 3, app="Notepad", element="r2", keys="ENTER", confirmed=True
+    )
+    assert result["execution_outcome"] == "not_started", result
+    assert spoken.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_a_yes_does_not_carry_over_to_a_different_step(spoken):
+    ctx = spoken.utter("Press enter in Notepad.")
+    await spoken.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    await spoken.step(ctx, "press_keys", 2, app="Notepad", element="r2", keys="ENTER")
+    ctx = spoken.utter("Yes.")
+    other = await spoken.step(
+        ctx, "press_keys", 1, app="Notepad", element="r2", keys="CTRL+S", confirmed=True
+    )
+    assert other["execution_outcome"] == "not_started", other
+    assert spoken.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_send_and_delete_run_after_yes_and_never_on_a_changed_control(spoken):
+    ctx = spoken.utter("Send it in Fictional Chat.")
+    await spoken.step(ctx, "observe", 1, app="Fictional Chat", last_step=False)
+    asked = await spoken.step(ctx, "click", 2, app="Fictional Chat", element="r21")
+    assert asked["status"] == "confirmation_required", asked
+    assert "'Send'" in asked["confirm"]
+    ctx = spoken.utter("Haan, kar do.")
+    sent = await spoken.step(
+        ctx, "click", 1, app="Fictional Chat", element="r21", confirmed=True
+    )
+    assert sent["status"] == "succeeded", sent
+    # Delete is CRITICAL in Authority; a spoken yes satisfies it too (real OPA).
+    ctx = spoken.utter("Delete the message.")
+    asked = await spoken.step(ctx, "click", 1, app="Fictional Chat", element="r22")
+    assert asked["status"] == "confirmation_required", asked
+    # The control changes under JARVIS before the yes arrives.
+    spoken.daemon.windows["w3"].elements[-1]["name"] = "Pay now"
+    ctx = spoken.utter("Yes.")
+    changed = await spoken.step(
+        ctx, "click", 1, app="Fictional Chat", element="r22", confirmed=True
+    )
+    assert changed["execution_outcome"] == "no_effect", changed
+    assert changed["code"] in {"blocked_control", "control_changed"}
+    assert [a["type"] for a in spoken.daemon.inputs] == ["click"]
+
+
+@pytest.mark.asyncio
+async def test_never_allowed_controls_are_refused_before_asking(spoken):
+    spoken.daemon.windows["w1"].elements.append(
+        {"ref": "r8", "role": "button", "name": "Sign in", "value": "", "states": {}}
+    )
+    ctx = spoken.utter("Click sign in.")
+    await spoken.step(ctx, "observe", 1, last_step=False)
+    result = await spoken.step(ctx, "click", 2, element="r8")
+    assert result["execution_outcome"] == "not_started", result
+    assert result["status"] != "confirmation_required"
+    assert spoken.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_spoken_mode_does_nothing_while_windows_is_locked(spoken):
+    from dataclasses import replace as dc_replace
+
+    ctx = spoken.utter("Type hello in Notepad.")
+    await spoken.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    spoken.windows_session["session"] = dc_replace(
+        spoken.windows_session["session"], active_unlocked=False
+    )
+    result = await spoken.step(ctx, "type", 2, app="Notepad", element="r2", text="hi")
+    assert result["ok"] is False, result
+    assert result["execution_outcome"] == "not_started"
+    assert spoken.daemon.inputs == []

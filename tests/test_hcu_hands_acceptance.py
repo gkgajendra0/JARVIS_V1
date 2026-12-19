@@ -12,7 +12,11 @@ from pathlib import Path
 
 import pytest
 from tests.hcu_fake_daemon import FakeHcuDaemon, calculator, notepad
-from tests.test_desktop_engine_integration import Catalog, _world
+from tests.test_desktop_engine_integration import (  # noqa: F401 - fixture
+    Catalog,
+    _world,
+    spoken,
+)
 from tests.test_windows_practical_commands import RecordingAuthority
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "windows"))
@@ -20,11 +24,16 @@ import hcu_hands_acceptance as acceptance
 
 
 @pytest.mark.asyncio
-async def test_stage1_passes_every_case_against_a_correct_engine(monkeypatch, tmp_path):
-    daemon = FakeHcuDaemon(notepad(), calculator(), active="w1")
+async def test_stage1_passes_every_case_against_a_correct_engine(
+    monkeypatch,
+    tmp_path,
+    spoken,  # noqa: F811 - pytest fixture
+):
+    # Real Authority + OPA in hands-free (spoken) mode, as the launcher runs it.
+    world = spoken
+    daemon = world.daemon
     daemon.windows["w1"].elements[0]["value"] = acceptance.FIXTURE_TEXT
     daemon.windows["w2"].elements[0]["name"] = "Display is 0"
-    world = _world(monkeypatch, daemon, RecordingAuthority())
     monkeypatch.setattr("jarvis.hands.app_catalog.WindowsAppsFolderCatalog", Catalog)
 
     def launch(argv):
@@ -65,6 +74,7 @@ async def test_stage1_passes_every_case_against_a_correct_engine(monkeypatch, tm
         "N6",
         "N7",
         "N8",
+        "K1",
         "F1",
         "C1",
         "R1",
@@ -72,7 +82,7 @@ async def test_stage1_passes_every_case_against_a_correct_engine(monkeypatch, tm
     ]
     assert daemon.windows["w1"].elements[0]["value"] == "done"
     report = acceptance.report({**summary, "resources": {"available": False}})
-    assert "13/13 cases passed" in report
+    assert "14/14 cases passed" in report
 
 
 @pytest.mark.asyncio

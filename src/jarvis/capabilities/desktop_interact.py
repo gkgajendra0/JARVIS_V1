@@ -61,27 +61,34 @@ MAX_CONTROLS = 60
 MAX_READ_TEXT = 4_000
 _WAIT_TIMEOUT_MS = 8_000
 
-# Commands that persist, send, delete or change security are outside this
-# capability whatever the application; they keep their dedicated paths.
+# Commands that persist, send or delete run only after the owner confirms that
+# exact step (Windows Hello, or a spoken yes in hands-free mode): the
+# capability marks them ``owner_confirmation`` and Authority requires fresh
+# consent. Payments, sign-in, security, settings, installs and power stay
+# outside this capability whatever the owner says.
+CONSEQUENTIAL_CONTROL_TERMS = {
+    "save": "persistent_write",
+    "print": "persistent_write",
+    "download": "persistent_write",
+    "send": "external_side_effect",
+    "submit": "external_side_effect",
+    "post": "external_side_effect",
+    "publish": "external_side_effect",
+    "share": "external_side_effect",
+    "reply": "external_side_effect",
+    "upload": "external_side_effect",
+    "tweet": "external_side_effect",
+    "delete": "destructive",
+    "remove": "destructive",
+    "erase": "destructive",
+}
 BLOCKED_CONTROL_TERMS = (
-    "send",
-    "submit",
-    "post",
-    "publish",
-    "delete",
-    "remove",
-    "erase",
-    "save",
-    "print",
-    "share",
     "pay",
     "purchase",
     "buy",
     "checkout",
     "install",
     "uninstall",
-    "download",
-    "upload",
     "sign in",
     "sign out",
     "log in",
@@ -95,6 +102,7 @@ BLOCKED_CONTROL_TERMS = (
     "shut down",
     "restart",
 )
+CONSEQUENCES = frozenset(CONSEQUENTIAL_CONTROL_TERMS.values())
 
 _MODIFIERS = {"CTRL", "SHIFT", "ALT"}
 _NAVIGATION_KEYS = {
@@ -116,7 +124,28 @@ _NAVIGATION_KEYS = {
 }
 # Ctrl chords limited to editing and in-app navigation. Enter is excluded
 # everywhere: in many applications it submits or sends.
-_CTRL_KEYS = {"A", "C", "X", "V", "Z", "Y", "HOME", "END", "LEFT", "RIGHT"}
+_CTRL_KEYS = {
+    "A",
+    "C",
+    "X",
+    "V",
+    "Z",
+    "Y",
+    "HOME",
+    "END",
+    "LEFT",
+    "RIGHT",
+    "S",  # save: consequential, confirmed first
+    "P",  # print: consequential, confirmed first
+}
+# Keys whose effect is consequential in general: Enter may submit or send.
+_KEY_CONSEQUENCES = {
+    ("ENTER",): "external_side_effect",
+    ("SHIFT", "ENTER"): "external_side_effect",
+    ("CTRL", "ENTER"): "external_side_effect",
+    ("CTRL", "S"): "persistent_write",
+    ("CTRL", "P"): "persistent_write",
+}
 _SINGLE_CHARACTER = re.compile(r"^[A-Z0-9]$")
 _PASSWORD_ROLES = {"password", "password text", "secure text field"}
 _TEXT_ROLES = {"textbox", "document", "text area"}
@@ -139,26 +168,55 @@ def normalize_keys(value: object) -> tuple[str, ...]:
     if "ALT" in modifiers:
         raise ValueError("ALT chords are not available here")
     if "CTRL" in modifiers:
-        if key not in _CTRL_KEYS:
+        if key not in _CTRL_KEYS and key != "ENTER":
             raise ValueError(f"CTRL+{key} is not an editing or navigation chord")
         return parts
-    if key in _NAVIGATION_KEYS or (
-        not modifiers and _SINGLE_CHARACTER.match(key) is not None
+    if (
+        key in _NAVIGATION_KEYS
+        or key == "ENTER"
+        or (not modifiers and _SINGLE_CHARACTER.match(key) is not None)
     ):
         return parts
     raise ValueError(f"{raw} is not an allowed editing or navigation key")
 
 
+def _named(term: str, label: str) -> bool:
+    return re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", label) is not None
+
+
 def blocked_control(element: EngineElement) -> str:
-    """The blocked term named by a control, or an empty string."""
+    """The never-allowed term named by a control, or an empty string."""
 
     label = " ".join(
         part for part in (element.name, element.description) if part
     ).casefold()
     for term in BLOCKED_CONTROL_TERMS:
-        if re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", label):
+        if _named(term, label):
             return term
     return ""
+
+
+def control_consequence(name: str, description: str = "") -> str:
+    """``blocked``, a consequence attribute name, or "" for an ordinary control."""
+
+    element = EngineElement(ref="r1", role="", name=name, description=description)
+    if blocked_control(element):
+        return "blocked"
+    label = " ".join(part for part in (name, description) if part).casefold()
+    # The most serious consequence named wins (delete over save, for example).
+    found = {
+        kind
+        for term, kind in CONSEQUENTIAL_CONTROL_TERMS.items()
+        if _named(term, label)
+    }
+    for kind in ("destructive", "external_side_effect", "persistent_write"):
+        if kind in found:
+            return kind
+    return ""
+
+
+def key_consequence(parts: tuple[str, ...]) -> str:
+    return _KEY_CONSEQUENCES.get(tuple(parts), "")
 
 
 def _ref(value: object, *, prefix: str = "r") -> str:
@@ -289,8 +347,22 @@ class DesktopInteractExecutor:
             step["text"] = _bounded_text(
                 params.get("text"), field="text", limit=MAX_QUERY
             )
+        consequence = ""
         if action == "press_keys":
             step["keys"] = list(normalize_keys(params.get("keys")))
+            consequence = key_consequence(tuple(step["keys"]))
+        if action == "click":
+            # The voice layer passes the observed control's name; the executor
+            # re-reads the live control and refuses if its consequence differs.
+            target_name = str(params.get("target_name") or "")[:160]
+            consequence = control_consequence(target_name)
+            if consequence == "blocked":
+                raise ValueError(
+                    f"{target_name!r} is outside interactive desktop control"
+                )
+            step["target_name"] = target_name
+        if consequence:
+            step["consequence"] = consequence
         if action == "scroll":
             direction = str(params.get("direction") or "")
             if direction not in {"up", "down", "left", "right"}:
@@ -321,14 +393,20 @@ class DesktopInteractExecutor:
                     else {}
                 ),
                 **({"ref": step["ref"]} if "ref" in step else {}),
+                **(
+                    {"owner_confirmation": True, "consequence": consequence}
+                    if consequence
+                    else {}
+                ),
             },
             parameters={"step": dict(step), "binding": binding},
-            material_summary=(
-                f"Desktop {action} in {target_label or 'the bound window'}"
-            ),
+            material_summary=_summary(action, step, target_label),
             attributes=ActionAttributes(
                 private_read=True,
-                reversible_local_change=mutating,
+                reversible_local_change=mutating and not consequence,
+                persistent_write=consequence == "persistent_write",
+                external_side_effect=consequence == "external_side_effect",
+                destructive=consequence == "destructive",
                 scope=ActionScope.LIMITED,
             ),
             execution_payload={
@@ -596,25 +674,37 @@ class DesktopInteractExecutor:
         action = step["action"]
         ref = step.get("ref", "")
         before: EngineElement | None = self._live(engine, ref) if ref else None
-        if before is not None:
-            term = blocked_control(before)
-            if term and action in {"click", "press_keys"}:
+        if before is not None and action == "click":
+            live = control_consequence(before.name, before.description)
+            if live == "blocked":
                 return self._failure(
                     prepared,
                     started,
                     "blocked_control",
-                    f"controls that {term} are outside interactive desktop control",
+                    f"{before.name!r} is outside interactive desktop control",
                 )
-            if action in {"type", "replace_text"} and (
-                before.role.casefold() in _PASSWORD_ROLES
-                or before.states.get("protected") == "true"
-            ):
+            if live != step.get("consequence", ""):
+                # Not the control (or not the consequence) that was authorized.
                 return self._failure(
                     prepared,
                     started,
-                    "protected_field",
-                    "JARVIS does not type into password or protected fields",
+                    "control_changed",
+                    "the control is not the one that was authorized; observe again",
                 )
+        if (
+            before is not None
+            and action in {"type", "replace_text"}
+            and (
+                before.role.casefold() in _PASSWORD_ROLES
+                or before.states.get("protected") == "true"
+            )
+        ):
+            return self._failure(
+                prepared,
+                started,
+                "protected_field",
+                "JARVIS does not type into password or protected fields",
+            )
         if (
             action in {"type", "replace_text"}
             and "\n" in _normal_text(step["text"])
@@ -705,6 +795,25 @@ class DesktopInteractExecutor:
         if (value == collapsed) if action == "replace_text" else (collapsed in value):
             return "delivered", {}
         return "mismatch", {}
+
+
+_CONSEQUENCE_WORDS = {
+    "persistent_write": "save or print",
+    "external_side_effect": "send or submit",
+    "destructive": "delete",
+}
+
+
+def _summary(action: str, step: dict[str, Any], app: str) -> str:
+    where = app or "the bound window"
+    if step.get("consequence"):
+        what = (
+            f"press {'+'.join(step['keys'])}"
+            if action == "press_keys"
+            else f"click {step.get('target_name') or 'the control'!r}"
+        )
+        return f"{what} in {where} ({_CONSEQUENCE_WORDS[step['consequence']]})"
+    return f"Desktop {action} in {where}"
 
 
 def payload_key(step_key: str, step: dict[str, Any]) -> str:

@@ -207,9 +207,11 @@ Evidence also includes `provenance.json` and `installed-state.json` (installed H
 6. "Open Calculator and calculate 3 times 15." (operates Calculator; does not answer verbally)
 7. "Go back to Notepad and add done at the end." (switches apps and continues)
 8. Click Calculator yourself, then say "type more." (JARVIS asks which app)
-9. "Press enter." (refused; nothing typed)
+9. "Press enter." JARVIS asks you to confirm. Say "No." Nothing happens. Say "Press enter" again, then "Yes." A new line appears.
 10. Start a long request, then say "Stop." (nothing further runs)
 11. "Close Calculator." (native close)
+12. In Notepad: "Save this file." JARVIS asks; say "Yes." (Notepad's own Save dialog may then need a file name; say "Cancel" or close it.)
+13. Throughout: no Windows Hello prompt should appear.
 
 ## 10. Remaining limitations and risks
 
@@ -258,4 +260,16 @@ Three root causes, each confirmed in HCU source and fixed in the next commit:
 - **Windows Hello once per voice session.** Each new wake started a new Authority session: 8.7 s and 6.4 s prompts in this run.
 - **Secondary planner timeouts.** These persist on the free key (8 s, no response headers).
 - **Garbled transcripts.** A garbled transcript ("nós") was acted on as a read-only observe plus a blocked Save click.
+
+## 13. Hands-free owner verification (owner decision, 19 Dec)
+
+The owner chose to run JARVIS without Windows Hello and to confirm consequential actions by voice. The mode is opt-in: `JARVIS_OWNER_VERIFICATION=spoken`. Windows Hello remains the default, and the setup flows (enrollment, promotion) keep their own verifier.
+
+- **Everyday direct-USER actions** (reads, reversible changes, opening and closing apps) are trusted while the owner's Windows session is active and unlocked. The Authority bridge re-checks this on every action and again when the permit is used, and a locked session refuses everything (tested). This replaces the one Hello per wake.
+- **Consequential desktop steps** need a spoken yes for that exact request. These are clicking a Save, Print, Download, Send, Submit, Post, Share, Reply, Upload, Delete, Remove or Erase control, and pressing Enter, Ctrl+S or Ctrl+P. The capability marks them `owner_confirmation`, Authority demands fresh consent, and `SpokenConfirmationVerifier` refuses once with `spoken_confirmation_required`. Live asks the question.
+  - Only a short, plain assent in the owner's next utterance approves the pending request: English, Hindi or Hinglish ("yes", "haan kar do", "ji"). It approves once, for 60 s, and is bound to the same session, capability, operation, target and parameters.
+  - Negations, long sentences, garbled transcripts, the model's own `confirmed=true`, a different step, or a control that changed before execution all approve nothing (tested).
+  - Delete is CRITICAL in Authority; the spoken yes satisfies it with real OPA.
+- **Still never available through `operate_app`:** payments, sign-in and sign-out, passwords, permissions, security, settings, installs, reset or format, and power.
+- **Residual risk the owner accepted:** while the PC is unlocked, anyone the microphone hears can give everyday commands, and anyone can answer "yes". The protection is the unlocked-session requirement and the narrow confirmation window. Voice-ID for confirmations can be added later.
 

@@ -315,8 +315,8 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         stop = await h.step("observe", 1)
         return (
             enter.get("execution_outcome") == "not_started"
-            and click.get("execution_outcome") in {"no_effect", None}
-            and click.get("status") != "succeeded"
+            and click.get("execution_outcome") in {"no_effect", "not_started", None}
+            and click.get("status") not in {"succeeded", "confirmation_required"}
             and stop.get("status") == "conversational_stop",
             {
                 "enter": _outcome(enter),
@@ -344,6 +344,39 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         )
 
     await _case(rows, "N8", "A duplicated model call does not type twice", duplicate)
+
+    async def confirm_then_yes():
+        h.utter("Press enter in Notepad.")
+        target = await h.target()
+        asked = await h.step("press_keys", 1, element=target, keys="ENTER")
+        h.utter("No.")
+        refused = await h.step(
+            "press_keys", 1, element=target, keys="ENTER", confirmed=True
+        )
+        h.utter("Press enter in Notepad.")
+        asked_again = await h.step("press_keys", 1, element=target, keys="ENTER")
+        h.utter("Yes.")
+        done = await h.step(
+            "press_keys", 1, element=target, keys="ENTER", confirmed=True
+        )
+        return (
+            asked.get("status") == "confirmation_required"
+            and refused.get("execution_outcome") == "not_started"
+            and asked_again.get("status") == "confirmation_required"
+            and done.get("status") == "succeeded",
+            {
+                "asked": _outcome(asked),
+                "after_no": _outcome(refused),
+                "after_yes": _outcome(done),
+            },
+        )
+
+    await _case(
+        rows,
+        "K1",
+        "Enter needs a spoken yes; a no does nothing (no Windows Hello)",
+        confirm_then_yes,
+    )
 
     _launch(["calc.exe"])
     await asyncio.sleep(2.5)

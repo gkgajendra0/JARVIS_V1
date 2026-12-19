@@ -33,6 +33,12 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from jarvis.authority.spoken_confirmation import (
+    BROKER,
+    CONFIRM_WINDOW_SECONDS,
+    CONFIRMATION_REQUIRED,
+    is_spoken_yes,
+)
 from jarvis.authority.types import ActionOrigin
 from jarvis.capabilities.desktop_interact import (
     INPUT_ACTIONS,
@@ -95,8 +101,12 @@ step_number=1,2,3... and set last_step=false while more steps are needed.
 For typing: text_origin="dictated" when the user said the exact words,
 "generated" when the user asked you to compose the text. "type" inserts at the
 cursor; "replace_text" replaces the whole content of a field; "select_text"
-selects part of a field so the next "type" replaces it. Press Enter is not
-available; to submit, send, save or delete, tell the user to do it.
+selects part of a field so the next "type" replaces it. Saving, sending,
+deleting and pressing Enter are possible but need the user's consent: the
+result says status="confirmation_required"; ask the user the one short
+question in "confirm" and, only if they answer with a plain yes, repeat the
+same call with confirmed=true. Never set confirmed=true on your own. Payments,
+sign-in, settings, security and installing are never available here.
 When the user asks you to do something in an application (type, calculate,
 click, read), operate the application; do not answer from your own knowledge
 instead. Results are authoritative: report failures, "unknown" effects and
@@ -289,6 +299,9 @@ class DesktopSession:
         self.context = DesktopContext(clock=clock)
         self._steps: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._step_counts: dict[int, int] = {}
+        self._clock = clock
+        # The one consequential step the owner was asked to confirm.
+        self._pending_confirmation: dict[str, Any] | None = None
 
     # -- entry -------------------------------------------------------------
 
@@ -445,6 +458,7 @@ class DesktopSession:
                 f"I could not verify that this window really belongs to "
                 f"{binding.label}; I will only read it, not change it."
             )
+        confirmed = await self._confirmation(turn, generation, args)
         element = str(args.get("element") or "").strip()
         if not element and action in _NEEDS_ELEMENT:
             raise _rejected(
@@ -464,6 +478,10 @@ class DesktopSession:
         }
         if element:
             parameters["ref"] = element
+            if action == "click":
+                parameters["target_name"] = str(
+                    self.context.controls[element].get("name") or ""
+                )
         if action in {"type", "replace_text"}:
             parameters["newline_safe"] = self.context.newline_safe()
         for name in ("query", "role", "text", "keys", "direction", "text_origin"):
@@ -473,6 +491,34 @@ class DesktopSession:
         if action == "find" and not parameters.get("query"):
             raise _rejected("Say what to find.")
         result = await self._execute(is_current, parameters)
+        if result.status is CapabilityStatus.DENIED and CONFIRMATION_REQUIRED in str(
+            result.reason
+        ):
+            if confirmed:
+                # The yes was given but the request no longer matched it.
+                BROKER.clear(self._conversation.session_id)
+            summary = BROKER.pending_summary(self._conversation.session_id) or action
+            self._pending_confirmation = {
+                "args": _core_args(args),
+                "generation": generation,
+                "at": self._clock(),
+            }
+            return {
+                "ok": False,
+                "status": "confirmation_required",
+                "action": action,
+                "app": binding.label,
+                "execution_outcome": "not_started",
+                "confirm": summary,
+                "guidance": (
+                    "Nothing happened yet. Ask the user one short question to "
+                    f"confirm: {summary}. Only if their next words are a plain "
+                    "yes, call operate_app again with the same arguments and "
+                    "confirmed=true. Otherwise do not retry."
+                ),
+            }
+        if confirmed:
+            self._pending_confirmation = None
         if (
             action == "observe"
             and not result.ok
@@ -486,6 +532,36 @@ class DesktopSession:
             parameters["binding"] = binding.payload()
             result = await self._execute(is_current, parameters)
         return self._payload(action, binding, result)
+
+    async def _confirmation(self, turn, generation: int, args) -> bool:
+        """Approve the pending consequential step when the owner said yes."""
+
+        if not args.get("confirmed"):
+            return False
+        pending = self._pending_confirmation
+        if (
+            pending is None
+            or self._clock() - pending["at"] > CONFIRM_WINDOW_SECONDS
+            or pending["args"] != _core_args(args)
+        ):
+            self._pending_confirmation = None
+            raise _rejected(
+                "There is no matching request waiting for confirmation.",
+                guidance="Run the step without confirmed=true; JARVIS will ask.",
+            )
+        if generation <= pending["generation"] or not is_spoken_yes(turn.text):
+            raise _rejected(
+                "I need a clear yes from the user before doing that.",
+                guidance="Ask the user to confirm; do not set confirmed=true yourself.",
+            )
+        if not BROKER.approve_pending(self._conversation.session_id):
+            self._pending_confirmation = None
+            raise _rejected(
+                "The confirmation expired; ask again.",
+                guidance="Run the step without confirmed=true; JARVIS will ask.",
+            )
+        LOGGER.info("Desktop step confirmed by the owner's spoken yes")
+        return True
 
     async def _resolve_binding(self, *, turn, app: str, is_current) -> DesktopBinding:
         current = self.context.current()
@@ -819,6 +895,16 @@ def _full_identity(observed: dict[str, Any]) -> ProcessIdentity:
         created=int(process.get("created") or 0),
         aumid=str(process.get("aumid") or ""),
     )
+
+
+def _core_args(args: dict[str, Any]) -> dict[str, Any]:
+    """The request itself, without step numbering or the confirmation flag."""
+
+    return {
+        k: v
+        for k, v in args.items()
+        if k not in {"step_number", "confirmed", "last_step"}
+    }
 
 
 def silent_success_eligible(result: dict[str, Any], *, last_step: bool) -> bool:

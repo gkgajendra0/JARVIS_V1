@@ -1,0 +1,235 @@
+"""Hands-free owner verification: the unlocked Windows session plus a spoken yes.
+
+The owner chose (19 Dec 2026) to run JARVIS without Windows Hello so that
+nothing requires walking to the PC. With ``JARVIS_OWNER_VERIFICATION=spoken``:
+
+* everyday direct-USER actions (reads, reversible local changes, and the risk
+  band Hello used to unlock once per session) are trusted while the owner's
+  Windows session is active and unlocked, which the Authority bridge checks on
+  every action;
+* an action that needs fresh owner consent (consequential steps such as save,
+  send, delete, Enter, and anything CRITICAL) is refused once with
+  ``spoken_confirmation_required``. JARVIS asks the owner aloud; a later USER
+  utterance that is a plain yes approves exactly that pending request (same
+  session, capability, operation, target and parameters) for one use within
+  ``CONFIRM_WINDOW_SECONDS``. A changed request, a no, silence or a timeout
+  approves nothing.
+
+Windows Hello remains the default (``JARVIS_OWNER_VERIFICATION`` unset), and
+for setup flows that construct their own verifier (enrollment, promotion).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+
+from .proposal import ActionProposal
+from .verifier import StrongVerificationResult, StrongVerificationStatus
+
+OWNER_VERIFICATION_ENV = "JARVIS_OWNER_VERIFICATION"
+CONFIRMATION_REQUIRED = "spoken_confirmation_required"
+CONFIRM_WINDOW_SECONDS = 60.0
+
+
+def spoken_owner_verification() -> bool:
+    return os.environ.get(OWNER_VERIFICATION_ENV, "").strip().lower() == "spoken"
+
+
+def request_key(proposal: ActionProposal) -> str:
+    material = json.dumps(
+        [
+            proposal.session_id,
+            proposal.capability,
+            proposal.operation,
+            proposal.target_json,
+            proposal.parameters_json,
+        ],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+@dataclass(slots=True)
+class _Pending:
+    key: str
+    summary: str
+    at: float
+    approved: bool = False
+    verification_id: str = ""
+
+
+class SpokenConfirmationBroker:
+    """One pending consequential request per session, approved by voice."""
+
+    def __init__(self, *, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._pending: dict[str, _Pending] = {}
+
+    def _fresh(self, session_id: str) -> _Pending | None:
+        item = self._pending.get(session_id)
+        if item is None:
+            return None
+        if self._clock() - item.at > CONFIRM_WINDOW_SECONDS:
+            self._pending.pop(session_id, None)
+            return None
+        return item
+
+    def note_required(self, session_id: str, key: str, summary: str) -> None:
+        with self._lock:
+            self._pending[session_id] = _Pending(key, summary[:300], self._clock())
+
+    def pending_summary(self, session_id: str) -> str | None:
+        with self._lock:
+            item = self._fresh(session_id)
+            return None if item is None or item.approved else item.summary
+
+    def approve_pending(self, session_id: str) -> bool:
+        """The owner said yes: approve the request they were asked about."""
+
+        with self._lock:
+            item = self._fresh(session_id)
+            if item is None or item.approved:
+                return False
+            item.approved = True
+            item.verification_id = str(uuid.uuid4())
+            item.at = self._clock()
+            return True
+
+    def consume(self, session_id: str, key: str) -> str | None:
+        with self._lock:
+            item = self._fresh(session_id)
+            if item is None or not item.approved or item.key != key:
+                return None
+            self._pending.pop(session_id, None)
+            return item.verification_id
+
+    def clear(self, session_id: str) -> None:
+        with self._lock:
+            self._pending.pop(session_id, None)
+
+
+BROKER = SpokenConfirmationBroker()
+
+
+class SpokenConfirmationVerifier:
+    """StrongVerifier backed by the owner's spoken yes for the exact request."""
+
+    verifier_id = "spoken-owner-confirmation-v1"
+
+    def __init__(self, broker: SpokenConfirmationBroker | None = None) -> None:
+        self._broker = broker or BROKER
+
+    def verify(
+        self, *, proposal: ActionProposal, session_id: str
+    ) -> StrongVerificationResult:
+        def result(status, reason="", verification_id=None):
+            return StrongVerificationResult(
+                status=status,
+                verifier_id=self.verifier_id,
+                verification_id=verification_id,
+                proposal_fingerprint=proposal.fingerprint,
+                session_id=session_id,
+                reason_codes=(reason,) if reason else (),
+            )
+
+        if proposal.session_id != session_id:
+            return result(StrongVerificationStatus.ERROR, "session_mismatch")
+        if not proposal.has_valid_fingerprint():
+            return result(StrongVerificationStatus.ERROR, "proposal_integrity_invalid")
+        key = request_key(proposal)
+        verification_id = self._broker.consume(session_id, key)
+        if verification_id:
+            return result(
+                StrongVerificationStatus.VERIFIED, verification_id=verification_id
+            )
+        self._broker.note_required(session_id, key, proposal.material_summary)
+        return result(StrongVerificationStatus.CANCELED, CONFIRMATION_REQUIRED)
+
+
+# A spoken yes must be a short, unambiguous assent. Anything longer, negated or
+# mixed is not consent; the owner is simply asked again.
+_YES = {
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "sure",
+    "ok",
+    "okay",
+    "confirm",
+    "confirmed",
+    "proceed",
+    "haan",
+    "han",
+    "ha",
+    "haa",
+    "ji",
+    "theek",
+    "thik",
+    "hai",
+    "do",
+    "it",
+    "go",
+    "ahead",
+    "please",
+    "kar",
+    "karo",
+    "kardo",
+    "de",
+    "send",
+    "save",
+    "delete",
+    "jarvis",
+    "sir",
+    "bilkul",
+    "absolutely",
+}
+_AFFIRM_CORE = {
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "sure",
+    "ok",
+    "okay",
+    "confirm",
+    "confirmed",
+    "proceed",
+    "haan",
+    "han",
+    "ha",
+    "haa",
+    "ji",
+    "bilkul",
+    "absolutely",
+    "go",
+    "do",
+    "kar",
+    "karo",
+    "kardo",
+    "send",
+    "save",
+    "delete",
+}
+_NEGATION = re.compile(
+    r"\b(no|nah|nope|not|don'?t|do not|cancel|stop|wait|nahi|nahin|mat|ruko|ruk)\b"
+)
+
+
+def is_spoken_yes(text: str) -> bool:
+    words = re.findall(r"[a-z']+", str(text or "").casefold())
+    if not words or len(words) > 6:
+        return False
+    if _NEGATION.search(" ".join(words)):
+        return False
+    return all(word in _YES for word in words) and any(
+        word in _AFFIRM_CORE for word in words
+    )

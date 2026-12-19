@@ -111,6 +111,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         keys: str = "",
         direction: Literal["none", "up", "down", "left", "right"] = "none",
         last_step: bool = True,
+        confirmed: bool = False,
     ) -> dict[str, object] | ToolResult:
         """Do one step inside an application window; decide the next from the result.
 
@@ -128,6 +129,8 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         text_origin: dictated when the user said the exact words, generated
         when you composed them at the user's request.
         last_step: false while further steps of this request will follow.
+        confirmed: true only to repeat a step that returned
+        confirmation_required after the user said yes.
 
         Results are authoritative. execution_outcome no_effect or not_started:
         nothing changed. unknown: the step may have happened; observe before
@@ -152,6 +155,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             text_origin=str(text_origin),
             keys=keys,
             direction=str(direction),
+            confirmed=bool(confirmed),
         )
         from jarvis.voice.desktop_tool import silent_success_eligible
 

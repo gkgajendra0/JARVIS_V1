@@ -9,8 +9,12 @@ from pathlib import Path
 import pytest
 from tests.hcu_fake_daemon import FakeHcuDaemon, notepad
 
-from jarvis.capabilities.desktop_interact import blocked_control, normalize_keys
-from jarvis.computer.desktop_engine import DesktopEngineError, EngineElement
+from jarvis.capabilities.desktop_interact import (
+    control_consequence,
+    key_consequence,
+    normalize_keys,
+)
+from jarvis.computer.desktop_engine import DesktopEngineError
 from jarvis.computer.hcu_engine import HcuDesktopEngine, _translate
 from jarvis.computer.window_identity import ProcessIdentity, identity_matches_app
 from jarvis.third_party import hcu_sdk as hcu
@@ -43,10 +47,7 @@ def test_editing_chords_are_allowed(keys, expected):
 @pytest.mark.parametrize(
     "keys",
     [
-        "ENTER",
         "RETURN",
-        "CTRL+S",
-        "CTRL+P",
         "CTRL+W",
         "ALT+F4",
         "ALT+TAB",
@@ -64,19 +65,58 @@ def test_submitting_saving_closing_and_system_chords_are_refused(keys):
 
 
 @pytest.mark.parametrize(
-    ("name", "blocked"),
+    ("name", "consequence"),
     [
-        ("Send", "send"),
-        ("Delete message", "delete"),
-        ("Save as", "save"),
-        ("Sign in", "sign in"),
+        ("Send", "external_side_effect"),
+        ("Delete message", "destructive"),
+        ("Save as", "persistent_write"),
+        ("Save and delete", "destructive"),  # the most serious wins
+        ("Sign in", "blocked"),
+        ("Settings", "blocked"),
+        ("Pay now", "blocked"),
         ("Equals", ""),
         ("Sender name", ""),  # whole words only
-        ("Settings", "settings"),
     ],
 )
-def test_blocked_controls_are_whole_word_matches(name, blocked):
-    assert blocked_control(EngineElement(ref="r1", role="button", name=name)) == blocked
+def test_control_consequences(name, consequence):
+    assert control_consequence(name) == consequence
+
+
+@pytest.mark.parametrize(
+    ("keys", "consequence"),
+    [
+        ("ENTER", "external_side_effect"),
+        ("CTRL+S", "persistent_write"),
+        ("CTRL+P", "persistent_write"),
+        ("CTRL+A", ""),
+        ("DOWN", ""),
+    ],
+)
+def test_key_consequences(keys, consequence):
+    assert key_consequence(normalize_keys(keys)) == consequence
+
+
+@pytest.mark.parametrize(
+    ("text", "yes"),
+    [
+        ("Yes.", True),
+        ("Yes, do it.", True),
+        ("Haan kar do", True),
+        ("Okay, send it", True),
+        ("Ji", True),
+        ("No", False),
+        ("Yes, no wait", False),
+        ("nós", False),
+        ("Don't send it", False),
+        ("Nahi", False),
+        ("Yes and also open Calculator after that please", False),
+        ("", False),
+    ],
+)
+def test_spoken_yes_is_short_plain_assent(text, yes):
+    from jarvis.authority.spoken_confirmation import is_spoken_yes
+
+    assert is_spoken_yes(text) is yes
 
 
 def test_packaged_app_identity_is_an_exact_aumid_match():

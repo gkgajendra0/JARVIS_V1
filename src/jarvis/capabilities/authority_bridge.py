@@ -22,6 +22,10 @@ from jarvis.authority.session import (
     WindowsSessionProvider,
     WindowsWtsSessionProvider,
 )
+from jarvis.authority.spoken_confirmation import (
+    SpokenConfirmationVerifier,
+    spoken_owner_verification,
+)
 from jarvis.authority.strong_approval import StrongApprovalService
 from jarvis.authority.types import (
     ActionOrigin,
@@ -113,6 +117,10 @@ class CapabilityAuthorityBroker:
             if runtime_owner_trust is None
             else runtime_owner_trust
         )
+        # Owner decision 19 Dec 2026: hands-free mode replaces Windows Hello
+        # with the unlocked Windows session plus a spoken yes for consequential
+        # requests (jarvis.authority.spoken_confirmation).
+        self._spoken_owner = spoken_owner_verification()
         # (windows_session_id, user_sid_hash, generation) -> expiry
         self._runtime_trust: tuple[tuple[object, ...], float] | None = None
         self._owns_session_provider = session_provider is None
@@ -185,7 +193,11 @@ class CapabilityAuthorityBroker:
             self._approvals = approvals
             self._strong = StrongApprovalService(
                 approvals=approvals,
-                verifier=WindowsHelloVerifier(),
+                verifier=(
+                    SpokenConfirmationVerifier()
+                    if self._spoken_owner
+                    else WindowsHelloVerifier()
+                ),
             )
             self._authority = AuthorityService(
                 risk_classifier=self._risk_classifier,
@@ -342,12 +354,21 @@ class CapabilityAuthorityBroker:
         session_id = prepared.request.session_id
         self._bound_session_ids.add(session_id)
         direct_user = prepared.request.origin is ActionOrigin.DIRECT_USER
+        # A consequential step (save, send, delete, Enter, ...) always needs the
+        # owner's consent to this exact request: Windows Hello, or a spoken yes.
+        if isinstance(prepared.target, dict) and prepared.target.get(
+            "owner_confirmation"
+        ):
+            require_fresh_strong = True
         can_reuse_owner_trust = (
             not require_fresh_strong
             and direct_user
             and RiskClass.ROUTINE < assessment.risk_class < RiskClass.CRITICAL
             and (
-                self._trusted_session_available(session_id)
+                # Spoken mode: the active, unlocked Windows session (checked
+                # below on every action) stands in for the Hello prompt.
+                self._spoken_owner
+                or self._trusted_session_available(session_id)
                 or self._runtime_trust_available(windows_session)
             )
         )
@@ -468,6 +489,9 @@ class CapabilityAuthorityBroker:
             )
         if (
             authorized.context.trust_tier is TrustTier.CORROBORATED_OWNER
+            # Spoken mode: the trust is the same active, unlocked Windows
+            # session, re-checked just above; there is no Hello grant to expire.
+            and not self._spoken_owner
             and not self._trusted_session_available(authorized.context.session_id)
         ):
             self._invalidate_windows_authority()
