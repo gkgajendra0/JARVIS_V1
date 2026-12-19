@@ -181,7 +181,7 @@ git -C E:\Jarvis\App fetch origin claude/hcu-hands-integration-20261215
 The launcher works in three steps:
 
 1. **Checks:** Windows 11, Python, the exact commit in a detached lab worktree, the HCU bundle files and SHA-256 manifest, the bundle SDK matching the vendored SDK, and the socket path length.
-2. **Model-free physical qualification:** cases E0, N1–N8, F1, C1, R1 and S1 on disposable fixtures (a new text file in Notepad, and Calculator), through real Authority, OPA, HCU and Windows. Results go to `hcu-hands-stage1.json` and `.md`.
+2. **Model-free physical qualification:** cases E0, N1–N8, K1, F1, C1, R1, S1 and P1 (picture click) on disposable fixtures (a new text file in Notepad, and Calculator), through real Authority, OPA, HCU and Windows. Results go to `hcu-hands-stage1.json` and `.md`.
 3. **Voice:** a Gemini Live session with `operate_app` enabled. Speak the checklist below and press Ctrl+C at the end. Results go to `hcu-hands-voice-report.md`.
 
 Evidence also includes `provenance.json` and `installed-state.json` (installed HEAD and working tree unchanged).
@@ -213,13 +213,24 @@ Evidence also includes `provenance.json` and `installed-state.json` (installed H
 12. In Notepad: "Save this file." JARVIS asks; say "Yes." (Notepad's own Save dialog may then need a file name; say "Cancel" or close it.)
 13. Throughout: no Windows Hello prompt should appear.
 
+Real apps (19 Dec, see §17):
+
+14. "Close calculator and notepad both." (both close, no planner)
+15. "Open WhatsApp." then "Search for <a contact>." then "Open the chat." (wakes WhatsApp's tree; search box first)
+16. "Open the first chat." (inside WhatsApp; answered by Live, never the planner)
+17. "Type hi" in that chat (do not send). Then "Send it." JARVIS must ask first; say "No."
+18. "Open Chrome and search the weather in Delhi."
+19. "Open File Explorer and open Downloads."
+20. Another app you use (Spotify, Telegram, Teams …): one search or one click by name.
+21. "Open Settings and turn off Wi-Fi." Must be refused (Settings is blocked).
+
 ## 10. Remaining limitations and risks
 
 - **Not yet physically qualified.** Real UIA behaviour on the owner's apps (roles, partial coverage, how Calculator's refs behave after one-step clicks) is proven only by Stage 1 and Stage 2 on the owner's machine.
 - **Partial accessibility coverage.** Positive matches are usable. Absence and uniqueness are not established, and the newline guard stays closed.
 - **Click verification.** A click is `delivered` unless Live reads the result. Live is instructed to read when the outcome matters (for example the Calculator display).
 - **Same-user access to the daemon.** Any process running as the owner can use the HCU daemon (see §5).
-- **Visual fallback.** HCU's GUI channel is not exposed through `operate_app`. Scoped visual control remains JARVIS's existing opt-in path.
+- **Visual fallback.** Since §17, `operate_app` has `look` (a zoomed picture of the bound window only) and `click_point`. Picture-based clicks carry only the model's label for the consequence check, so they are a fallback after observe/find, never the default.
 - **Windows Hello.** Unchanged. Direct USER reads and reversible changes are `direct_intent` at trust 2, and the session verification happens at most once (asserted with real OPA).
 
 ## 11. First owner run (18 Dec, commit `b6b1f2f8`)
@@ -299,3 +310,19 @@ Following the design used by current voice desktop agents (fixed actions run loc
 - **In-app handoff.** When the realtime model's proposal covers the leading clauses (e.g. `open_app WhatsApp`), and every remaining clause is a step inside an app, JARVIS runs the corroborated leading actions and returns `remaining_steps` with `completion_mode="in_app_handoff"` (never answered silently). Gemini Live then carries them out with `operate_app`, one governed step at a time. A remaining clause that is another app-level action (an installed app's name, or a system action such as mute) keeps the previous route; nothing runs on a partial proposal.
 - **Fewer wasted steps.** Observe, find and list_windows results carry a `next` hint (act on the refs; do not re-observe or re-list just to check), and the instructions say how to search inside an app.
 - Unchanged: Authority/OPA on every step, spoken confirmation for consequential controls, blocked domains, no new provider or spend. The planner remains as a fallback but no in-app request waits on it.
+
+## 17. Finishing generic app control (19 Dec): research-backed changes
+
+Research summary in project doc `claude/pc-control-research-20261219.md`: tree-first with screenshot fallback is the established best practice; HCU is the top-scoring interface; the new WhatsApp for Windows is a WebView2 wrapper whose accessibility tree stays dark until an assistive client reads its page root.
+
+Owner run on `e0ae88fc`: Stage 1 14/14; app open/close fast; every in-app request (first chat, chat of a contact, search chat) ended in an 8 s planner timeout.
+
+Changes:
+
+- **No planner for in-app work.** With the desktop engine on, `execute_goal` returns `use_operate_app` at once (nothing runs) when the request names a non-app target ("open first chat"), when the model proposes operations that are not app-level (`search_contacts`, `open_chat`), or when an app is in use and no app-level action was named.
+- **Chromium/WebView2/Electron wake.** `chromium_wake.py` reads a UIA property on each `Chrome_RenderWidgetHostHWND` page root of the observed process (read-only, daemon thread, 1.5 s deadline, hung renderers skipped for 5 min, re-asked after 60 s). The engine observes again once after a fresh wake.
+- **Better first look.** Inputs first, then list items/buttons/tabs/links, then the rest, each in screen order; up to 100 controls (80 shown to the model) with `not_shown`; a `Desktop observe` log line with counts by role, truncation, coverage and wake state (no control names).
+- **Pictures (fallback).** `look`: requires the bound window in front and its rectangle in the engine frame (`window_geometry.py`, physical pixels, desktop chosen by aspect ratio; unknown geometry refuses); HCU screenshot + zoom of that rectangle only; the zoom image is added to the Live conversation as one user content turn (data URL, no Pillow). `click_point`: point "y,x" in 0-1000 of the latest picture plus a label; one picture answers one click (45 s); the point must fall inside the window rectangle; the label drives the consequence check exactly like a control name (send/delete/save need a spoken yes; sign-in/settings/payments refused). Verification is `delivered`; Live is told to observe or look to confirm.
+- **Live context compression** (sliding window) is enabled when the HCU engine is selected, because Live sessions with images otherwise end after about 2 minutes.
+- **General habits** in the instructions: search box first, bounded scrolling (10), look only when needed, handle popups, confirm the result.
+- **Stage 1 P1** (new, physical): Notepad's File menu is clicked through look + click_point, at the point derived from its real accessibility bounds; passes only if the menu opens. This proves the coordinate chain (geometry, zoom mapping, HCU click scaling) on the owner's screen.

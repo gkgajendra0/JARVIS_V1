@@ -109,6 +109,30 @@ class EngineActResult:
     replayed: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class EngineScreen:
+    """The current full-desktop GUI frame: pixels GUI clicks are planned in."""
+
+    width: int
+    height: int
+    image: str
+
+
+@dataclass(frozen=True, slots=True)
+class EngineZoom:
+    """An enlarged region of the current frame; pixel (u, v) maps to the frame."""
+
+    image: str
+    region: tuple[float, float, float, float]
+    width: int
+    height: int
+    scale_x: float
+    scale_y: float
+
+    def frame_point(self, u: float, v: float) -> tuple[float, float]:
+        return self.region[0] + u / self.scale_x, self.region[1] + v / self.scale_y
+
+
 class DesktopEngine(Protocol):
     """One persistent desktop session; every method blocks and is thread-safe."""
 
@@ -131,6 +155,14 @@ class DesktopEngine(Protocol):
 
     def act(
         self, window_ref: str, action: dict[str, Any], *, request_id: str
+    ) -> EngineActResult: ...
+
+    def screenshot(self) -> EngineScreen: ...
+
+    def zoom(self, region: tuple[float, float, float, float]) -> EngineZoom: ...
+
+    def click_point(
+        self, x: float, y: float, *, request_id: str
     ) -> EngineActResult: ...
 
     def diagnostics(self) -> dict[str, Any]: ...

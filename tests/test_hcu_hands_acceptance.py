@@ -60,6 +60,21 @@ async def test_stage1_passes_every_case_against_a_correct_engine(
     monkeypatch.setenv("JARVIS_HCU_BIN", "computer-use.exe")
     monkeypatch.setenv("JARVIS_HCU_SOCKET", "d.sock")
 
+    # P1: Notepad's File menu sits at native (400,150)+(40x20) on a 3440x1440
+    # screen; the engine frame is 1366x572 and the window is mapped from the
+    # same native layout the harness uses.
+    from jarvis.computer import window_geometry
+    from jarvis.computer.window_geometry import NativeLayout, Rect, frame_rect
+
+    screen = Rect(0, 0, 3440, 1440)
+    layout = NativeLayout(Rect(250, 100, 1720, 900), screen, screen)
+    monkeypatch.setattr(window_geometry, "_native_layout", lambda pid, title: layout)
+    world.geometry.value = frame_rect(layout, *daemon.screen_size)
+    daemon.windows["w1"].elements[1]["bounds"] = [400, 150, 40, 20]
+    picture = tmp_path / "frame.png"
+    picture.write_bytes(b"\x89PNG" + b"0" * 32)
+    daemon.picture_path = str(picture)
+
     runtime = world.tools._runtime
     summary = await acceptance.run_stage1(runtime, tmp_path)
     failed = [row for row in summary["cases"] if not row["pass"]]
@@ -79,10 +94,11 @@ async def test_stage1_passes_every_case_against_a_correct_engine(
         "C1",
         "R1",
         "S1",
+        "P1",
     ]
     assert daemon.windows["w1"].elements[0]["value"] == "done"
     report = acceptance.report({**summary, "resources": {"available": False}})
-    assert "14/14 cases passed" in report
+    assert "15/15 cases passed" in report
 
 
 @pytest.mark.asyncio

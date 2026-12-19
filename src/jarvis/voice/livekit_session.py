@@ -158,6 +158,16 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             options["conn_options"] = APIConnectOptions(max_retry=0)
             # A fresh model starts with no resumption handle from another project.
             options["session_resumption"] = google_types.SessionResumptionConfig()
+        from jarvis.computer.hcu_engine import engine_selected
+
+        if engine_selected():
+            # Desktop control may show the model pictures of a window; without
+            # compression a Live session with images ends after about 2 minutes.
+            options["context_window_compression"] = (
+                google_types.ContextWindowCompressionConfig(
+                    sliding_window=google_types.SlidingWindow()
+                )
+            )
         # Model-initiated generations must not cancel executing tools
         # (livekit/agents#8003); see JarvisGeminiRealtimeSession below.
         model = realtime_model_class(google.realtime.RealtimeModel)(

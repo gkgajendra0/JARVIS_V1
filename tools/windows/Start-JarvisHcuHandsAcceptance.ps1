@@ -139,7 +139,7 @@ try {
 
     # ---- STEP 2: model-free physical qualification ---------------------------
     Write-Host ""
-    Write-Host "STEP 2/3: model-free physical qualification. Notepad (a new fixture file) and Calculator will open and be operated. No Windows Hello prompt is expected (hands-free mode); keep hands off the keyboard and mouse until STEP 3."
+    Write-Host "STEP 2/3: model-free physical qualification. Notepad (a new fixture file) and Calculator will open and be operated. No Windows Hello prompt is expected (hands-free mode); keep hands off the keyboard and mouse until STEP 3 (the mouse pointer moves once, for the picture-click check)."
     Push-Location $source
     try {
         & $python -X utf8 $lab --source $source --profile $profile --commit $Commit --run-label ("hcu-stage1-" + (Get-Date -Format "yyyyMMdd-HHmmss")) --hcu-hands-acceptance $evidence

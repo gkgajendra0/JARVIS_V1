@@ -39,8 +39,10 @@ from jarvis.computer.desktop_engine import (
     EngineElement,
     EngineObservation,
     EngineRead,
+    EngineScreen,
     EngineSearch,
     EngineWindow,
+    EngineZoom,
 )
 from jarvis.third_party import hcu_sdk as hcu
 
@@ -138,6 +140,7 @@ class HcuDesktopEngine:
         session: str = HCU_SESSION,
         transport_factory=None,
         starter=None,
+        waker: Any = "default",
     ) -> None:
         self._binary = binary or os.environ.get(HCU_BIN_ENV, "").strip()
         self._socket = (
@@ -152,6 +155,13 @@ class HcuDesktopEngine:
         self._desktop: hcu.Desktop | None = None
         self._transport: Any = None
         self._started_ms: float | None = None
+        if waker == "default":
+            from jarvis.computer.chromium_wake import default_waker
+
+            waker = default_waker()
+        self._waker = waker
+        self._pids: dict[str, int] = {}
+        self.last_wake: str = ""
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -232,7 +242,14 @@ class HcuDesktopEngine:
     # -- calls -------------------------------------------------------------
 
     def _call(self, tool: str, args: dict[str, Any], *, request_id=None):
-        mutation = args.get("mode") == "act"
+        mutation = args.get("mode") == "act" or (
+            tool == "GUI"
+            and any(
+                item.get("type") not in {"screenshot", "zoom"}
+                for item in args.get("actions") or ()
+                if isinstance(item, dict)
+            )
+        )
         with self._lock:
             try:
                 desktop = self._connect()
@@ -291,11 +308,35 @@ class HcuDesktopEngine:
             active=bool(window.get("active")),
         )
 
+    def _wake(self, pid: int | None) -> bool:
+        """Wake a Chromium-based window's accessibility tree; True: look again."""
+
+        if self._waker is None or not pid:
+            return False
+        try:
+            report = self._waker.wake(pid)
+        except Exception:  # noqa: BLE001 - waking is an optimisation, never a failure
+            return False
+        self.last_wake = report.state
+        return report.observe_again
+
     def observe(self, window_ref: str) -> EngineObservation:
+        known = self._pids.get(window_ref)
+        if known:
+            self._wake(known)
         record = self._call("AX", {"mode": "observe", "window_ref": window_ref})
+        window = self._window_from(record, window_ref)
+        if window is not None and window.pid and window.pid != known:
+            self._pids[window_ref] = window.pid
+            while len(self._pids) > 64:
+                self._pids.pop(next(iter(self._pids)))
+            if self._wake(window.pid):
+                # The web-content tree did not exist on the first read.
+                record = self._call("AX", {"mode": "observe", "window_ref": window_ref})
+                window = self._window_from(record, window_ref) or window
         evidence = _evidence(record)
         return EngineObservation(
-            window=self._window_from(record, window_ref),
+            window=window,
             elements=tuple(_element(raw) for raw in record.get("elements") or ()),
             snapshot_id=str(record.get("snapshot_id") or ""),
             coverage_complete=evidence.get("coverage") != "partial"
@@ -306,6 +347,7 @@ class HcuDesktopEngine:
     def find(
         self, window_ref: str, query: dict[str, str], *, limit: int
     ) -> EngineSearch:
+        self._wake(self._pids.get(window_ref))
         args = {
             "mode": "find",
             "window_ref": window_ref,
@@ -352,6 +394,52 @@ class HcuDesktopEngine:
         if isinstance(page, dict) and isinstance(page.get("text"), str):
             return page["text"]
         return str(record.get("text") or "")
+
+    def screenshot(self) -> EngineScreen:
+        record = self._call("GUI", {"actions": [{"type": "screenshot"}]})
+        screen = record.get("screen") or {}
+        image = str(screen.get("image") or "")
+        width, height = int(screen.get("width") or 0), int(screen.get("height") or 0)
+        if not image or width <= 0 or height <= 0:
+            raise DesktopEngineError("capture_failed", "no screenshot was returned")
+        return EngineScreen(width=width, height=height, image=image)
+
+    def zoom(self, region: tuple[float, float, float, float]) -> EngineZoom:
+        record = self._call(
+            "GUI", {"actions": [{"type": "zoom", "region": [float(v) for v in region]}]}
+        )
+        mapping = _evidence(record).get("zoom") or {}
+        images = record.get("images") or ()
+        image = str(images[0]) if images else ""
+        try:
+            out = EngineZoom(
+                image=image,
+                region=tuple(float(v) for v in mapping["region"])[:4],
+                width=int(mapping["width"]),
+                height=int(mapping["height"]),
+                scale_x=float(mapping["scale_x"]),
+                scale_y=float(mapping["scale_y"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DesktopEngineError(
+                "capture_failed", "the zoom result had no usable mapping"
+            ) from exc
+        if not image or out.scale_x <= 0 or out.scale_y <= 0 or len(out.region) != 4:
+            raise DesktopEngineError("capture_failed", "the zoom result had no image")
+        return out
+
+    def click_point(self, x: float, y: float, *, request_id: str) -> EngineActResult:
+        record = self._call(
+            "GUI",
+            {"actions": [{"type": "click", "x": float(x), "y": float(y)}]},
+            request_id=request_id,
+        )
+        return EngineActResult(
+            input_emitted=bool(record.get("input_emitted")),
+            evidence=_evidence(record),
+            timing_ms=_timing(record),
+            replayed=bool(record.get("replayed")),
+        )
 
     def act(
         self, window_ref: str, action: dict[str, Any], *, request_id: str

@@ -68,7 +68,22 @@ class Catalog(FakeCatalog):
         return super().resolve(query)
 
 
+class FakeGeometry:
+    """The bound window sits at frame pixels (100, 50)-(700, 450)."""
+
+    def __init__(self):
+        from jarvis.computer.window_geometry import Rect
+
+        self.value = Rect(100, 50, 700, 450)
+        self.calls = []
+
+    def rect(self, pid, title, width, height):
+        self.calls.append((pid, title, width, height))
+        return self.value
+
+
 def _world(monkeypatch, daemon, authority):
+    geometry = FakeGeometry()
     monkeypatch.setattr("jarvis.hands.app_catalog.WindowsAppsFolderCatalog", Catalog)
     monkeypatch.setattr("jarvis.hands.orchestrator.WindowsAppsFolderCatalog", Catalog)
     engines: list[HcuDesktopEngine] = []
@@ -80,7 +95,9 @@ def _world(monkeypatch, daemon, authority):
 
     executors = (
         AppLifecycleExecutor(FakeLifecycle(), catalog=Catalog()),
-        DesktopInteractExecutor(engine_factory, identity_lookup=daemon.identity),
+        DesktopInteractExecutor(
+            engine_factory, identity_lookup=daemon.identity, geometry=geometry
+        ),
     )
     planner = ForbiddenPlanner()
     runtime = CapabilityRuntime(
@@ -130,6 +147,7 @@ def _world(monkeypatch, daemon, authority):
         authority=authority,
         conversation=conversation,
         engines=engines,
+        geometry=geometry,
     )
 
 
@@ -948,3 +966,211 @@ async def test_a_system_action_after_the_app_is_not_handed_to_live(world):
     result = await _goal(world, "Open Notepad and mute", _open_only("Notepad"))
     assert result.get("completion_mode") != "in_app_handoff"
     assert world.planner.calls >= 1
+
+
+class _FakeRealtime:
+    def __init__(self):
+        from livekit.agents import llm
+
+        self.chat_ctx = llm.ChatContext.empty()
+        self.updates = []
+
+    async def update_chat_ctx(self, chat_ctx):
+        self.updates.append(chat_ctx)
+        self.chat_ctx = chat_ctx
+
+
+def _seeing(world, text, tmp_path):
+    picture = tmp_path / "window.png"
+    picture.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    world.daemon.picture_path = str(picture)
+    ctx = world.utter(text)
+    rt = _FakeRealtime()
+    ctx.session = types.SimpleNamespace(
+        current_agent=types.SimpleNamespace(realtime_llm_session=rt)
+    )
+    return ctx, rt
+
+
+@pytest.mark.asyncio
+async def test_look_shows_only_the_window_and_a_point_click_lands_inside(
+    world, tmp_path
+):
+    ctx, rt = _seeing(world, "Open the first chat in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    await world.step(ctx, "observe", 1, app="Fictional Chat", last_step=False)
+    looked = await world.step(ctx, "look", 2, app="Fictional Chat", last_step=False)
+    assert looked["status"] == "succeeded", looked
+    assert "image" not in looked  # the file path is never handed to the model
+    # Exactly the window region was zoomed, and the picture went to the model.
+    zooms = [args for mode, args in world.daemon.calls if mode == "gui:zoom"]
+    assert zooms[-1]["actions"][0]["region"] == [100, 50, 700, 450]
+    from livekit.agents import llm
+
+    sent = rt.updates[-1].items[-1]
+    assert sent.role == "user"
+    assert any(isinstance(part, llm.ImageContent) for part in sent.content)
+    clicked = await world.step(
+        ctx, "click_point", 3, app="Fictional Chat", point="500,500", label="First chat"
+    )
+    assert clicked["status"] == "succeeded", clicked
+    assert clicked["verification"] == "delivered"
+    # Center of the picture is the center of the window region.
+    assert world.daemon.inputs == [{"gui": "click", "x": 400.0, "y": 250.0}]
+
+
+@pytest.mark.asyncio
+async def test_a_point_outside_the_window_sends_nothing(world, tmp_path):
+    ctx, _ = _seeing(world, "Click the corner in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    result = await world.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="0,0", label="Corner"
+    )
+    assert result["ok"] is False and result["code"] == "outside_window"
+    assert world.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_one_picture_answers_one_click(world, tmp_path):
+    ctx, _ = _seeing(world, "Click two things in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    await world.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="500,500", label="A"
+    )
+    again = await world.step(
+        ctx, "click_point", 3, app="Fictional Chat", point="400,400", label="B"
+    )
+    assert again["ok"] is False and "Look at the window first" in again["reason"]
+    assert len(world.daemon.inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_point_click_without_a_look_or_a_label(world, tmp_path):
+    ctx, _ = _seeing(world, "Click something in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    first = await world.step(
+        ctx, "click_point", 1, app="Fictional Chat", point="500,500", label="X"
+    )
+    assert first["ok"] is False and "Look at the window first" in first["reason"]
+    await world.step(ctx, "look", 2, app="Fictional Chat", last_step=False)
+    unlabeled = await world.step(
+        ctx, "click_point", 3, app="Fictional Chat", point="5,5"
+    )
+    assert unlabeled["ok"] is False
+    assert world.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_geometry_means_no_pictures(world, tmp_path):
+    ctx, rt = _seeing(world, "Look at Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    world.geometry.value = None
+    result = await world.step(ctx, "look", 1, app="Fictional Chat")
+    assert result["ok"] is False and result["code"] == "geometry_unknown"
+    assert rt.updates == []
+
+
+@pytest.mark.asyncio
+async def test_a_window_behind_others_is_not_pictured_or_clicked(world, tmp_path):
+    ctx, rt = _seeing(world, "Look at Fictional Chat.", tmp_path)
+    world.daemon.active = "w1"  # Notepad is in front
+    result = await world.step(ctx, "look", 1, app="Fictional Chat")
+    assert result["ok"] is False and result["code"] == "not_in_front"
+    assert "activate" in result["guidance"]
+    assert rt.updates == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_picture_delivery_is_reported_not_hidden(world, tmp_path):
+    ctx = world.utter("Look at Fictional Chat.")  # no realtime session to show it
+    world.daemon.picture_path = str(tmp_path / "missing.png")
+    world.daemon.active = "w3"
+    result = await world.step(ctx, "look", 1, app="Fictional Chat")
+    assert (
+        result["ok"] is False and result["reason"] == "the picture could not be shown"
+    )
+
+
+@pytest.mark.asyncio
+async def test_point_click_on_send_needs_a_spoken_yes(spoken, tmp_path):
+    ctx, _ = _seeing(spoken, "Click send in Fictional Chat.", tmp_path)
+    spoken.daemon.active = "w3"
+    await spoken.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    asked = await spoken.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="500,500", label="Send"
+    )
+    assert asked["status"] == "confirmation_required", asked
+    assert spoken.daemon.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_point_click_on_sign_in_is_refused(spoken, tmp_path):
+    ctx, _ = _seeing(spoken, "Click sign in in Fictional Chat.", tmp_path)
+    spoken.daemon.active = "w3"
+    await spoken.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    refused = await spoken.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="500,500", label="Sign in"
+    )
+    assert refused["ok"] is False
+    assert spoken.daemon.inputs == []
+
+
+async def _goal_raw(world, text, *, hint="", parameters="{}", actions=""):
+    world.utter(text)
+    result = await world.tools.execute_goal(
+        operation_hint=hint,
+        parameters_json=parameters,
+        evidence="",
+        reference="none",
+        actions_json=actions,
+    )
+    return getattr(result, "output", result)
+
+
+@pytest.mark.asyncio
+async def test_open_a_thing_that_is_not_an_app_goes_back_to_live_at_once(world):
+    # Owner run 19 Dec: "Open first chat." / "Open chat D." became open_app with
+    # a non-app target and waited 8 s on the planner.
+    result = await _goal_raw(
+        world, "Open first chat.", hint="open_app", parameters='{"app": "first chat"}'
+    )
+    assert result["status"] == "use_operate_app", result
+    assert result["execution_outcome"] == "not_started"
+    assert "operate_app" in result["guidance"]
+    assert world.planner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_invented_in_app_operations_go_back_to_live_at_once(world):
+    import json
+
+    actions = json.dumps(
+        [
+            {"operation": "open_app", "parameters": {"app": "Fictional Chat"}},
+            {"operation": "search_contacts", "parameters": {"name": "Akash"}},
+            {"operation": "open_chat", "parameters": {"name": "Akash"}},
+        ]
+    )
+    result = await _goal_raw(world, "Open chat of Akash Singh Thakur.", actions=actions)
+    assert result["status"] == "use_operate_app", result
+    assert world.planner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_request_while_an_app_is_in_use_goes_to_live(world):
+    ctx = world.utter("Look at Notepad.")
+    await world.step(ctx, "observe", 1, app="Notepad")
+    result = await _goal_raw(world, "Scroll down a little.")
+    assert result["status"] == "use_operate_app", result
+    assert world.planner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_opening_a_real_app_still_opens_it(world):
+    result = await _goal_raw(
+        world, "Open Calculator.", hint="open_app", parameters='{"app": "Calculator"}'
+    )
+    assert result.get("ok") is True, result
+    assert result.get("status") != "use_operate_app"

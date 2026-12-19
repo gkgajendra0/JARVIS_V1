@@ -39,6 +39,20 @@ FIXTURE_TEXT = "JARVIS HCU fixture"
 _CALC_SEQUENCE = ("Clear", "Three", "Multiply by", "One", "Five", "Equals")
 
 
+class _PictureSink:
+    """Stands in for the realtime session: keeps the pictures it is shown."""
+
+    def __init__(self) -> None:
+        from livekit.agents import llm
+
+        self.chat_ctx = llm.ChatContext.empty()
+        self.shown = 0
+
+    async def update_chat_ctx(self, chat_ctx) -> None:
+        self.chat_ctx = chat_ctx
+        self.shown += 1
+
+
 class Harness:
     """One conversation driving the production ``operate_app`` entry point."""
 
@@ -56,6 +70,7 @@ class Harness:
             )
         self._handles = 0
         self.ctx: Any = None
+        self.pictures = _PictureSink()
         self.timings: list[dict[str, Any]] = []
 
     def utter(self, text: str) -> None:
@@ -67,7 +82,14 @@ class Harness:
         self._handles += 1
         handle = types.SimpleNamespace(id=f"acc-{self._handles}", interrupted=False)
         self.conversation.bind_response_request(handle.id)
-        self.ctx = types.SimpleNamespace(speech_handle=handle)
+        self.ctx = types.SimpleNamespace(
+            speech_handle=handle,
+            # Model-free: a picture from action=look is accepted here (the
+            # file is read and encoded exactly as for Gemini Live).
+            session=types.SimpleNamespace(
+                current_agent=types.SimpleNamespace(realtime_llm_session=self.pictures)
+            ),
+        )
 
     async def step(self, action: str, n: int, **kwargs) -> dict[str, Any]:
         started = time.perf_counter()
@@ -481,6 +503,90 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         }
 
     await _case(rows, "S1", "Switch applications by name and continue", switch_back)
+
+    async def picture_click():
+        # The picture path end to end on the real screen: the point Live would
+        # give for Notepad's File menu is derived from the menu's real position
+        # (accessibility bounds), then clicked through look + click_point.
+        from jarvis.computer.window_geometry import _native_layout, native_to_frame
+
+        h.utter("Open the File menu in Notepad from a picture.")
+        await h.step("observe", 1, app="Notepad", last_step=False)
+        binding = h.context.current()
+        executor = runtime._executors["windows:desktop.interact"]
+        engine = executor.engine
+        record = await asyncio.to_thread(
+            engine._call, "AX", {"mode": "observe", "window_ref": binding.window_ref}
+        )
+        menu = next(
+            (
+                e
+                for e in record.get("elements") or ()
+                if str(e.get("name") or "").casefold() == "file" and e.get("bounds")
+            ),
+            None,
+        )
+        if menu is None:
+            return False, {
+                "error": "File menu bounds not reported",
+                "names": [
+                    str(e.get("name") or "")[:20] for e in record.get("elements") or ()
+                ][:12],
+            }
+        before = len(record.get("elements") or ())
+        looked = await h.step("look", 2, app="Notepad", last_step=False)
+        if looked.get("ok") is not True:
+            return False, {"look": _outcome(looked)}
+        look = executor._looks[binding.window_ref]
+        pid = (binding.process or {}).get("pid")
+        layout = await asyncio.to_thread(_native_layout, int(pid or 0), binding.title)
+        bx, by, bw, bh = menu["bounds"]
+        mapped = native_to_frame(layout, bx + bw / 2, by + bh / 2, *look.frame)
+        if layout is None or mapped is None:
+            return False, {"error": "native layout not mapped", "frame": look.frame}
+        zoom = look.zoom
+        u = (mapped[0] - zoom.region[0]) * zoom.scale_x
+        v = (mapped[1] - zoom.region[1]) * zoom.scale_y
+        point = f"{round(v / zoom.height * 1000)},{round(u / zoom.width * 1000)}"
+        clicked = await h.step(
+            "click_point", 3, app="Notepad", point=point, label="File", last_step=False
+        )
+        await asyncio.sleep(0.6)
+        after = await asyncio.to_thread(
+            engine._call, "AX", {"mode": "observe", "window_ref": binding.window_ref}
+        )
+        found = await asyncio.to_thread(
+            engine._call,
+            "AX",
+            {
+                "mode": "find",
+                "window_ref": binding.window_ref,
+                "query": {"name_contains": "Save as"},
+                "limit": 5,
+            },
+        )
+        opened = (
+            bool(found.get("matches")) or len(after.get("elements") or ()) >= before + 3
+        )
+        await h.step("observe", 4, app="Notepad", last_step=False)
+        closed = await h.step("press_keys", 5, app="Notepad", keys="ESCAPE")
+        return clicked.get("ok") is True and opened and h.pictures.shown > 0, {
+            "point": point,
+            "frame": list(look.frame),
+            "window_rect": [round(v, 1) for v in look.rect.as_tuple()],
+            "menu_frame_px": [round(mapped[0], 1), round(mapped[1], 1)],
+            "click": _outcome(clicked),
+            "menu_opened": opened,
+            "pictures_shown": h.pictures.shown,
+            "escape": _outcome(closed),
+        }
+
+    await _case(
+        rows,
+        "P1",
+        "Picture click (look + click_point) opens Notepad's File menu",
+        picture_click,
+    )
 
     return {"cases": rows, "steps": h.timings, "fixture": fixture.name}
 

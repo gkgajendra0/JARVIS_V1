@@ -226,7 +226,10 @@ class FakeHcuDaemon:
 
     def __call__(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert method == "call", method
-        assert params["tool"] == "AX" and params["format"] == "records"
+        assert params["format"] == "records"
+        if params["tool"] == "GUI":
+            return self._gui(params)
+        assert params["tool"] == "AX"
         args = params["args"]
         self.calls.append((args["mode"], copy.deepcopy(args)))
         mode = args["mode"]
@@ -397,6 +400,64 @@ class FakeHcuDaemon:
         else:
             return
         display["name"] = f"Display is {shown}"
+
+    # -- GUI (pictures and pointer input) ------------------------------------
+
+    screen_size = (1366, 572)
+    picture_path = ""
+
+    def _gui(self, params: dict[str, Any]) -> dict[str, Any]:
+        actions = params["args"]["actions"]
+        self.calls.append(("gui:" + actions[0]["type"], copy.deepcopy(params["args"])))
+        kind = actions[0]["type"]
+        if kind == "screenshot":
+            width, height = self.screen_size
+            return {
+                "ok": True,
+                "tool": "GUI",
+                "screen": {
+                    "width": width,
+                    "height": height,
+                    "coordinate_space": "image_pixels",
+                    "image": self.picture_path,
+                },
+                "input_emitted": False,
+            }
+        if kind == "zoom":
+            x0, y0, x1, y1 = actions[0]["region"]
+            scale = 2.0
+            return {
+                "ok": True,
+                "tool": "GUI",
+                "images": [self.picture_path],
+                "evidence": {
+                    "zoom": {
+                        "region": [x0, y0, x1, y1],
+                        "width": int((x1 - x0) * scale),
+                        "height": int((y1 - y0) * scale),
+                        "scale_x": scale,
+                        "scale_y": scale,
+                    }
+                },
+                "input_emitted": False,
+            }
+        request_id = params.get("request_id")
+        if request_id and request_id in self.replays:
+            return {**self.replays[request_id], "replayed": True}
+        for action in actions:
+            self.inputs.append(
+                {"gui": action["type"], "x": action["x"], "y": action["y"]}
+            )
+        window = self.windows.get(self.active)
+        if window is not None and not any(
+            e["name"] == "Save as" for e in window.elements
+        ):
+            # A pointer click opened a menu (the File menu, in the fixture).
+            window.elements.append(el(f"r{next(self._ref_ids)}", "menuitem", "Save as"))
+        record = {"ok": True, "tool": "GUI", "input_emitted": True}
+        if request_id:
+            self.replays[request_id] = record
+        return record
 
     def input_count(self) -> int:
         return len(self.inputs)

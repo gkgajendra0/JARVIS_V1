@@ -671,7 +671,10 @@ def build_default_self_model() -> SelfModelRegistry:
                 "src/jarvis/computer/desktop_engine.py",
                 "src/jarvis/computer/hcu_engine.py",
                 "src/jarvis/computer/window_identity.py",
+                "src/jarvis/computer/window_geometry.py",
+                "src/jarvis/computer/chromium_wake.py",
                 "src/jarvis/voice/desktop_tool.py",
+                "src/jarvis/voice/desktop_vision.py",
                 "src/jarvis/third_party",
             ),
             parent_component_id="hands",
@@ -680,6 +683,7 @@ def build_default_self_model() -> SelfModelRegistry:
                 "jarvis.capabilities.visual_desktop",
                 "jarvis.capabilities.desktop_interact",
                 "jarvis.voice.desktop_tool",
+                "jarvis.voice.desktop_vision",
             ),
         ),
         C(

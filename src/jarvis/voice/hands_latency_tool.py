@@ -104,6 +104,8 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             "activate",
             "wait",
             "list_windows",
+            "look",
+            "click_point",
         ],
         step_number: int,
         app: str = "",
@@ -116,6 +118,8 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         direction: Literal["none", "up", "down", "left", "right"] = "none",
         last_step: bool = True,
         confirmed: bool = False,
+        point: str = "",
+        label: str = "",
     ) -> dict[str, object] | ToolResult:
         """Do one step inside an application window; decide the next from the result.
 
@@ -126,7 +130,10 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         (select text inside element), scroll (element, direction), press_keys
         (one editing/navigation chord such as CTRL+A, BACKSPACE, DOWN; never
         Enter), activate (bring the window forward), wait (until text appears),
-        list_windows (what is open).
+        list_windows (what is open), look (a picture of the window, only when
+        observe/find do not show what is needed), click_point (click a spot in
+        the latest picture: point "y,x" in 0-1000 of the picture and label =
+        what you are clicking).
         step_number: 1, 2, 3... in order within one user request.
         app: only when the user names the application, else empty.
         element: a ref such as "r12" returned by observe or find in this app.
@@ -160,7 +167,30 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             keys=keys,
             direction=str(direction),
             confirmed=bool(confirmed),
+            point=str(point),
+            label=str(label),
         )
+        if action == "look" and result.get("ok") is True:
+            from jarvis.voice.desktop_vision import show_picture
+
+            image = str(result.pop("image", "") or "")
+            shown = bool(image) and await show_picture(
+                context,
+                image,
+                f"Picture of the {result.get('app') or 'application'} window "
+                "(operate_app look).",
+            )
+            if not shown:
+                result = {
+                    **result,
+                    "ok": False,
+                    "status": "failed",
+                    "execution_outcome": "no_effect",
+                    "reason": "the picture could not be shown",
+                    "guidance": "Use observe, find, the search box or scroll instead.",
+                }
+        else:
+            result.pop("image", None)
         from jarvis.voice.desktop_tool import (
             QUIET_AFTER_REPEATS,
             silent_success_eligible,

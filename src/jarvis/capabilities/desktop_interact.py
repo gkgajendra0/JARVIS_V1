@@ -26,6 +26,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from jarvis.authority.types import ActionAttributes, ActionScope
@@ -48,16 +49,27 @@ from jarvis.computer.window_identity import ProcessIdentity, process_identity
 OPERATION = "desktop_interact"
 CAPABILITY_KEY = "windows:desktop.interact"
 
-READ_ACTIONS = frozenset({"list_windows", "observe", "find", "read", "wait"})
+READ_ACTIONS = frozenset({"list_windows", "observe", "find", "read", "wait", "look"})
 INPUT_ACTIONS = frozenset(
-    {"click", "type", "replace_text", "select_text", "scroll", "press_keys"}
+    {
+        "click",
+        "type",
+        "replace_text",
+        "select_text",
+        "scroll",
+        "press_keys",
+        "click_point",
+    }
 )
+# A picture of the window answers one click: older pictures are not trusted.
+LOOK_MAX_AGE_SECONDS = 45.0
+_POINT_MARGIN = 2.0
 WINDOW_ACTIONS = frozenset({"activate"})
 ACTIONS = READ_ACTIONS | INPUT_ACTIONS | WINDOW_ACTIONS
 
 MAX_TEXT = 2_000
 MAX_QUERY = 200
-MAX_CONTROLS = 60
+MAX_CONTROLS = 100
 MAX_READ_TEXT = 4_000
 _WAIT_TIMEOUT_MS = 8_000
 
@@ -149,6 +161,31 @@ _KEY_CONSEQUENCES = {
 _SINGLE_CHARACTER = re.compile(r"^[A-Z0-9]$")
 _PASSWORD_ROLES = {"password", "password text", "secure text field"}
 _TEXT_ROLES = {"textbox", "document", "text area"}
+_INPUT_ROLES = {"textbox", "document", "text area", "searchbox", "combobox", "edit"}
+_ITEM_ROLES = {
+    "listitem",
+    "treeitem",
+    "dataitem",
+    "tab",
+    "tabitem",
+    "link",
+    "hyperlink",
+    "button",
+    "menuitem",
+    "checkbox",
+    "radiobutton",
+    "splitbutton",
+}
+
+
+def _control_tier(item) -> int:
+    if item.role in _INPUT_ROLES:
+        return 0
+    if item.role in _ITEM_ROLES:
+        return 1
+    return 2
+
+
 # Controls whose presence means Enter (a typed line break) may submit.
 SUBMIT_TERMS = ("send", "submit", "post", "reply", "comment", "publish", "tweet")
 
@@ -272,9 +309,18 @@ class DesktopInteractExecutor:
         *,
         identity_lookup: Callable[..., ProcessIdentity | None] = process_identity,
         execution_enabled: bool = True,
+        geometry: Any = "default",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._engine_factory = engine_factory
         self._identity_lookup = identity_lookup
+        if geometry == "default":
+            from jarvis.computer.window_geometry import default_geometry
+
+            geometry = default_geometry()
+        self._geometry = geometry
+        self._clock = clock
+        self._looks: dict[str, _Look] = {}
         self._engine: DesktopEngine | None = None
         self._engine_lock = threading.Lock()
         self.descriptor = CapabilityDescriptor.create(
@@ -351,6 +397,22 @@ class DesktopInteractExecutor:
         if action == "press_keys":
             step["keys"] = list(normalize_keys(params.get("keys")))
             consequence = key_consequence(tuple(step["keys"]))
+        if action == "click_point":
+            # A picture-based click names what it clicks; the name decides the
+            # consequence exactly as for an observed control.
+            target_name = str(params.get("target_name") or "").strip()[:160]
+            if not target_name:
+                raise ValueError("say what is being clicked (label)")
+            consequence = control_consequence(target_name)
+            if consequence == "blocked":
+                raise ValueError(
+                    f"{target_name!r} is outside interactive desktop control"
+                )
+            step["target_name"] = target_name
+            step["point"] = list(_point(params.get("point")))
+            step["look_id"] = str(params.get("look_id") or "")[:64]
+            if not re.fullmatch(r"[a-f0-9]{8,64}", step["look_id"]):
+                raise ValueError("a picture-based click needs a current look")
         if action == "click":
             # The voice layer passes the observed control's name; the executor
             # re-reads the live control and refuses if its consequence differs.
@@ -484,6 +546,12 @@ class DesktopInteractExecutor:
                     },
                 )
             window = self._revalidate_window(engine, binding)
+            if action == "look":
+                return self._look(prepared, started, engine, binding, window)
+            if action == "click_point":
+                return self._click_point(
+                    prepared, started, engine, binding, window, step
+                )
             if action == "observe":
                 return self._observe(prepared, started, engine, binding, window)
             if action == "find":
@@ -566,7 +634,13 @@ class DesktopInteractExecutor:
             for item in observation.elements
             if item.ref and (item.name or item.value or item.role in _TEXT_ROLES)
         ]
+        # Useful controls first (inputs, list entries, buttons ...), each tier
+        # in screen order, so a long list is not cut off behind static text.
+        actionable.sort(key=_control_tier)
         controls = [item.summary() for item in actionable[:MAX_CONTROLS]]
+        roles: dict[str, int] = {}
+        for item in actionable:
+            roles[item.role] = roles.get(item.role, 0) + 1
         return self._result(
             prepared,
             CapabilityStatus.SUCCEEDED,
@@ -580,6 +654,8 @@ class DesktopInteractExecutor:
                     "controls": controls,
                     "control_count": len(actionable),
                     "truncated": len(actionable) > MAX_CONTROLS,
+                    "role_counts": roles,
+                    "accessibility_wake": getattr(engine, "last_wake", ""),
                     "coverage_complete": observation.coverage_complete,
                     "snapshot_id": observation.snapshot_id,
                     "engine_instance": engine.instance_id,
@@ -667,6 +743,114 @@ class DesktopInteractExecutor:
                 "desktop": {"action": "wait", "text_present": True},
                 "effect": "none",
                 "verification_passed": True,
+            },
+        )
+
+    def _look(self, prepared, started, engine, binding, window):
+        if not window.active:
+            return self._failure(
+                prepared,
+                started,
+                "not_in_front",
+                f"{window.title or 'the window'} is behind other windows",
+            )
+        screen = engine.screenshot()
+        process = binding.get("process") or {}
+        rect = (
+            self._geometry.rect(
+                process.get("pid"), window.title, screen.width, screen.height
+            )
+            if self._geometry is not None
+            else None
+        )
+        if rect is None:
+            return self._failure(
+                prepared,
+                started,
+                "geometry_unknown",
+                "the window's position on screen could not be verified",
+            )
+        zoom = engine.zoom(rect.as_tuple())
+        look_id = hashlib.sha256(
+            f"{binding['window_ref']}|{zoom.image}|{time.monotonic_ns()}".encode()
+        ).hexdigest()[:16]
+        self._looks[binding["window_ref"]] = _Look(
+            look_id, zoom, rect, self._clock(), (screen.width, screen.height)
+        )
+        return self._result(
+            prepared,
+            CapabilityStatus.SUCCEEDED,
+            started,
+            {
+                "desktop": {
+                    "action": "look",
+                    "look_id": look_id,
+                    "image": zoom.image,
+                    "image_width": zoom.width,
+                    "image_height": zoom.height,
+                    "window": _window_payload(window),
+                    "engine_instance": engine.instance_id,
+                },
+                "effect": "none",
+                "verification_passed": True,
+            },
+        )
+
+    def _click_point(self, prepared, started, engine, binding, window, step):
+        look = self._looks.get(binding["window_ref"])
+        if (
+            look is None
+            or look.look_id != step["look_id"]
+            or self._clock() - look.at > LOOK_MAX_AGE_SECONDS
+        ):
+            return self._failure(
+                prepared,
+                started,
+                "look_stale",
+                "the picture of the window is missing or too old; look again",
+            )
+        if not window.active:
+            return self._failure(
+                prepared,
+                started,
+                "not_in_front",
+                f"{window.title or 'the window'} is behind other windows",
+            )
+        y, x = step["point"]
+        u = x / 1000.0 * look.zoom.width
+        v = y / 1000.0 * look.zoom.height
+        fx, fy = look.zoom.frame_point(u, v)
+        if not look.rect.contains(fx, fy, margin=_POINT_MARGIN):
+            return self._failure(
+                prepared,
+                started,
+                "outside_window",
+                "that point is outside the application window",
+            )
+        request_id = (
+            "jarvis-"
+            + hashlib.sha256(
+                payload_key(prepared.execution_payload["step_key"], step).encode()
+            ).hexdigest()[:32]
+        )
+        # One picture answers one click: the screen changes after it.
+        self._looks.pop(binding["window_ref"], None)
+        acted = engine.click_point(fx, fy, request_id=request_id)
+        return self._result(
+            prepared,
+            CapabilityStatus.SUCCEEDED,
+            started,
+            {
+                "desktop": {
+                    "action": "click_point",
+                    "label": step["target_name"],
+                    "verification": "delivered",
+                    "replayed": acted.replayed,
+                    "timing_ms": acted.timing_ms,
+                },
+                "effect": "applied",
+                "input_emitted": acted.input_emitted,
+                "verification_passed": False,
             },
         )
 
@@ -802,6 +986,31 @@ _CONSEQUENCE_WORDS = {
     "external_side_effect": "send or submit",
     "destructive": "delete",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _Look:
+    look_id: str
+    zoom: Any
+    rect: Any
+    at: float
+    frame: tuple[int, int] = (0, 0)
+
+
+def _point(value: object) -> tuple[int, int]:
+    """``[y, x]`` in 0-1000 of the picture, as a list or "y,x" text."""
+
+    if isinstance(value, str):
+        value = [part for part in re.split(r"[\s,;]+", value.strip(" []()")) if part]
+    if not isinstance(value, list | tuple) or len(value) != 2:
+        raise ValueError("point must be [y, x] in 0-1000 of the picture")
+    try:
+        y, x = (round(float(part)) for part in value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("point must be two numbers") from exc
+    if not (0 <= y <= 1000 and 0 <= x <= 1000):
+        raise ValueError("point must be within 0-1000 of the picture")
+    return y, x
 
 
 def _summary(action: str, step: dict[str, Any], app: str) -> str:

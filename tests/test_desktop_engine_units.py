@@ -292,3 +292,20 @@ def test_daemon_unavailable_restarts_the_engine_and_retries_once():
     engine._desktop = None
     assert engine.windows()
     assert calls["n"] == 2 and len(connects) == 3
+
+
+def test_useful_controls_come_first_in_screen_order():
+    from jarvis.capabilities.desktop_interact import _control_tier
+    from jarvis.computer.desktop_engine import EngineElement
+
+    elements = [
+        EngineElement(ref=f"t{i}", role="text", name=f"label {i}") for i in range(90)
+    ]
+    elements += [
+        EngineElement(ref="c1", role="listitem", name="Fictional Contact"),
+        EngineElement(ref="s1", role="textbox", name="Search"),
+        EngineElement(ref="c2", role="listitem", name="Another Contact"),
+    ]
+    ranked = sorted(elements, key=_control_tier)
+    assert [e.ref for e in ranked[:3]] == ["s1", "c1", "c2"]
+    assert ranked[3].ref == "t0"  # the rest keeps screen order

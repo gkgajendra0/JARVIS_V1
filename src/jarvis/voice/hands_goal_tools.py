@@ -1089,6 +1089,78 @@ class HandsGoalAgentTools:
             mode="live_plan_context" if contextual else "live_plan",
         )
 
+    async def _in_app_redirect(
+        self,
+        *,
+        turn,
+        operation_hint: str,
+        parameters_json: str,
+        actions_json: str,
+    ) -> dict[str, object] | None:
+        """Send work INSIDE an app back to the realtime model at once.
+
+        With the desktop engine on, the realtime model operates applications
+        itself (``operate_app``); the cloud planner only adds a slow second plan
+        for the same thing. Nothing runs here: the result only tells the model
+        to continue step by step. ``None`` keeps the planner route.
+        """
+
+        if self._desktop is None:
+            return None
+        reason = ""
+        try:
+            raw = json.loads(actions_json) if actions_json else []
+        except (json.JSONDecodeError, TypeError):
+            raw = []
+        items = raw if isinstance(raw, list) else []
+        invented = sorted(
+            {
+                str(item["operation"])
+                for item in items
+                if isinstance(item, dict)
+                and item.get("operation")
+                and item["operation"] not in LIVE_PROPOSABLE_OPERATIONS
+            }
+        )
+        if invented:
+            reason = "operations that are steps inside an app: " + ", ".join(invented)
+        elif operation_hint in {"open_app", "focus_window"}:
+            try:
+                target = json.loads(parameters_json or "{}").get("app")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                target = None
+            if (
+                isinstance(target, str)
+                and target.strip()
+                and not await self._desktop.names_installed_app(target)
+                and not await self._desktop.names_installed_app(
+                    target.removeprefix("the ").strip()
+                )
+            ):
+                reason = f"{target!r} is not an installed app"
+        elif not operation_hint and (
+            self._desktop.context.current() is not None
+            or self._desktop.context.recently_opened() is not None
+        ):
+            reason = "an application is in use and no app-level action was named"
+        if not reason:
+            return None
+        LOGGER.info("Hands in-app request returned to the realtime model | %s", reason)
+        return {
+            "ok": False,
+            "status": "use_operate_app",
+            "execution_outcome": "not_started",
+            "completion_mode": "in_app_redirect",
+            "canonical_user_turn_id": turn.turn_id,
+            "reason": "This is a step inside an application.",
+            "guidance": (
+                "Nothing ran. Do this now with operate_app, one step at a time: "
+                "observe the app, then act on its refs (search box first to find "
+                "a chat, file or item; scroll if there is no search). Do not "
+                "call use_computer again for this request."
+            ),
+        }
+
     async def _in_app_handoff(
         self, *, admission, parsed, turn, **kwargs: object
     ) -> dict[str, object] | None:
@@ -1720,6 +1792,16 @@ class HandsGoalAgentTools:
                             claim_ms,
                         )
                         return fast_result
+
+            redirect = await self._in_app_redirect(
+                turn=turn,
+                operation_hint=operation_hint,
+                parameters_json=parameters_json,
+                actions_json=actions_json,
+            )
+            if redirect is not None:
+                self._log_goal_latency("in_app_redirect", total_started, claim_ms)
+                return redirect
 
             planner_kwargs: dict[str, object] = {}
             if (
