@@ -465,6 +465,13 @@ def build_default_self_model() -> SelfModelRegistry:
             logger_prefixes=("jarvis.memory",),
         ),
         C(
+            "memory.evaluation",
+            "Fictional context-memory corpus and deterministic scorer (evaluation only).",
+            ("src/jarvis/context_eval",),
+            parent_component_id="memory",
+            logger_prefixes=("jarvis.context_eval",),
+        ),
+        C(
             "memory.conversation",
             "Canonical conversation/live-context memory coordination.",
             (
