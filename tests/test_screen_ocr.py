@@ -69,12 +69,15 @@ def test_text_lines_are_top_to_bottom_with_heights():
     assert text_lines(parse(RAW), 100) == ["5%: File", "50%: Akash Singh Thakur"]
 
 
-def _runner(returncode=0, stdout=RAW, exc=None, seen=None):
+def _runner(returncode=0, result=RAW, exc=None, seen=None, stdout="noise"):
     def run(argv, **kwargs):
         if seen is not None:
             seen.append((argv, kwargs))
         if exc is not None:
             raise exc
+        if result is not None:
+            with open(kwargs["env"]["JARVIS_OCR_OUT"], "w", encoding="utf-8-sig") as f:
+                f.write(result)
         return types.SimpleNamespace(returncode=returncode, stdout=stdout)
 
     return run
@@ -92,7 +95,32 @@ def test_the_image_path_goes_through_the_environment_not_the_command():
 
 def test_failures_return_none():
     assert WindowsOcr(runner=_runner(returncode=1)).read("p.png") is None
-    assert WindowsOcr(runner=_runner(stdout="not json")).read("p.png") is None
+    assert WindowsOcr(runner=_runner(result="not json")).read("p.png") is None
+    assert WindowsOcr(runner=_runner(result="")).read("p.png") is None
     timeout = subprocess.TimeoutExpired("powershell.exe", 8)
     assert WindowsOcr(runner=_runner(exc=timeout)).read("p.png") is None
     assert WindowsOcr(runner=_runner(exc=OSError("missing"))).read("p.png") is None
+
+
+def test_the_result_comes_from_a_utf8_file_not_the_console(tmp_path):
+    """Console output is re-encoded and wrapped by Windows PowerShell; the file is not."""
+
+    seen = []
+    long_line = json.dumps(
+        [
+            {
+                "t": "नमस्ते " * 40,
+                "w": [{"t": "नमस्ते", "x": i, "y": 1, "w": 5, "h": 5} for i in range(40)],
+            }
+        ]
+    )
+    reader = WindowsOcr(
+        runner=_runner(result=long_line, stdout="garbage\n{", seen=seen)
+    )
+    lines = reader.read("p.png")
+    assert lines and lines[0].words[0].text == "नमस्ते" and len(lines[0].words) == 40
+    out = seen[0][1]["env"]["JARVIS_OCR_OUT"]
+    assert "JARVIS_OCR_OUT" in seen[0][0][-1]
+    import os
+
+    assert not os.path.exists(out)

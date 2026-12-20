@@ -8,8 +8,12 @@ makes it exact in any application.
 
 The engine is reached through Windows PowerShell 5.1 (part of Windows), so no
 package is installed into JARVIS. The image path is passed in an environment
-variable, never in the command text. Every call has a deadline; any failure
-returns ``None`` and the caller falls back to zoom-and-point.
+variable, never in the command text. The result is written to a UTF-8 file
+named in another environment variable, never read from the console: Windows
+PowerShell re-encodes console output to the OEM code page and wraps long
+lines, which corrupted the JSON for windows with a lot of text (owner run,
+20 Dec). Every call has a deadline; any failure returns ``None`` and the
+caller falls back to zoom-and-point.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
@@ -55,7 +60,8 @@ $lines = @(foreach ($line in $result.Lines) {
   [pscustomobject]@{ t = $line.Text; w = @(foreach ($word in $line.Words) {
     $r = $word.BoundingRect
     [pscustomobject]@{ t = $word.Text; x = $r.X; y = $r.Y; w = $r.Width; h = $r.Height } }) } })
-ConvertTo-Json -Compress -Depth 5 -InputObject $lines
+$json = ConvertTo-Json -Compress -Depth 5 -InputObject $lines
+[System.IO.File]::WriteAllText($env:JARVIS_OCR_OUT, $json, (New-Object System.Text.UTF8Encoding $false))
 """
 
 
@@ -132,7 +138,13 @@ class WindowsOcr:
 
     def read(self, image_path: str) -> list[OcrLine] | None:
         started = time.perf_counter()
-        env = {**os.environ, "JARVIS_OCR_IMAGE": str(image_path)}
+        handle, out_path = tempfile.mkstemp(prefix="jarvis-ocr-", suffix=".json")
+        os.close(handle)
+        env = {
+            **os.environ,
+            "JARVIS_OCR_IMAGE": str(image_path),
+            "JARVIS_OCR_OUT": out_path,
+        }
         try:
             done = self._run(
                 [
@@ -147,6 +159,7 @@ class WindowsOcr:
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=_TIMEOUT_SECONDS,
                 env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -156,10 +169,27 @@ class WindowsOcr:
                     "Screen text recognition unavailable | exit=%s", done.returncode
                 )
                 return None
-            lines = parse(done.stdout)
+            with open(out_path, encoding="utf-8-sig") as result:
+                raw = result.read()
+            if not raw.strip():
+                LOGGER.info("Screen text recognition failed | error=empty_result")
+                return None
+            lines = parse(raw)
+        except json.JSONDecodeError as exc:
+            LOGGER.info(
+                "Screen text recognition failed | error=JSONDecodeError | chars=%s | at=%s",
+                len(exc.doc or ""),
+                exc.pos,
+            )
+            return None
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             LOGGER.info("Screen text recognition failed | error=%s", type(exc).__name__)
             return None
+        finally:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
         LOGGER.info(
             "Screen text recognised | lines=%s | elapsed_ms=%.0f",
             len(lines),
