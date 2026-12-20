@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -37,6 +38,7 @@ from jarvis.authority.spoken_confirmation import (
     BROKER,
     CONFIRM_WINDOW_SECONDS,
     CONFIRMATION_REQUIRED,
+    is_spoken_no,
     is_spoken_yes,
 )
 from jarvis.authority.types import ActionOrigin
@@ -130,9 +132,14 @@ Habits that work in every app:
   matching result. Long lists only show what is on screen.
 - No search box: scroll the list (scroll with element=<the list>, direction)
   and observe again; stop after 10 scrolls or when nothing changes, and ask.
-- Use action=look (a picture of the window) only when observe and find do not
-  show what is needed; then click_point with point "y,x" (0-1000 of the
-  picture) and a truthful label of what you click. One picture, one click.
+- Use action=look (a picture of the window, with text_lines read from it)
+  only when observe and find do not show what is needed. Then click_point with
+  point "y,x" (0-1000 of the picture) and label = the exact words written on
+  the thing (JARVIS clicks the exact position of those words). For an icon
+  without words, a point_again result returns an enlarged view: point again.
+- After every click_point you receive a picture and text of the result. Only
+  if it shows what the user asked for may you say it is done; never claim a
+  result you have not seen.
 - If a dialog or popup appears, read it; dismiss harmless ones, and ask the
   user about anything that saves, sends, deletes, signs in or pays.
 - After the last step, confirm the result in one short sentence.
@@ -305,6 +312,17 @@ def _shortlist_terms(display_name: str, app_id: str) -> set[str]:
     return terms
 
 
+# conversation session id -> its desktop session, so the voice runtime can
+# answer a pending confirmation when the model cannot (see answer_pending).
+_SESSIONS: weakref.WeakValueDictionary[str, DesktopSession] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def desktop_session_for(session_id: str) -> DesktopSession | None:
+    return _SESSIONS.get(str(session_id or ""))
+
+
 class DesktopSession:
     """Owns desktop steps for one realtime conversation."""
 
@@ -334,6 +352,49 @@ class DesktopSession:
         self._clock = clock
         # The one consequential step the owner was asked to confirm.
         self._pending_confirmation: dict[str, Any] | None = None
+        session_id = getattr(conversation, "session_id", None)
+        if session_id:
+            _SESSIONS[str(session_id)] = self
+
+    # -- answering a confirmation without the model ------------------------
+
+    def pending_question(self) -> str | None:
+        """The confirmation the owner still owes an answer to, if any."""
+
+        pending = self._pending_confirmation
+        if pending is None or self._clock() - pending["at"] > CONFIRM_WINDOW_SECONDS:
+            return None
+        return str(pending.get("summary") or "do that")
+
+    async def answer_pending(self, turn: Any) -> dict[str, Any] | None:
+        """Carry out or drop the pending step from the owner's own words.
+
+        Used by the voice runtime when the realtime model has lost authority
+        (the conversation is contested) and so cannot act on "yes"/"send it".
+        The answer must be a NEW utterance, short and unambiguous; the step is
+        exactly the one that was asked about, and it still runs through
+        Authority with the spoken confirmation. ``None``: not an answer.
+        """
+
+        pending = self._pending_confirmation
+        generation = int(getattr(turn, "user_utterance_generation", 0) or 0)
+        if (
+            pending is None
+            or self._clock() - pending["at"] > CONFIRM_WINDOW_SECONDS
+            or generation <= pending["generation"]
+        ):
+            return None
+        text = str(getattr(turn, "text", "") or "")
+        if is_spoken_no(text):
+            self._pending_confirmation = None
+            BROKER.clear(self._conversation.session_id)
+            LOGGER.info("Pending desktop step declined by the owner")
+            return {"declined": True, "summary": pending.get("summary")}
+        if not is_spoken_yes(text):
+            return None
+        LOGGER.info("Pending desktop step answered by the owner while the model waited")
+        result = await self.run(invocation=None, **pending["full_args"], confirmed=True)
+        return {"declined": False, "summary": pending.get("summary"), "result": result}
 
     # -- entry -------------------------------------------------------------
 
@@ -482,6 +543,12 @@ class DesktopSession:
                 return False
             await asyncio.sleep(0.05)
 
+    def _take_picture(self, payload: dict[str, Any], desktop: dict[str, Any]) -> None:
+        self.context.last_look = str(desktop.get("look_id") or "")
+        # The path is for delivery to the model only, never spoken or stored.
+        payload["image"] = str(desktop.get("image") or "")
+        payload["text_lines"] = list(desktop.get("text_lines") or [])[:60]
+
     async def _turn(self, invocation: Any):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._wait
@@ -598,6 +665,8 @@ class DesktopSession:
             summary = BROKER.pending_summary(self._conversation.session_id) or action
             self._pending_confirmation = {
                 "args": _core_args(args),
+                "full_args": {k: v for k, v in args.items() if k != "confirmed"},
+                "summary": summary,
                 "generation": generation,
                 "at": self._clock(),
             }
@@ -1035,22 +1104,43 @@ class DesktopSession:
                 "the same find."
             )
         elif action == "look" and result.ok:
-            self.context.last_look = str(desktop.get("look_id") or "")
-            # The path is for delivery to the model only, never spoken or stored.
-            payload["image"] = str(desktop.get("image") or "")
+            self._take_picture(payload, desktop)
             payload["next"] = (
-                "The picture of the window is the latest image you received. "
-                "To click something in it, call click_point with point=[y, x] "
-                "in 0-1000 of the picture and label=<what it is>. Prefer refs "
-                "from observe or find whenever they exist."
+                "The picture of the window is the latest image you received; "
+                "text_lines is the text read from it (top to bottom). To click "
+                'something, call click_point with point "y,x" (0-1000 of the '
+                "picture) and label = the exact words written on it; JARVIS "
+                "clicks the exact position of those words. Prefer refs from "
+                "observe or find whenever they exist."
+            )
+        elif action == "click_point" and result.ok and desktop.get("point_again"):
+            self._take_picture(payload, desktop)
+            payload["status"] = "point_again"
+            payload["ok"] = False
+            payload["execution_outcome"] = "not_started"
+            payload["next"] = (
+                "Nothing was clicked. The latest image is an enlarged view around "
+                'your point. Call click_point again with point "y,x" in 0-1000 '
+                "of THIS picture and the same label."
             )
         elif action == "click_point" and result.ok:
-            self.context.last_look = ""
             self.context.forget_refs()
-            payload["next"] = (
-                "Input was sent. Observe (or look) to confirm the result before "
-                "the next step."
-            )
+            payload["snapped_to_text"] = bool(desktop.get("snapped_to_text"))
+            if desktop.get("image"):
+                self._take_picture(payload, desktop)
+                payload["next"] = (
+                    "The click was sent. The latest image and text_lines show the "
+                    "window AFTER the click. Check them: only if they show what "
+                    "the user asked for (for example the right name in a header) "
+                    "may you say it is done; otherwise say what you see and try "
+                    "again or ask."
+                )
+            else:
+                self.context.last_look = ""
+                payload["next"] = (
+                    "The click was sent but could not be checked. Look again to "
+                    "confirm the result before saying it is done."
+                )
         elif action == "read" and result.ok:
             payload["text"] = desktop.get("text", "")
             payload["untrusted_application_text"] = True

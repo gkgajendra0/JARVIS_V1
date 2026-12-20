@@ -170,7 +170,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             point=str(point),
             label=str(label),
         )
-        if action == "look" and result.get("ok") is True:
+        if result.get("image"):
             from jarvis.voice.desktop_vision import show_picture
 
             image = str(result.pop("image", "") or "")
@@ -180,7 +180,15 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                 f"Picture of the {result.get('app') or 'application'} window "
                 "(operate_app look).",
             )
-            if not shown:
+            if not shown and action == "click_point" and result.get("ok") is True:
+                result = {
+                    **result,
+                    "next": (
+                        "The click was sent but its check picture could not be "
+                        "shown. Look again before saying it is done."
+                    ),
+                }
+            elif not shown:
                 result = {
                     **result,
                     "ok": False,
@@ -189,8 +197,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
                     "reason": "the picture could not be shown",
                     "guidance": "Use observe, find, the search box or scroll instead.",
                 }
-        else:
-            result.pop("image", None)
+        result.pop("image", None)
         from jarvis.voice.desktop_tool import (
             QUIET_AFTER_REPEATS,
             silent_success_eligible,

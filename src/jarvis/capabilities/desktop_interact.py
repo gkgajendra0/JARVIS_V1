@@ -21,7 +21,9 @@ There is no application-specific logic here.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import logging
 import re
 import threading
 import time
@@ -49,6 +51,8 @@ from jarvis.computer.window_identity import ProcessIdentity, process_identity
 OPERATION = "desktop_interact"
 CAPABILITY_KEY = "windows:desktop.interact"
 
+LOGGER = logging.getLogger(__name__)
+
 READ_ACTIONS = frozenset({"list_windows", "observe", "find", "read", "wait", "look"})
 INPUT_ACTIONS = frozenset(
     {
@@ -64,6 +68,9 @@ INPUT_ACTIONS = frozenset(
 # A picture of the window answers one click: older pictures are not trusted.
 LOOK_MAX_AGE_SECONDS = 45.0
 _POINT_MARGIN = 2.0
+# Zoom-and-point: a square of this share of the window's smaller side.
+_REFINE_SHARE = 1 / 3
+_REFINE_MIN_SIDE = 60.0
 WINDOW_ACTIONS = frozenset({"activate"})
 ACTIONS = READ_ACTIONS | INPUT_ACTIONS | WINDOW_ACTIONS
 
@@ -311,6 +318,8 @@ class DesktopInteractExecutor:
         execution_enabled: bool = True,
         geometry: Any = "default",
         clock: Callable[[], float] = time.monotonic,
+        ocr: Any = "default",
+        settle_seconds: float = 0.6,
     ) -> None:
         self._engine_factory = engine_factory
         self._identity_lookup = identity_lookup
@@ -321,6 +330,13 @@ class DesktopInteractExecutor:
         self._geometry = geometry
         self._clock = clock
         self._looks: dict[str, _Look] = {}
+        if ocr == "default":
+            from jarvis.computer.screen_ocr import default_reader
+
+            ocr = default_reader()
+        self._ocr = ocr
+        self._ocr_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._settle = settle_seconds
         self._engine: DesktopEngine | None = None
         self._engine_lock = threading.Lock()
         self.descriptor = CapabilityDescriptor.create(
@@ -746,14 +762,11 @@ class DesktopInteractExecutor:
             },
         )
 
-    def _look(self, prepared, started, engine, binding, window):
-        if not window.active:
-            return self._failure(
-                prepared,
-                started,
-                "not_in_front",
-                f"{window.title or 'the window'} is behind other windows",
-            )
+    # -- pictures ------------------------------------------------------------
+
+    def _window_rect(self, engine, binding, window):
+        """A fresh frame and the bound window's rectangle in it (or None)."""
+
         screen = engine.screenshot()
         process = binding.get("process") or {}
         rect = (
@@ -763,6 +776,67 @@ class DesktopInteractExecutor:
             if self._geometry is not None
             else None
         )
+        return screen, rect
+
+    def _capture(self, engine, binding, region, *, window_rect, frame, refined=False):
+        """Zoom ``region`` of the current frame and start reading its text."""
+
+        zoom = engine.zoom(region.as_tuple())
+        look_id = hashlib.sha256(
+            f"{binding['window_ref']}|{zoom.image}|{time.monotonic_ns()}".encode()
+        ).hexdigest()[:16]
+        reading = None
+        if self._ocr is not None:
+            if self._ocr_pool is None:
+                self._ocr_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="jarvis-screen-ocr"
+                )
+            reading = self._ocr_pool.submit(self._ocr.read, zoom.image)
+        look = _Look(
+            look_id,
+            zoom,
+            window_rect,
+            self._clock(),
+            (frame.width, frame.height),
+            refined=refined,
+            reading=reading,
+        )
+        self._looks[binding["window_ref"]] = look
+        return look
+
+    @staticmethod
+    def _text(look, wait: float = 3.0):
+        if look.reading is None:
+            return None
+        try:
+            return look.reading.result(timeout=wait)
+        except Exception:  # noqa: BLE001 - unread text only disables snapping
+            return None
+
+    def _picture_payload(self, look, window, engine) -> dict[str, Any]:
+        from jarvis.computer.screen_ocr import text_lines
+
+        lines = self._text(look)
+        return {
+            "look_id": look.look_id,
+            "image": look.zoom.image,
+            "image_width": look.zoom.width,
+            "image_height": look.zoom.height,
+            "text_lines": text_lines(lines, look.zoom.height) if lines else [],
+            "text_read": lines is not None,
+            "window": _window_payload(window),
+            "engine_instance": engine.instance_id,
+        }
+
+    def _look(self, prepared, started, engine, binding, window):
+        if not window.active:
+            return self._failure(
+                prepared,
+                started,
+                "not_in_front",
+                f"{window.title or 'the window'} is behind other windows",
+            )
+        screen, rect = self._window_rect(engine, binding, window)
         if rect is None:
             return self._failure(
                 prepared,
@@ -770,13 +844,7 @@ class DesktopInteractExecutor:
                 "geometry_unknown",
                 "the window's position on screen could not be verified",
             )
-        zoom = engine.zoom(rect.as_tuple())
-        look_id = hashlib.sha256(
-            f"{binding['window_ref']}|{zoom.image}|{time.monotonic_ns()}".encode()
-        ).hexdigest()[:16]
-        self._looks[binding["window_ref"]] = _Look(
-            look_id, zoom, rect, self._clock(), (screen.width, screen.height)
-        )
+        look = self._capture(engine, binding, rect, window_rect=rect, frame=screen)
         return self._result(
             prepared,
             CapabilityStatus.SUCCEEDED,
@@ -784,12 +852,7 @@ class DesktopInteractExecutor:
             {
                 "desktop": {
                     "action": "look",
-                    "look_id": look_id,
-                    "image": zoom.image,
-                    "image_width": zoom.width,
-                    "image_height": zoom.height,
-                    "window": _window_payload(window),
-                    "engine_instance": engine.instance_id,
+                    **self._picture_payload(look, window, engine),
                 },
                 "effect": "none",
                 "verification_passed": True,
@@ -797,6 +860,9 @@ class DesktopInteractExecutor:
         )
 
     def _click_point(self, prepared, started, engine, binding, window, step):
+        from jarvis.computer.screen_ocr import find_text
+        from jarvis.computer.window_geometry import Rect
+
         look = self._looks.get(binding["window_ref"])
         if (
             look is None
@@ -816,9 +882,73 @@ class DesktopInteractExecutor:
                 "not_in_front",
                 f"{window.title or 'the window'} is behind other windows",
             )
+        label = step["target_name"]
         y, x = step["point"]
         u = x / 1000.0 * look.zoom.width
         v = y / 1000.0 * look.zoom.height
+
+        def snap(candidate, near_u, near_v):
+            matches = find_text(self._text(candidate) or (), label)
+            if not matches:
+                return None
+            best = min(
+                matches,
+                key=lambda m: (m.center[0] - near_u) ** 2 + (m.center[1] - near_v) ** 2,
+            )
+            LOGGER.info(
+                "Picture click snapped to text | candidates=%s | refined=%s",
+                len(matches),
+                candidate.refined,
+            )
+            return best.center
+
+        snapped = snap(look, u, v)
+        if snapped is None and not look.refined:
+            # No readable label: enlarge the area around the point and let the
+            # model point again (coarse-to-fine), unless text is found there.
+            fx, fy = look.zoom.frame_point(u, v)
+            side = max(
+                _REFINE_MIN_SIDE, min(look.rect.width, look.rect.height) * _REFINE_SHARE
+            )
+            left = min(max(fx - side / 2, look.rect.left), look.rect.right - side)
+            top = min(max(fy - side / 2, look.rect.top), look.rect.bottom - side)
+            region = Rect(
+                max(left, look.rect.left),
+                max(top, look.rect.top),
+                min(left + side, look.rect.right),
+                min(top + side, look.rect.bottom),
+            )
+            screen = engine.screenshot()
+            refined = self._capture(
+                engine,
+                binding,
+                region,
+                window_rect=look.rect,
+                frame=screen,
+                refined=True,
+            )
+            ru = (fx - region.left) * refined.zoom.scale_x
+            rv = (fy - region.top) * refined.zoom.scale_y
+            snapped = snap(refined, ru, rv)
+            if snapped is None:
+                return self._result(
+                    prepared,
+                    CapabilityStatus.SUCCEEDED,
+                    started,
+                    {
+                        "desktop": {
+                            "action": "click_point",
+                            "point_again": True,
+                            **self._picture_payload(refined, window, engine),
+                        },
+                        "effect": "none",
+                        "input_emitted": False,
+                        "verification_passed": True,
+                    },
+                )
+            look = refined
+        if snapped is not None:
+            u, v = snapped
         fx, fy = look.zoom.frame_point(u, v)
         if not look.rect.contains(fx, fy, margin=_POINT_MARGIN):
             return self._failure(
@@ -836,6 +966,19 @@ class DesktopInteractExecutor:
         # One picture answers one click: the screen changes after it.
         self._looks.pop(binding["window_ref"], None)
         acted = engine.click_point(fx, fy, request_id=request_id)
+        check: dict[str, Any] = {}
+        try:
+            # The check: a fresh picture (and its text) after the click, so the
+            # model confirms the outcome before reporting success.
+            time.sleep(self._settle)
+            screen, rect = self._window_rect(engine, binding, window)
+            if rect is not None:
+                after = self._capture(
+                    engine, binding, rect, window_rect=rect, frame=screen
+                )
+                check = self._picture_payload(after, window, engine)
+        except DesktopEngineError:
+            check = {}
         return self._result(
             prepared,
             CapabilityStatus.SUCCEEDED,
@@ -843,10 +986,12 @@ class DesktopInteractExecutor:
             {
                 "desktop": {
                     "action": "click_point",
-                    "label": step["target_name"],
+                    "label": label,
+                    "snapped_to_text": snapped is not None,
                     "verification": "delivered",
                     "replayed": acted.replayed,
                     "timing_ms": acted.timing_ms,
+                    **check,
                 },
                 "effect": "applied",
                 "input_emitted": acted.input_emitted,
@@ -995,6 +1140,8 @@ class _Look:
     rect: Any
     at: float
     frame: tuple[int, int] = (0, 0)
+    refined: bool = False
+    reading: Any = None
 
 
 def _point(value: object) -> tuple[int, int]:

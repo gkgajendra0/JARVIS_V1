@@ -82,8 +82,21 @@ class FakeGeometry:
         return self.value
 
 
+class FakeOcr:
+    """Text read from every picture: ``lines`` (None = OCR unavailable)."""
+
+    def __init__(self):
+        self.lines = None
+        self.reads = []
+
+    def read(self, path):
+        self.reads.append(path)
+        return self.lines
+
+
 def _world(monkeypatch, daemon, authority):
     geometry = FakeGeometry()
+    ocr = FakeOcr()
     monkeypatch.setattr("jarvis.hands.app_catalog.WindowsAppsFolderCatalog", Catalog)
     monkeypatch.setattr("jarvis.hands.orchestrator.WindowsAppsFolderCatalog", Catalog)
     engines: list[HcuDesktopEngine] = []
@@ -96,7 +109,11 @@ def _world(monkeypatch, daemon, authority):
     executors = (
         AppLifecycleExecutor(FakeLifecycle(), catalog=Catalog()),
         DesktopInteractExecutor(
-            engine_factory, identity_lookup=daemon.identity, geometry=geometry
+            engine_factory,
+            identity_lookup=daemon.identity,
+            geometry=geometry,
+            ocr=ocr,
+            settle_seconds=0.0,
         ),
     )
     planner = ForbiddenPlanner()
@@ -148,6 +165,7 @@ def _world(monkeypatch, daemon, authority):
         conversation=conversation,
         engines=engines,
         geometry=geometry,
+        ocr=ocr,
     )
 
 
@@ -993,7 +1011,7 @@ def _seeing(world, text, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_look_shows_only_the_window_and_a_point_click_lands_inside(
+async def test_look_shows_only_the_window_then_zoom_and_point_clicks_precisely(
     world, tmp_path
 ):
     ctx, rt = _seeing(world, "Open the first chat in Fictional Chat.", tmp_path)
@@ -1010,13 +1028,67 @@ async def test_look_shows_only_the_window_and_a_point_click_lands_inside(
     sent = rt.updates[-1].items[-1]
     assert sent.role == "user"
     assert any(isinstance(part, llm.ImageContent) for part in sent.content)
-    clicked = await world.step(
+    # No readable label: nothing is clicked; an enlarged view comes back.
+    again = await world.step(
         ctx, "click_point", 3, app="Fictional Chat", point="500,500", label="First chat"
+    )
+    assert again["status"] == "point_again", again
+    assert world.daemon.inputs == []
+    zooms = [args for mode, args in world.daemon.calls if mode == "gui:zoom"]
+    region = zooms[-1]["actions"][0]["region"]
+    assert region[2] - region[0] < 600  # a part of the window, enlarged
+    clicked = await world.step(
+        ctx, "click_point", 4, app="Fictional Chat", point="500,500", label="First chat"
     )
     assert clicked["status"] == "succeeded", clicked
     assert clicked["verification"] == "delivered"
-    # Center of the picture is the center of the window region.
-    assert world.daemon.inputs == [{"gui": "click", "x": 400.0, "y": 250.0}]
+    (click,) = world.daemon.inputs
+    # Center of the enlarged view is the center of the original point.
+    assert abs(click["x"] - 400) < 1.5 and abs(click["y"] - 250) < 1.5
+    # The check: a picture of the window after the click was shown too.
+    assert len(rt.updates) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_labelled_target_is_clicked_at_its_exact_text(world, tmp_path):
+    from jarvis.computer.screen_ocr import OcrLine, OcrWord
+
+    # The model points far off (row above); the label's text decides.
+    world.ocr.lines = [
+        OcrLine(
+            "Another Contact",
+            (OcrWord("Another", 40, 100, 70, 20), OcrWord("Contact", 115, 100, 70, 20)),
+        ),
+        OcrLine(
+            "Akash Singh Thakur",
+            (
+                OcrWord("Akash", 40, 300, 60, 20),
+                OcrWord("Singh", 105, 300, 55, 20),
+                OcrWord("Thakur", 165, 300, 70, 20),
+            ),
+        ),
+    ]
+    ctx, _ = _seeing(
+        world, "Open Akash Singh Thakur's chat in Fictional Chat.", tmp_path
+    )
+    world.daemon.active = "w3"
+    looked = await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    assert "100%" not in " ".join(looked["text_lines"])
+    assert looked["text_lines"][0].endswith("Another Contact")
+    clicked = await world.step(
+        ctx,
+        "click_point",
+        2,
+        app="Fictional Chat",
+        point="130,90",
+        label="Akash Singh Thakur",
+    )
+    assert clicked["status"] == "succeeded", clicked
+    assert clicked["snapped_to_text"] is True
+    (click,) = world.daemon.inputs
+    # Word box centre (137.5, 310) in the 2x picture -> frame (168.75, 205).
+    assert abs(click["x"] - 168.75) < 0.01 and abs(click["y"] - 205) < 0.01
+    assert clicked["text_lines"]  # the after-click check carries text too
 
 
 @pytest.mark.asyncio
@@ -1024,26 +1096,32 @@ async def test_a_point_outside_the_window_sends_nothing(world, tmp_path):
     ctx, _ = _seeing(world, "Click the corner in Fictional Chat.", tmp_path)
     world.daemon.active = "w3"
     await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
-    result = await world.step(
+    first = await world.step(
         ctx, "click_point", 2, app="Fictional Chat", point="0,0", label="Corner"
+    )
+    assert first["status"] == "point_again"
+    result = await world.step(
+        ctx, "click_point", 3, app="Fictional Chat", point="0,0", label="Corner"
     )
     assert result["ok"] is False and result["code"] == "outside_window"
     assert world.daemon.inputs == []
 
 
 @pytest.mark.asyncio
-async def test_one_picture_answers_one_click(world, tmp_path):
-    ctx, _ = _seeing(world, "Click two things in Fictional Chat.", tmp_path)
+async def test_each_click_is_answered_by_its_own_picture(world, tmp_path):
+    from jarvis.computer.screen_ocr import OcrLine, OcrWord
+
+    world.ocr.lines = [OcrLine("A", (OcrWord("A", 100, 100, 20, 20),))]
+    ctx, _ = _seeing(world, "Click A in Fictional Chat.", tmp_path)
     world.daemon.active = "w3"
     await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    first_look = world.tools._desktop.context.last_look
     await world.step(
         ctx, "click_point", 2, app="Fictional Chat", point="500,500", label="A"
     )
-    again = await world.step(
-        ctx, "click_point", 3, app="Fictional Chat", point="400,400", label="B"
-    )
-    assert again["ok"] is False and "Look at the window first" in again["reason"]
     assert len(world.daemon.inputs) == 1
+    # The after-click picture replaced the one that was clicked from.
+    assert world.tools._desktop.context.last_look not in {"", first_look}
 
 
 @pytest.mark.asyncio
@@ -1174,3 +1252,49 @@ async def test_opening_a_real_app_still_opens_it(world):
     )
     assert result.get("ok") is True, result
     assert result.get("status") != "use_operate_app"
+
+
+async def _pending_enter(world):
+    ctx = world.utter("Type hi in Notepad and send it.")
+    await world.step(ctx, "observe", 1, app="Notepad", last_step=False)
+    asked = await world.step(ctx, "press_keys", 2, app="Notepad", keys="ENTER")
+    assert asked["status"] == "confirmation_required", asked
+    return world.tools._desktop
+
+
+@pytest.mark.asyncio
+async def test_jarvis_carries_out_send_it_when_the_model_cannot(spoken):
+    desktop = await _pending_enter(spoken)
+    assert desktop.pending_question()
+    spoken.utter("Send it.")
+    outcome = await desktop.answer_pending(spoken.conversation.turns[-1])
+    assert outcome is not None and outcome["declined"] is False
+    assert outcome["result"]["ok"] is True, outcome
+    assert any(i.get("type") == "keypress" for i in spoken.daemon.inputs)
+    assert desktop.pending_question() is None
+
+
+@pytest.mark.asyncio
+async def test_hindi_yes_counts(spoken):
+    desktop = await _pending_enter(spoken)
+    spoken.utter("भेज दो")
+    outcome = await desktop.answer_pending(spoken.conversation.turns[-1])
+    assert outcome["result"]["ok"] is True, outcome
+
+
+@pytest.mark.asyncio
+async def test_a_no_drops_the_pending_step(spoken):
+    desktop = await _pending_enter(spoken)
+    spoken.utter("No, don't send.")
+    outcome = await desktop.answer_pending(spoken.conversation.turns[-1])
+    assert outcome == {"declined": True, "summary": outcome["summary"]}
+    assert spoken.daemon.input_count() == 0
+    assert desktop.pending_question() is None
+
+
+@pytest.mark.asyncio
+async def test_other_words_are_not_an_answer(spoken):
+    desktop = await _pending_enter(spoken)
+    spoken.utter("Hello bhai, good morning.")
+    assert await desktop.answer_pending(spoken.conversation.turns[-1]) is None
+    assert spoken.daemon.input_count() == 0

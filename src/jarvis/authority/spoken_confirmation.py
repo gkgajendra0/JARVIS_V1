@@ -155,43 +155,8 @@ class SpokenConfirmationVerifier:
 
 
 # A spoken yes must be a short, unambiguous assent. Anything longer, negated or
-# mixed is not consent; the owner is simply asked again.
-_YES = {
-    "yes",
-    "yeah",
-    "yep",
-    "yup",
-    "sure",
-    "ok",
-    "okay",
-    "confirm",
-    "confirmed",
-    "proceed",
-    "haan",
-    "han",
-    "ha",
-    "haa",
-    "ji",
-    "theek",
-    "thik",
-    "hai",
-    "do",
-    "it",
-    "go",
-    "ahead",
-    "please",
-    "kar",
-    "karo",
-    "kardo",
-    "de",
-    "send",
-    "save",
-    "delete",
-    "jarvis",
-    "sir",
-    "bilkul",
-    "absolutely",
-}
+# mixed is not consent; the owner is simply asked again. Hindi words may arrive
+# romanised or in Devanagari, depending on the transcript.
 _AFFIRM_CORE = {
     "yes",
     "yeah",
@@ -207,6 +172,7 @@ _AFFIRM_CORE = {
     "han",
     "ha",
     "haa",
+    "haanji",
     "ji",
     "bilkul",
     "absolutely",
@@ -218,17 +184,77 @@ _AFFIRM_CORE = {
     "send",
     "save",
     "delete",
+    "bhej",
+    "bhejo",
+    "bhejdo",
+    "हाँ",
+    "हां",
+    "हा",
+    "जी",
+    "बिल्कुल",
+    "ओके",
+    "यस",
+    "करो",
+    "कर",
+    "भेज",
+    "भेजो",
+    "भेजदो",
+    "भेजिए",
+    "सेंड",
+    "सेव",
+    "डिलीट",
+}
+_YES = _AFFIRM_CORE | {
+    "it",
+    "ahead",
+    "please",
+    "de",
+    "jarvis",
+    "sir",
+    "theek",
+    "thik",
+    "hai",
+    "dijiye",
+    "kijiye",
+    "इसे",
+    "इट",
+    "दो",
+    "दे",
+    "दीजिए",
+    "कीजिए",
+    "ठीक",
+    "है",
+    "सर",
+    "जार्विस",
+    "प्लीज़",
+    "प्लीज",
 }
 _NEGATION = re.compile(
     r"\b(no|nah|nope|not|don'?t|do not|cancel|stop|wait|nahi|nahin|mat|ruko|ruk)\b"
 )
+_NEGATION_WORDS = {"नहीं", "नही", "मत", "ना", "रुको", "रुक", "कैंसल", "नो"}
+_PUNCT = ".,!?;:\"'()[]।॥…-"
+
+
+def _spoken_words(text: str) -> list[str]:
+    words = (t.strip(_PUNCT) for t in str(text or "").casefold().split())
+    return [w for w in words if w]
+
+
+def is_spoken_no(text: str) -> bool:
+    """A short refusal ("no", "mat bhejo", "नहीं")."""
+
+    words = _spoken_words(text)
+    if not words or len(words) > 6:
+        return False
+    return bool(_NEGATION.search(" ".join(words))) or any(
+        w in _NEGATION_WORDS for w in words
+    )
 
 
 def is_spoken_yes(text: str) -> bool:
-    words = re.findall(r"[a-z']+", str(text or "").casefold())
-    if not words or len(words) > 6:
-        return False
-    if _NEGATION.search(" ".join(words)):
+    words = _spoken_words(text)
+    if not words or len(words) > 6 or is_spoken_no(text):
         return False
     return all(word in _YES for word in words) and any(
         word in _AFFIRM_CORE for word in words

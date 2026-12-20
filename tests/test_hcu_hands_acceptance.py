@@ -75,6 +75,11 @@ async def test_stage1_passes_every_case_against_a_correct_engine(
     picture.write_bytes(b"\x89PNG" + b"0" * 32)
     daemon.picture_path = str(picture)
 
+    # T1: the text reader sees Notepad's menu (the fake OCR returns it).
+    from jarvis.computer.screen_ocr import OcrLine, OcrWord
+
+    world.ocr.lines = [OcrLine("File Edit View", (OcrWord("File", 5, 5, 20, 10),))]
+
     runtime = world.tools._runtime
     summary = await acceptance.run_stage1(runtime, tmp_path)
     failed = [row for row in summary["cases"] if not row["pass"]]
@@ -95,10 +100,11 @@ async def test_stage1_passes_every_case_against_a_correct_engine(
         "R1",
         "S1",
         "P1",
+        "T1",
     ]
     assert daemon.windows["w1"].elements[0]["value"] == "done"
     report = acceptance.report({**summary, "resources": {"available": False}})
-    assert "15/15 cases passed" in report
+    assert "16/16 cases passed" in report
 
 
 @pytest.mark.asyncio

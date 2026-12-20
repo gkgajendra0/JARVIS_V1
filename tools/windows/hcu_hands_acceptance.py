@@ -537,20 +537,35 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         looked = await h.step("look", 2, app="Notepad", last_step=False)
         if looked.get("ok") is not True:
             return False, {"look": _outcome(looked)}
-        look = executor._looks[binding.window_ref]
         pid = (binding.process or {}).get("pid")
         layout = await asyncio.to_thread(_native_layout, int(pid or 0), binding.title)
         bx, by, bw, bh = menu["bounds"]
-        mapped = native_to_frame(layout, bx + bw / 2, by + bh / 2, *look.frame)
-        if layout is None or mapped is None:
-            return False, {"error": "native layout not mapped", "frame": look.frame}
-        zoom = look.zoom
-        u = (mapped[0] - zoom.region[0]) * zoom.scale_x
-        v = (mapped[1] - zoom.region[1]) * zoom.scale_y
-        point = f"{round(v / zoom.height * 1000)},{round(u / zoom.width * 1000)}"
-        clicked = await h.step(
-            "click_point", 3, app="Notepad", point=point, label="File", last_step=False
-        )
+        attempts: list[dict] = []
+        clicked: dict = {}
+        mapped = None
+        look = executor._looks[binding.window_ref]
+        for attempt in range(2):
+            look = executor._looks[binding.window_ref]
+            mapped = native_to_frame(layout, bx + bw / 2, by + bh / 2, *look.frame)
+            if layout is None or mapped is None:
+                return False, {"error": "native layout not mapped", "frame": look.frame}
+            zoom = look.zoom
+            u = (mapped[0] - zoom.region[0]) * zoom.scale_x
+            v = (mapped[1] - zoom.region[1]) * zoom.scale_y
+            point = f"{round(v / zoom.height * 1000)},{round(u / zoom.width * 1000)}"
+            clicked = await h.step(
+                "click_point",
+                3 + attempt,
+                app="Notepad",
+                point=point,
+                label="File",
+                last_step=False,
+            )
+            attempts.append(
+                {"point": point, "refined": look.refined, **_outcome(clicked)}
+            )
+            if clicked.get("status") != "point_again":
+                break
         await asyncio.sleep(0.6)
         after = await asyncio.to_thread(
             engine._call, "AX", {"mode": "observe", "window_ref": binding.window_ref}
@@ -568,10 +583,11 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         opened = (
             bool(found.get("matches")) or len(after.get("elements") or ()) >= before + 3
         )
-        await h.step("observe", 4, app="Notepad", last_step=False)
-        closed = await h.step("press_keys", 5, app="Notepad", keys="ESCAPE")
+        await h.step("observe", 6, app="Notepad", last_step=False)
+        closed = await h.step("press_keys", 7, app="Notepad", keys="ESCAPE")
         return clicked.get("ok") is True and opened and h.pictures.shown > 0, {
-            "point": point,
+            "attempts": attempts,
+            "snapped_to_text": clicked.get("snapped_to_text"),
             "frame": list(look.frame),
             "window_rect": [round(v, 1) for v in look.rect.as_tuple()],
             "menu_frame_px": [round(mapped[0], 1), round(mapped[1], 1)],
@@ -586,6 +602,25 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         "P1",
         "Picture click (look + click_point) opens Notepad's File menu",
         picture_click,
+    )
+
+    async def screen_text():
+        # Windows' own OCR on the picture of Notepad: it must read the menu.
+        h.utter("Read the text on the Notepad window.")
+        looked = await h.step("look", 1, app="Notepad")
+        lines = looked.get("text_lines") or []
+        found = any("file" in line.casefold() for line in lines)
+        return looked.get("ok") is True and found, {
+            "look": _outcome(looked),
+            "lines": len(lines),
+            "first_lines": [line[:40] for line in lines[:5]],
+        }
+
+    await _case(
+        rows,
+        "T1",
+        "Screen text recognition reads the Notepad window (exact text clicks)",
+        screen_text,
     )
 
     return {"cases": rows, "steps": h.timings, "fixture": fixture.name}

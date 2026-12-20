@@ -174,21 +174,38 @@ def _native_renderers(pid: int) -> list[int]:
 
     user32.EnumWindows(enum_proc(on_top), 0)
     renderers: list[int] = []
+    classes: dict[str, int] = {}
     buffer = ctypes.create_unicode_buffer(128)
 
     def on_child(hwnd, _lparam):
-        if (
-            user32.GetClassNameW(hwnd, buffer, 128)
-            and buffer.value == RENDERER_CLASS
-            and user32.IsWindowVisible(hwnd)
-        ):
-            renderers.append(int(hwnd))
+        if user32.GetClassNameW(hwnd, buffer, 128):
+            name = buffer.value
+            classes[name] = classes.get(name, 0) + 1
+            if name == RENDERER_CLASS and user32.IsWindowVisible(hwnd):
+                renderers.append(int(hwnd))
         return True
 
     child_proc = enum_proc(on_child)
     for top in tops:
         user32.EnumChildWindows(top, child_proc, 0)
+    if not renderers and pid not in _DESCRIBED:
+        # Diagnostics only: window class names (no titles, no content), once
+        # per process, to explain an app whose accessibility tree stays dark.
+        _DESCRIBED.add(pid)
+        LOGGER.info(
+            "Chromium renderer search | pid=%s | top_windows=%s | child_classes=%s",
+            pid,
+            len(tops),
+            ",".join(
+                f"{name}:{count}"
+                for name, count in sorted(classes.items(), key=lambda kv: -kv[1])[:12]
+            )
+            or "-",
+        )
     return _unique(renderers)
+
+
+_DESCRIBED: set[int] = set()
 
 
 def _unique(values: Iterable[int]) -> list[int]:

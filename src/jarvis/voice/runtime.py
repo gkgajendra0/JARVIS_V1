@@ -1000,6 +1000,8 @@ class VoiceRuntimeController:
         )
         active_end = asyncio.Event()
         self._active_end = active_end
+        contested_watch: asyncio.Task | None = None
+        contested_recovery = None
         with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
             notice = await self._before_conversation_session()
         if notice is not None and initial_instructions is None:
@@ -1371,6 +1373,50 @@ class VoiceRuntimeController:
         session.on("close", on_close)
         output.on("playback_finished", on_playback_finished)
 
+        # A contested conversation (owner spoke while a tool result was still
+        # owed to the model) must not end in silence: JARVIS answers a pending
+        # confirmation itself, asks a swallowed one aloud, or apologises and
+        # restarts the session so the owner can say it again.
+        from jarvis.voice.contested_recovery import ContestedRecovery
+        from jarvis.voice.desktop_tool import desktop_session_for
+
+        async def speak_system(text: str) -> None:
+            try:
+                with _system_reply(bridge):
+                    handle = session.generate_reply(
+                        instructions=(
+                            "Say exactly this, briefly, in the language the user "
+                            f"is speaking, and nothing else: {text}"
+                        ),
+                        allow_interruptions=True,
+                        input_modality="text",
+                    )
+                await asyncio.wait_for(handle.wait_for_playout(), timeout=10.0)
+            except Exception:  # noqa: BLE001 - a missing sentence never blocks recovery
+                LOGGER.warning("Contested-session notice could not be spoken")
+
+        def restart_session() -> None:
+            if self._active_end is active_end and not active_end.is_set():
+                self._follow_up_requested_after = time.monotonic()
+                LOGGER.info(
+                    "Contested conversation: restarting the session; listening "
+                    "continues without another wake word"
+                )
+                active_end.set()
+
+        contested_recovery = ContestedRecovery(
+            conversation=bridge.conversation,
+            speak=speak_system,
+            restart=restart_session,
+            answerer=desktop_session_for,
+        )
+        add_turn_observer = getattr(bridge, "add_accepted_turn_observer", None)
+        if callable(add_turn_observer):
+            add_turn_observer(contested_recovery.observe_turn)
+        contested_watch = asyncio.create_task(
+            contested_recovery.watch(), name="jarvis-contested-watch"
+        )
+
         def on_transport_playback_started(event):
             if handoff is not None:
                 handoff.note_output_delivered()
@@ -1489,6 +1535,10 @@ class VoiceRuntimeController:
             await active_end.wait()
         finally:
             self._cancel_timeout()
+            if contested_watch is not None:
+                contested_watch.cancel()
+            if contested_recovery is not None:
+                contested_recovery.close()
             if (
                 pre_roll_after_monotonic is not None
                 and not has_user_turn

@@ -326,3 +326,17 @@ Changes:
 - **Live context compression** (sliding window) is enabled when the HCU engine is selected, because Live sessions with images otherwise end after about 2 minutes.
 - **General habits** in the instructions: search box first, bounded scrolling (10), look only when needed, handle popups, confirm the result.
 - **Stage 1 P1** (new, physical): Notepad's File menu is clicked through look + click_point, at the point derived from its real accessibility bounds; passes only if the menu opens. This proves the coordinate chain (geometry, zoom mapping, HCU click scaling) on the owner's screen.
+
+## 18. Precise picture clicks and no silent dead ends (20 Dec)
+
+Owner run on `6e035faa`: Stage 1 15/15, including P1 (the picture click opened Notepad's File menu, so the coordinate chain is correct on the owner's 3440x1440 screen). WhatsApp exposed only 4 controls and the wake found no renderer window, so Live worked from pictures: it opened the wrong chat twice (imprecise pointing, success claimed without checking) and only succeeded after searching. After typing a message, the Enter (send) was correctly blocked for confirmation, but the owner spoke within a second, the conversation became contested, the confirmation result was delivered silently, and "Send it" was ignored: a silent dead end.
+
+Changes (all generic):
+
+- **Exact text clicks.** Every `look` also runs Windows' built-in OCR (`Windows.Media.Ocr` through Windows PowerShell 5.1, path in an environment variable, 8 s deadline, no package installed). The model receives `text_lines` (top-to-bottom with heights). `click_point` snaps to the recognised text of its `label` (nearest occurrence to the model's point), so any labelled target is clicked at its exact word rectangle.
+- **Zoom-and-point for unlabelled targets.** No text match: nothing is clicked; JARVIS zooms a third of the window around the point (`point_again`) and the model points again on the enlarged view (coarse-to-fine). Text found in the enlarged view is snapped to.
+- **Check after every picture click.** After the click JARVIS captures the window again (picture and text) and returns it; the instructions forbid reporting success that the picture does not show.
+- **Spoken answers.** "send it", "bhej do", "भेज दो", "haan" approve; "no", "mat bhejo", "नहीं" decline (romanised or Devanagari).
+- **No silent dead end.** While the conversation is contested (the existing safety rule stays): a confirmation whose result was swallowed is asked aloud by JARVIS; the owner's answer is carried out (or declined) by JARVIS itself through Authority with the spoken confirmation; any other utterance gets one spoken apology and the session restarts so the owner can repeat it without the wake word.
+- **Diagnostics.** When no Chromium renderer is found, the window class names in the app's window tree are logged once per process.
+- **Stage 1:** P1 handles the point-again step; new T1 proves Windows OCR reads the Notepad window on the owner's PC.
