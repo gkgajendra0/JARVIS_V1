@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -309,3 +310,42 @@ def test_useful_controls_come_first_in_screen_order():
     ranked = sorted(elements, key=_control_tier)
     assert [e.ref for e in ranked[:3]] == ["s1", "c1", "c2"]
     assert ranked[3].ref == "t0"  # the rest keeps screen order
+
+
+def test_bare_aumid_desktop_apps_verify_by_their_shortcut_target():
+    chrome = ProcessIdentity(
+        1, r"C:\Program Files\Google\Chrome\Application\chrome.exe", 5
+    )
+    targets = {"Chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe"}
+    assert identity_matches_app("Chrome", chrome, link_target=targets.get) is True
+    # A different program (or a launcher stub) proves nothing: unverifiable.
+    other = ProcessIdentity(1, r"C:\Users\x\AppData\Local\Discord\app\Discord.exe", 5)
+    targets["Discord"] = r"C:\Users\x\AppData\Local\Discord\Update.exe"
+    assert identity_matches_app("Discord", other, link_target=targets.get) is None
+    assert identity_matches_app("Chrome", other, link_target=targets.get) is None
+    assert identity_matches_app("Unknown", chrome, link_target=targets.get) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Shell AppsFolder")
+def test_real_start_menu_shortcuts_report_their_target_program():
+    import os
+
+    from win32com.client import Dispatch
+
+    from jarvis.computer.window_identity import shortcut_target
+
+    folder = Dispatch("Shell.Application").NameSpace(
+        "shell:::{4234d49b-0245-4df3-b780-3893943456e1}"
+    )
+    items = folder.Items()
+    bare = [
+        str(items.Item(i).Path)
+        for i in range(int(items.Count))
+        if "!" not in str(items.Item(i).Path) and "\\" not in str(items.Item(i).Path)
+    ]
+    if not bare:
+        pytest.skip("no bare-AUMID Start menu items on this machine")
+    resolved = {app_id: shortcut_target(app_id) for app_id in bare[:40]}
+    found = {k: v for k, v in resolved.items() if v}
+    assert found, f"no bare-AUMID item reported a target program: {sorted(bare)[:10]}"
+    assert all(os.path.isfile(v) for v in found.values())

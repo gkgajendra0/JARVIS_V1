@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from jarvis.authority.types import ActionOrigin
+from jarvis.hands.app_catalog import without_kind_words
 from jarvis.hands.contracts import PlannedAction, parameter_model_for
 from jarvis.hands.orchestrator import (
     GroundingContext,
@@ -186,7 +187,11 @@ def _target_phrase_covered(parameters: dict[str, Any], normalized) -> bool:
     ]
     if not names:
         return True
-    return len(_phrase_tokens(spoken)) <= max(len(_phrase_tokens(n)) for n in names)
+    longest = max(len(_phrase_tokens(n)) for n in names)
+    return (
+        len(_phrase_tokens(spoken)) <= longest
+        or len(_phrase_tokens(without_kind_words(spoken))) <= longest
+    )
 
 
 async def normalize_fast_action(

@@ -137,6 +137,40 @@ def _normalized(value: object) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", str(value).casefold()).split())
 
 
+_KIND_WORDS = frozenset(
+    {
+        "app",
+        "apps",
+        "application",
+        "browser",
+        "program",
+        "software",
+        "window",
+        "ऐप",
+        "एप",
+        "एप्लीकेशन",
+        "ब्राउज़र",
+        "ब्राउजर",
+    }
+)
+
+
+def without_kind_words(value: object) -> str:
+    """ "brave browser" -> "brave": generic words people add after an app name.
+
+    Only trailing kind words are removed, and never the last remaining word,
+    so a display name that itself ends in one ("Tor Browser") still matches
+    exactly before this fallback is consulted.
+    """
+
+    tokens = _normalized(value).split()
+    if tokens and tokens[0] == "the" and len(tokens) > 1:
+        tokens = tokens[1:]
+    while len(tokens) > 1 and tokens[-1] in _KIND_WORDS:
+        tokens.pop()
+    return " ".join(tokens)
+
+
 def validate_app_name(value: object) -> str:
     """Validate a user-facing app name without turning it into executable authority."""
 

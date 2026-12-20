@@ -51,6 +51,7 @@ from jarvis.capabilities.desktop_interact import (
 )
 from jarvis.capabilities.models import CapabilityOutcomeUnknown, CapabilityStatus
 from jarvis.computer.window_identity import ProcessIdentity, identity_matches_app
+from jarvis.hands.app_catalog import without_kind_words
 from jarvis.voice.atomic_worker import run_atomic_worker
 from jarvis.voice.hands_canonical_commands import parse_canonical_command
 from jarvis.voice.hands_transaction import (
@@ -603,8 +604,16 @@ class DesktopSession:
         mutating = action in INPUT_ACTIONS | WINDOW_ACTIONS
         if mutating and binding.source == "named" and not binding.identity_verified:
             raise _rejected(
-                f"I could not verify that this window really belongs to "
-                f"{binding.label}; I will only read it, not change it."
+                f"I could not confirm which program this {binding.label} window "
+                f"belongs to, so I can read it but not click or type in it.",
+                code="identity_unverified",
+                guidance=(
+                    "Nothing was done. Tell the user exactly that JARVIS can read "
+                    "this window but cannot confirm which program it belongs to, "
+                    "so it will not click or type there. This is not a security "
+                    "restriction or a permission problem; do not say it is, and "
+                    "do not claim any step happened."
+                ),
             )
         confirmed = await self._confirmation(turn, generation, args)
         element = str(args.get("element") or "").strip()
@@ -843,10 +852,13 @@ class DesktopSession:
             entries = await run_atomic_worker(catalog.entries)
         except Exception:  # noqa: BLE001 - unknown is treated as an app
             return True
-        wanted = " ".join(re.sub(r"[^\w]+", " ", name.casefold()).split())
+        wanted = {
+            " ".join(re.sub(r"[^\w]+", " ", name.casefold()).split()),
+            without_kind_words(name),
+        }
         return any(
             " ".join(re.sub(r"[^\w]+", " ", entry.display_name.casefold()).split())
-            == wanted
+            in wanted
             for entry in entries
         )
 
@@ -921,7 +933,9 @@ class DesktopSession:
             candidate, observed = await self._observe_binding(candidate, is_current)
             process = observed.get("process")
             verdict = (
-                identity_matches_app(app_id, _full_identity(observed))
+                await asyncio.to_thread(
+                    identity_matches_app, app_id, _full_identity(observed)
+                )
                 if isinstance(process, dict)
                 else None
             )

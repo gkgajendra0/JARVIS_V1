@@ -623,7 +623,51 @@ async def run_stage1(runtime, lab: Path) -> dict[str, Any]:
         screen_text,
     )
 
+    async def program_identity():
+        # Desktop apps listed by a bare AppUserModelID (Chrome, Brave, VS Code)
+        # are verified by their Start-menu shortcut's target program.
+        from jarvis.computer import window_identity
+
+        entries = await asyncio.to_thread(_catalog_entries)
+        bare = [
+            entry
+            for entry in entries
+            if "!" not in entry.app_id and "\\" not in entry.app_id
+        ]
+        resolved = []
+        for entry in bare[:60]:
+            target = await asyncio.to_thread(
+                window_identity.shortcut_target, entry.app_id
+            )
+            if target:
+                resolved.append(entry.display_name)
+        return (not bare or bool(resolved)), {
+            "bare_id_apps": len(bare),
+            "checked": min(len(bare), 60),
+            "program_known": len(resolved),
+            "examples": resolved[:6],
+        }
+
+    await _case(
+        rows,
+        "I1",
+        "Installer-based apps (Chrome-style) can be verified by their program",
+        program_identity,
+    )
+
     return {"cases": rows, "steps": h.timings, "fixture": fixture.name}
+
+
+def _catalog_entries():
+    from jarvis.hands.app_catalog import WindowsAppsFolderCatalog
+
+    try:
+        import pythoncom
+
+        pythoncom.CoInitialize()
+    except ImportError:  # pragma: no cover - Windows only
+        pass
+    return WindowsAppsFolderCatalog().entries()
 
 
 def resources() -> dict[str, Any]:

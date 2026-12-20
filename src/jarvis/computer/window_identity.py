@@ -10,6 +10,12 @@ operating system reports for the window's process:
 * desktop apps listed by executable path (``{KNOWNFOLDERID}\\relative\\x.exe``
   or an absolute path): the full process image path
   (``QueryFullProcessImageNameW``) must equal the resolved catalogue path;
+* desktop apps listed by a bare AppUserModelID (Chrome, Brave, VS Code and
+  most other installer-based apps: ``Chrome``, ``Brave``...): Windows reports
+  the Start-menu shortcut's target program for that AppsFolder item
+  (``System.Link.TargetParsingPath``); the process image path must equal it.
+  A different image path (a launcher stub such as ``Update.exe``) proves
+  nothing either way and stays ``None``;
 * anything else cannot be verified and is reported as ``None`` so callers
   refuse explicitly named-app mutations instead of guessing.
 
@@ -22,6 +28,8 @@ from __future__ import annotations
 import ntpath
 import os
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 _KNOWN_FOLDER_PREFIX = re.compile(r"^\{([0-9A-Fa-f-]{36})\}\\(.+)$")
@@ -53,6 +61,7 @@ def identity_matches_app(
     identity: ProcessIdentity,
     *,
     known_folder=None,
+    link_target: Callable[[str], str] | None = None,
 ) -> bool | None:
     """True/False when the catalogue id is checkable, None when it is not."""
 
@@ -73,9 +82,76 @@ def identity_matches_app(
         expected = ntpath.join(base, match.group(2))
     elif re.match(r"^[A-Za-z]:\\", app_id) and app_id.lower().endswith(".exe"):
         expected = app_id
+    elif "!" not in app_id and "\\" not in app_id:
+        resolver = link_target or shortcut_target
+        target = resolver(app_id)
+        if target and _normal_path(target) == _normal_path(identity.image_path):
+            return True
+        return None
     if not expected:
         return None
     return _normal_path(expected) == _normal_path(identity.image_path)
+
+
+_APPS_FOLDER = "shell:::{4234d49b-0245-4df3-b780-3893943456e1}"
+_LINK_TARGET = "System.Link.TargetParsingPath"
+_TARGET_TIMEOUT_SECONDS = 2.0
+_targets: dict[str, str] = {}
+_targets_lock = threading.Lock()
+
+
+def shortcut_target(app_id: str) -> str:
+    """The program a bare-AUMID AppsFolder item launches ("" when unknown).
+
+    Read from Windows' own Shell item, never from the model. Cached per
+    process; looked up on a short-lived COM thread with a deadline.
+    """
+
+    if os.name != "nt" or not app_id:
+        return ""
+    with _targets_lock:
+        if app_id in _targets:
+            return _targets[app_id]
+    found: list[str] = []
+
+    def lookup() -> None:  # pragma: no cover - exercised on Windows only
+        try:
+            import pythoncom
+            from win32com.client import Dispatch
+        except ImportError:
+            return
+        pythoncom.CoInitialize()
+        try:
+            folder = Dispatch("Shell.Application").NameSpace(_APPS_FOLDER)
+            if folder is None:
+                return
+            item = folder.ParseName(app_id)
+            if item is None:
+                items = folder.Items()
+                for index in range(int(items.Count)):
+                    candidate = items.Item(index)
+                    if str(candidate.Path or "").casefold() == app_id.casefold():
+                        item = candidate
+                        break
+            if item is None:
+                return
+            value = str(item.ExtendedProperty(_LINK_TARGET) or "").strip()
+            if re.match(r"^[A-Za-z]:\\", value) and value.lower().endswith(".exe"):
+                found.append(value)
+        except Exception:  # noqa: BLE001 - unknown target: unverifiable
+            return
+        finally:
+            pythoncom.CoUninitialize()
+
+    worker = threading.Thread(target=lookup, name="jarvis-link-target", daemon=True)
+    worker.start()
+    worker.join(_TARGET_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        return ""
+    target = found[0] if found else ""
+    with _targets_lock:
+        _targets[app_id] = target
+    return target
 
 
 def known_folder_path(guid: str) -> str:

@@ -598,7 +598,7 @@ def _clean_app(raw: str) -> str | None:
     app = re.sub(r"^(?:the|my)\s+", "", app)
     if app in _REFERENCE_TARGETS:
         return app
-    app = re.sub(r"\s+(?:app|application|window)$", "", app)
+    app = re.sub(r"\s+(?:app|application|window|browser|program|software)$", "", app)
     tokens = app.split()
     if not 1 <= len(tokens) <= 4:
         return None

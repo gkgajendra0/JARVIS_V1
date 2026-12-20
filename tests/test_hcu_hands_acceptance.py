@@ -80,6 +80,26 @@ async def test_stage1_passes_every_case_against_a_correct_engine(
 
     world.ocr.lines = [OcrLine("File Edit View", (OcrWord("File", 5, 5, 20, 10),))]
 
+    # I1: one installer-based app whose shortcut names its program.
+    from jarvis.computer import window_identity
+    from jarvis.hands.app_catalog import InstalledApp
+
+    monkeypatch.setattr(
+        acceptance,
+        "_catalog_entries",
+        lambda: (
+            InstalledApp("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            InstalledApp("Fictional Browser", "FictionalBrowser"),
+        ),
+    )
+    monkeypatch.setattr(
+        window_identity,
+        "shortcut_target",
+        lambda app_id: (
+            r"C:\Fictional\browser.exe" if app_id == "FictionalBrowser" else ""
+        ),
+    )
+
     runtime = world.tools._runtime
     summary = await acceptance.run_stage1(runtime, tmp_path)
     failed = [row for row in summary["cases"] if not row["pass"]]
@@ -101,10 +121,11 @@ async def test_stage1_passes_every_case_against_a_correct_engine(
         "S1",
         "P1",
         "T1",
+        "I1",
     ]
     assert daemon.windows["w1"].elements[0]["value"] == "done"
     report = acceptance.report({**summary, "resources": {"available": False}})
-    assert "16/16 cases passed" in report
+    assert "17/17 cases passed" in report
 
 
 @pytest.mark.asyncio

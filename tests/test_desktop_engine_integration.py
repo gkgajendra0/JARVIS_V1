@@ -589,7 +589,8 @@ async def test_unverifiable_named_app_may_be_read_but_not_changed(monkeypatch):
         ctx, "type", 2, app="Fictional Tool", element="r50", text="hi"
     )
     assert typed["status"] == "clarification_required", typed
-    assert "could not verify" in typed["reason"]
+    assert "could not confirm which program" in typed["reason"]
+    assert "security" in typed["guidance"] and typed["code"] == "identity_unverified"
     assert daemon.inputs == []
 
 
@@ -1298,3 +1299,17 @@ async def test_other_words_are_not_an_answer(spoken):
     spoken.utter("Hello bhai, good morning.")
     assert await desktop.answer_pending(spoken.conversation.turns[-1]) is None
     assert spoken.daemon.input_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_an_app_named_with_a_generic_word_still_opens(world):
+    # Owner run 20 Dec: "Now open Brave browser." was refused because the
+    # installed app is "Brave" and "browser" was an extra word.
+    result = await _goal_raw(
+        world,
+        "Now open Calculator program.",
+        hint="open_app",
+        parameters='{"app": "Calculator program"}',
+    )
+    assert result.get("status") != "use_operate_app", result
+    assert result.get("ok") is True, result
