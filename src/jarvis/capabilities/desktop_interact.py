@@ -25,6 +25,7 @@ import concurrent.futures
 import hashlib
 import logging
 import re
+import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -782,9 +783,9 @@ class DesktopInteractExecutor:
         """Zoom ``region`` of the current frame and start reading its text."""
 
         zoom = engine.zoom(region.as_tuple())
-        look_id = hashlib.sha256(
-            f"{binding['window_ref']}|{zoom.image}|{time.monotonic_ns()}".encode()
-        ).hexdigest()[:16]
+        # Random, never derived from the clock: Windows' monotonic clock ticks
+        # at about 15 ms, and two pictures in one tick must still differ.
+        look_id = secrets.token_hex(8)
         reading = None
         if self._ocr is not None:
             if self._ocr_pool is None:
