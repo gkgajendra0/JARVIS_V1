@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import platform
 import re
 import time
@@ -36,6 +37,8 @@ _SECRET_PATTERNS = (
 )
 _MAX_CLIPBOARD_CHARS = 10_000
 _MAX_WINDOWS = 100
+
+LOGGER = logging.getLogger(__name__)
 
 
 class NativeWindowsError(RuntimeError):
@@ -380,9 +383,22 @@ class MediaPlaybackExecutor:
         try:
             operation = prepared.request.operation
             accepted = True
+            before: dict[str, Any] = {}
             if operation != "get_current_media":
+                before = dict(self._backend.current())
                 accepted = self._backend.control(self._ACTIONS[operation])
             state = self._backend.current()
+            # Sessions apply transport commands asynchronously: poll briefly for
+            # the independently observable effect instead of asserting it.
+            deadline = time.monotonic() + self._settle_seconds
+            while (
+                accepted
+                and operation != "get_current_media"
+                and not self._effect_observed(operation, before, state)
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.1)
+                state = self._backend.current()
         except (NativeWindowsError, OSError, RuntimeError) as exc:
             return _result(
                 prepared,
@@ -400,21 +416,60 @@ class MediaPlaybackExecutor:
                 reason="Windows media session rejected the requested control",
                 provenance=("Windows Global System Media Transport Controls",),
             )
-        expected = {
-            "pause_media": "paused",
-            "play_media": "playing",
-            "stop_media": "stopped",
-        }.get(operation)
-        status = str(state.get("playback_status", "")).casefold()
-        verified = expected is None or expected in status
+        if operation == "get_current_media":
+            return _result(
+                prepared,
+                CapabilityStatus.SUCCEEDED,
+                started,
+                data={"state": state, "verification_passed": True},
+                provenance=("Windows Global System Media Transport Controls",),
+            )
+        verified = self._effect_observed(operation, before, state)
+        if operation in self._EXPECTED_STATUS:
+            return _result(
+                prepared,
+                CapabilityStatus.SUCCEEDED if verified else CapabilityStatus.FAILED,
+                started,
+                data={"state": state, "verification_passed": verified},
+                reason=None if verified else "post-action media verification failed",
+                provenance=("Windows Global System Media Transport Controls",),
+            )
+        # next/previous/toggle: the session accepted the command; success is only
+        # claimed when the change (track or playback state) was observed.
         return _result(
             prepared,
-            CapabilityStatus.SUCCEEDED if verified else CapabilityStatus.FAILED,
+            CapabilityStatus.SUCCEEDED,
             started,
             data={"state": state, "verification_passed": verified},
-            reason=None if verified else "post-action media verification failed",
+            reason=None
+            if verified
+            else "media command accepted but no change was observed",
             provenance=("Windows Global System Media Transport Controls",),
         )
+
+    _EXPECTED_STATUS: ClassVar[dict[str, str]] = {
+        "pause_media": "paused",
+        "play_media": "playing",
+        "stop_media": "stopped",
+    }
+    _settle_seconds = 1.0
+
+    @classmethod
+    def _effect_observed(
+        cls, operation: str, before: dict[str, Any], state: dict[str, Any]
+    ) -> bool:
+        status = str(state.get("playback_status", "")).casefold()
+        expected = cls._EXPECTED_STATUS.get(operation)
+        if expected is not None:
+            return expected in status
+        if operation == "toggle_media_playback":
+            return status != str(before.get("playback_status", "")).casefold()
+        if operation in {"next_media", "previous_media"}:
+            identity = ("title", "artist", "album_title")
+            return any(
+                str(state.get(key, "")) != str(before.get(key, "")) for key in identity
+            )
+        return False
 
 
 class ClipboardBackend(Protocol):
@@ -878,17 +933,57 @@ class CatalogAppLifecycleBackend:
 
     def open(self, app: InstalledApp) -> dict[str, Any]:
         ui = self._ui_factory()
+        started = time.perf_counter()
         status = ui.status(app.ui_target, check=False)
-        launched = False
-        if int(status.payload.get("exit_code", 1)) != 0:
-            self._catalog.launch(app)
-            launched = True
+        status_ms = (time.perf_counter() - started) * 1000
+        running = int(status.payload.get("exit_code", 1)) == 0
+        if running and self._has_window(ui, app):
+            # Running with a visible window: already open, nothing to launch.
+            LOGGER.info("App open stages | launched=False | status_ms=%.1f", status_ms)
+            return {
+                "app": app.payload(),
+                "launched": False,
+                "running": True,
+                "stage_ms": {"status": round(status_ms, 1)},
+            }
+        # Not running, or running with no window (minimised to the tray, as
+        # chat apps do): activating the app identity shows its window.
+        launch_started = time.perf_counter()
+        self._catalog.launch(app)
+        launch_ms = (time.perf_counter() - launch_started) * 1000
+        wait_started = time.perf_counter()
         ready = ui.wait_until_running(app.ui_target, timeout_seconds=10.0)
+        wait_ms = (time.perf_counter() - wait_started) * 1000
+        LOGGER.info(
+            "App open stages | launched=True | status_ms=%.1f | launch_ms=%.1f | "
+            "wait_running_ms=%.1f",
+            status_ms,
+            launch_ms,
+            wait_ms,
+        )
         return {
             "app": app.payload(),
-            "launched": launched,
+            "launched": True,
             "running": int(ready.payload.get("exit_code", 1)) == 0,
+            "stage_ms": {
+                "status": round(status_ms, 1),
+                "launch": round(launch_ms, 1),
+                "wait_running": round(wait_ms, 1),
+            },
         }
+
+    @staticmethod
+    def _has_window(ui, app: InstalledApp) -> bool:
+        try:
+            result = ui.list_windows(app.ui_target)
+        except Exception:  # noqa: BLE001 - unknown means "show it": activation is safe
+            return False
+        if int(result.payload.get("exit_code", 1)) != 0:
+            return False
+        records = result.payload.get("value")
+        return isinstance(records, list) and any(
+            isinstance(item, dict) for item in records
+        )
 
     def close(self, app: InstalledApp) -> dict[str, Any]:
         data = self._window_backend_factory().close(app.display_name)

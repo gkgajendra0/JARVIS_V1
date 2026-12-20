@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from livekit import rtc
 
+import jarvis.voice.audio as audio_module
 from jarvis.voice.audio import (
     LocalAudioOutput,
     LocalAudioRuntime,
@@ -162,7 +163,22 @@ def test_observed_session_audio_input_forwards_existing_timestamp() -> None:
     assert observed == [42.5]
 
 
-def test_input_capture_has_bounded_provider_startup_cushion() -> None:
+def test_input_capture_keeps_apm_features_and_a_bounded_catch_up_buffer(
+    monkeypatch,
+) -> None:
+    created: dict[str, object] = {}
+
+    class RecordingCapture:
+        apm = object()
+        delay_estimator = object()
+
+        def __init__(self, **options) -> None:
+            created.update(options)
+
+        def start(self) -> None:
+            created["started"] = True
+
+    monkeypatch.setattr(audio_module, "MicrophoneCapture", RecordingCapture)
     runtime = LocalAudioRuntime(
         FakeDetector(),  # type: ignore[arg-type]
         input_device_name=None,
@@ -173,16 +189,34 @@ def test_input_capture_has_bounded_provider_startup_cushion() -> None:
     media_devices = FakeMediaDevices()
     runtime._media_devices = media_devices
 
-    runtime._open_input_capture(57)
+    async def open_capture():
+        return runtime._open_input_capture(57)
 
-    assert media_devices.input_options == {
+    capture = asyncio.run(open_capture())
+
+    assert {
+        key: created[key]
+        for key in (
+            "input_device",
+            "capacity_frames",
+            "enable_aec",
+            "noise_suppression",
+            "high_pass_filter",
+            "auto_gain_control",
+            "started",
+        )
+    } == {
         "input_device": 57,
-        "queue_capacity": 500,
+        "capacity_frames": 1_000,
         "enable_aec": True,
         "noise_suppression": True,
         "high_pass_filter": True,
         "auto_gain_control": True,
+        "started": True,
     }
+    # open_output() reads the AEC state from these MediaDevices attributes.
+    assert media_devices._apm is capture.apm
+    assert media_devices._delay_estimator is capture.delay_estimator
 
 
 def test_device_name_resolution_rejects_missing_and_ambiguous_devices() -> None:

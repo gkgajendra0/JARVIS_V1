@@ -16,6 +16,29 @@ from jarvis.model_routing.pricing import (
 from jarvis.model_routing.store import ModelRoutingStore
 
 
+def _period_caps(config, now: float):
+    """Optional local-calendar spending periods (day/month) on top of the ceiling.
+
+    Usage in a period is settled cost, or the full reservation while a paid
+    request is still outstanding (conservative: never under-counts in flight).
+    """
+
+    from datetime import UTC, datetime
+
+    # Aware conversion: a naive fromtimestamp(...).astimezone() probes one day
+    # earlier and raises OSError on Windows for small timestamps (test clocks).
+    local = datetime.fromtimestamp(now, tz=UTC).astimezone()
+    day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    caps = []
+    if getattr(config, "daily_cap_inr_minor", None) is not None:
+        caps.append((config.daily_cap_inr_minor, day.timestamp(), "daily"))
+    if getattr(config, "monthly_cap_inr_minor", None) is not None:
+        caps.append(
+            (config.monthly_cap_inr_minor, day.replace(day=1).timestamp(), "monthly")
+        )
+    return caps
+
+
 class PaidBudgetDenied(RuntimeError):
     pass
 
@@ -301,6 +324,16 @@ class PaidBudgetGovernor:
             ).fetchone()[0]
             if budget["spent_minor"] + pending + amount > budget["ceiling_minor"]:
                 raise PaidBudgetDenied("Paid fallback internal ceiling exhausted")
+            for cap, since, label in _period_caps(self.config, now):
+                used = connection.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN state='settled' THEN accounted_minor "
+                    "WHEN state='cancelled' THEN accounted_minor "
+                    "ELSE MAX(reserved_minor,accounted_minor) END),0) "
+                    "FROM paid_fallback_reservations WHERE budget_id=? AND reserved_at>=?",
+                    (self.config.budget_id, since),
+                ).fetchone()[0]
+                if used + amount > cap:
+                    raise PaidBudgetDenied(f"Paid fallback {label} cap exhausted")
             rid = "paid-reservation-" + _digest([self.config.budget_id, invocation_id])
             connection.execute(
                 """INSERT INTO paid_fallback_reservations (
@@ -377,7 +410,13 @@ class PaidBudgetGovernor:
             )
 
     def settle(
-        self, *, reservation_id: str, usage: dict, usage_complete: bool, event_id: str
+        self,
+        *,
+        reservation_id: str,
+        usage: dict,
+        usage_complete: bool,
+        event_id: str,
+        evidence: dict | None = None,
     ) -> PaidReservation:
         if (
             type(usage_complete) is not bool
@@ -387,7 +426,13 @@ class PaidBudgetGovernor:
             raise PaidBudgetDenied("Valid usage event identity required")
         if not isinstance(usage, dict):
             raise PaidBudgetDenied("Usage metadata must be a mapping")
+        if evidence is not None and not isinstance(evidence, dict):
+            raise PaidBudgetDenied("Settlement evidence must be a mapping")
         event = {"usage": usage, "usage_complete": usage_complete}
+        if evidence:
+            # Audit only: why this settlement is believed (e.g. a received HTTP
+            # 400 the provider documents as unbilled, or owner reconciliation).
+            event["evidence"] = evidence
         event_digest = _digest(event)
         with self.store.work_store.extension_transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -475,6 +520,71 @@ class PaidBudgetGovernor:
                     (reservation_id,),
                 ).fetchone()
             )
+
+    # Explicit owner reconciliation of an uncertain structured reservation.
+    RECONCILIATION_BASES = frozenset(
+        {
+            # Token usage read from the provider's own usage/billing record.
+            "provider_usage_record",
+            # The provider's record shows the request failed with HTTP 400/500,
+            # which it documents as not charged.
+            "provider_confirmed_unbilled_http_status",
+        }
+    )
+
+    def reconcile_uncertain(
+        self, *, reservation_id: str, usage: dict, evidence: dict
+    ) -> PaidReservation:
+        """Settle ONE uncertain reservation from owner-supplied provider evidence.
+
+        Never automatic and never a bulk erase: the reservation must be in state
+        ``uncertain``, the basis must be one of ``RECONCILIATION_BASES`` with a
+        note, and the event (usage + evidence) is kept for audit. Settlement can
+        never reduce an amount already accounted.
+        """
+
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("basis") not in self.RECONCILIATION_BASES
+            or not str(evidence.get("note", "")).strip()
+        ):
+            raise PaidBudgetDenied("Reconciliation needs a documented basis and note")
+        with self.store.work_store.extension_transaction() as connection:
+            row = connection.execute(
+                "SELECT state, admission_kind, budget_id FROM paid_fallback_reservations "
+                "WHERE reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+        if (
+            row is None
+            or row["budget_id"] != self.config.budget_id
+            or row["state"] != "uncertain"
+            or row["admission_kind"] != "strict"
+        ):
+            raise PaidBudgetDenied(
+                "Only an uncertain structured reservation reconciles"
+            )
+        return self.settle(
+            reservation_id=reservation_id,
+            usage=usage,
+            usage_complete=True,
+            event_id=reservation_id + ":owner_reconciliation",
+            evidence={
+                "basis": evidence["basis"],
+                "note": str(evidence["note"])[:500],
+                "reconciled_by": "owner",
+            },
+        )
+
+    def uncertain_reservations(self) -> list[dict]:
+        with self.store.work_store.extension_transaction() as connection:
+            rows = connection.execute(
+                "SELECT reservation_id, invocation_id, reserved_at, reserved_minor, "
+                "accounted_minor FROM paid_fallback_reservations WHERE budget_id=? AND "
+                "state='uncertain' AND admission_kind='strict' ORDER BY reserved_at",
+                (self.config.budget_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def reserve_operational_live(
         self,

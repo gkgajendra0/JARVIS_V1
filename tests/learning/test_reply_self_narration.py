@@ -23,6 +23,7 @@ from test_project_voice_unvoiced_reply import (
     assistant,
     finish,
     recovery,
+    request,
 )
 from test_voice_output_safety import LIVE_TRACE, _chunked, _transcribe
 
@@ -111,7 +112,8 @@ async def test_scripted_tts_replays_only_the_answer():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: True)
-    r.observe_turn(assistant(LIVE))
+    handle = request(r)
+    r.observe_turn(assistant(r, handle, LIVE))
     await finish(r)
     assert speech.spoken == [ANSWER]
 
@@ -121,7 +123,8 @@ async def test_scripted_tts_never_speaks_narration_alone():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: True, replayed=pytest.fail)
-    r.observe_turn(assistant("So I just need to output the answer."))
+    handle = request(r)
+    r.observe_turn(assistant(r, handle, "So I just need to output the answer."))
     await finish(r)
     assert speech.spoken == []
 
@@ -183,7 +186,8 @@ async def test_scripted_tts_never_speaks_a_style_instruction():
     output = Output()
     speech = Speech(output)
     r = recovery(output, speech, allow=lambda t: True)
-    r.observe_turn(assistant(DIRECTIVE_LIVE))
+    handle = request(r)
+    r.observe_turn(assistant(r, handle, DIRECTIVE_LIVE))
     await finish(r)
     assert speech.spoken == [DIRECTIVE_ANSWER]
 

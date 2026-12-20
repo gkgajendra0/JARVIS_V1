@@ -77,6 +77,7 @@ async def test_voice_hands_waits_for_current_transcript_instead_of_using_old_tur
     conversation.start()
     old = conversation.accept_turn(ConversationRole.USER, "Set volume to 35 percent")
     activity_epoch = conversation.begin_user_activity()
+    conversation.end_user_activity()
 
     assert old.user_activity_epoch is None
     assert activity_epoch == 1
@@ -137,8 +138,13 @@ async def test_duplicate_hands_call_for_same_voice_turn_is_ignored() -> None:
     duplicate = await tools.execute_goal()
 
     assert first["ok"] is True
+    # The duplicate is still rejected (nothing runs twice) but now reports an
+    # unambiguous terminal outcome instead of "superseded" (W7).
     assert duplicate["ok"] is False
-    assert duplicate["status"] == "superseded"
+    assert duplicate["status"] == "already_handled"
+    assert duplicate["execution_outcome"] == "not_started"
+    assert duplicate["earlier_result"]["ok"] is True
+    assert "Do not call use_computer again" in duplicate["guidance"]
     assert len(fake.calls) == 1
 
 
@@ -165,6 +171,7 @@ async def test_missing_transcript_clarifies_once_then_waits_for_new_activity(
     conversation.start()
     conversation.accept_turn(ConversationRole.USER, "Old instruction")
     conversation.begin_user_activity()
+    conversation.end_user_activity()
     fake = FakeOrchestrator()
     tools = tools_type(
         runtime(), conversation, orchestrator=fake, transcript_wait_seconds=0.01
@@ -196,6 +203,8 @@ async def test_missing_transcript_clarifies_once_then_waits_for_new_activity(
     assert fake.calls == []
 
     conversation.begin_user_activity()
+
+    conversation.end_user_activity()
     latest = conversation.accept_turn(ConversationRole.USER, "Open Calculator")
     recovered = await tools.execute_goal()
     assert recovered["ok"] is True
@@ -226,3 +235,63 @@ async def test_concurrent_missing_transcript_calls_clarify_only_once():
         == 1
     )
     assert fake.calls == []
+
+
+@pytest.mark.asyncio
+async def test_superseded_completed_hands_result_keeps_its_real_outcome() -> None:
+    """A newer request suppresses the report, never the execution history (C6)."""
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.accept_turn(ConversationRole.USER, "Open Notepad")
+
+    class SupersededOrchestrator(FakeOrchestrator):
+        async def execute_goal(self, **kwargs):
+            conversation.begin_user_activity()
+            return await super().execute_goal(**kwargs)
+
+    tools = HandsGoalAgentTools(
+        runtime(), conversation, orchestrator=SupersededOrchestrator()
+    )
+    result = await tools.execute_goal()
+    assert result["status"] == "succeeded"
+    assert result["ok"] is True
+    assert result["execution_outcome"] == "succeeded"
+    assert result["superseded_by_newer_request"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools_type", [HandsGoalAgentTools, LatencyOptimizedHandsGoalAgentTools]
+)
+async def test_public_tool_does_not_claim_newer_request_from_old_handle(tools_type):
+    from types import SimpleNamespace
+
+    conversation = ConversationSession()
+    conversation.start()
+    conversation.begin_user_activity()
+    conversation.end_user_activity()
+    conversation.accept_turn(ConversationRole.USER, "Set volume to 30")
+    old = SimpleNamespace(id="old", interrupted=False)
+    conversation.bind_response_request(old.id)
+    conversation.begin_user_activity()
+    conversation.end_user_activity()
+    latest = conversation.accept_turn(ConversationRole.USER, "Set brightness to 30")
+    new = SimpleNamespace(id="new", interrupted=False)
+    conversation.bind_response_request(new.id)
+    fake = FakeOrchestrator()
+    tools = tools_type(runtime(), conversation, orchestrator=fake)
+    stale = await tools.tools[0](
+        SimpleNamespace(speech_handle=old),
+        operation_hint="set_master_volume",
+        parameters_json='{"percent":30}',
+    )
+    assert stale["status"] == "superseded"
+    assert fake.calls == []
+    current = await tools.tools[0](
+        SimpleNamespace(speech_handle=new),
+        operation_hint="set_display_brightness",
+        parameters_json='{"percent":30}',
+    )
+    assert current["ok"]
+    assert current["canonical_user_turn_id"] == latest.turn_id
+    assert [call["goal"] for call in fake.calls] == ["Set brightness to 30"]

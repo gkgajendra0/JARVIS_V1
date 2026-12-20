@@ -661,14 +661,33 @@ def build_default_self_model() -> SelfModelRegistry:
         ),
         C(
             "hands.desktop",
-            "Structured desktop UI Automation and governed visual fallback.",
+            "Structured desktop UI Automation, the opt-in HCU desktop engine "
+            "and governed visual fallback.",
             (
                 "src/jarvis/capabilities/window_scoped_computer.py",
                 "src/jarvis/capabilities/visual_desktop.py",
+                "src/jarvis/capabilities/desktop_interact.py",
                 "src/jarvis/computer/executor.py",
+                "src/jarvis/computer/desktop_engine.py",
+                "src/jarvis/computer/hcu_engine.py",
+                "src/jarvis/computer/window_identity.py",
+                "src/jarvis/computer/window_geometry.py",
+                "src/jarvis/computer/chromium_wake.py",
+                "src/jarvis/computer/screen_ocr.py",
+                "src/jarvis/voice/desktop_tool.py",
+                "src/jarvis/voice/desktop_vision.py",
+                "src/jarvis/voice/contested_recovery.py",
+                "src/jarvis/third_party",
             ),
             parent_component_id="hands",
-            logger_prefixes=("jarvis.computer", "jarvis.capabilities.visual_desktop"),
+            logger_prefixes=(
+                "jarvis.computer",
+                "jarvis.capabilities.visual_desktop",
+                "jarvis.capabilities.desktop_interact",
+                "jarvis.voice.desktop_tool",
+                "jarvis.voice.desktop_vision",
+                "jarvis.voice.contested_recovery",
+            ),
         ),
         C(
             "hands.browser",
@@ -901,6 +920,13 @@ def build_default_self_model() -> SelfModelRegistry:
             ("src/jarvis/performance",),
             parent_component_id="jarvis",
             logger_prefixes=("jarvis.performance",),
+        ),
+        C(
+            "asr",
+            "Observation-only local speech recognition engines, shadow and benchmark.",
+            ("src/jarvis/asr",),
+            parent_component_id="jarvis",
+            logger_prefixes=("jarvis.asr",),
         ),
     )
 

@@ -43,3 +43,13 @@ The repository currently does not use a lockfile with artifact-hash enforcement,
 ### Rollback
 
 Removal is bounded: replace the wrapper implementation or dependency, preserve the declared canonicalization identifier `rfc8785` only if byte-for-byte compatibility is proven, rerun EngineeringKnowledge integrity tests, and migrate only if canonical bytes would change.
+
+## Microsoft Hybrid Computer Use (HCU) Python SDK, vendored
+
+- Source: https://github.com/microsoft/Hybrid-Computer-Use, path `sdk/python/hcu_sdk`, commit `3dce91a97018837ea4bf5522924e6851ec2cb4a0` (upstream version 1.0.1), MIT.
+- Vendored unmodified at `src/jarvis/third_party/hcu_sdk/`: `__init__.py`, `_windows_socket.py` and `LICENSE`. Upstream `code.py` and `ptc.py` (code-execution helpers) are deliberately omitted.
+- `PROVENANCE.json` records the SHA-256 of each file. `tests/test_desktop_engine_units.py` fails if a byte changes, and Ruff excludes the directory so formatting never rewrites it.
+- The SDK is standard-library only. It is used only when `JARVIS_HANDS_DESKTOP_ENGINE=hcu`.
+- The native engine (`computer-use.exe`, `computer-use-windows-provider.exe`, `computer-use-input-ack.dll`) is **not** committed. It is the owner-verified CI artifact `hcu-windows-x64-3dce91a` (SHA-256 `789efdadceccda3f38aa19d9a34d186aa09de3a8a60613fb65d6d8503d449b9b`) built from the same revision by `lab/hcu-windows-build-20261215`. The acceptance launcher re-hashes it and requires its SDK files to equal the vendored copy.
+- Rollback: unset `JARVIS_HANDS_DESKTOP_ENGINE`. The capability is then not registered and `operate_app` is not offered. Deleting `third_party/hcu_sdk` and the three integration modules removes the integration completely.
+

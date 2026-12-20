@@ -8,8 +8,11 @@ import inspect
 import json
 import logging
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from pydantic import BaseModel
@@ -32,6 +35,8 @@ from jarvis.model_routing.models import ModelTarget
 from jarvis.model_routing.ollama import OllamaStructuredOutputAdapter
 from jarvis.model_routing.pricing import PaidExposure
 from jarvis.model_routing.registry import ModelAdapterRegistry
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _required_text(value: object, *, field: str) -> str:
@@ -86,13 +91,102 @@ class ScopedModelInvocationContext:
             _required_text(getattr(self, name), field=name)
 
 
+# Recorded free-attempt outcomes that admit exactly one paid Hands attempt in the
+# same invocation (no persistent pressure).
+HANDS_ONE_SHOT_FAILURE_CLASSES = frozenset(
+    {
+        "service_unavailable_http_503",
+        "hands_free_attempt_timeout",
+        "hands_free_service_unavailable",
+        "hands_free_provider_server_error",
+        "hands_free_connection_lost",
+        "hands_free_response_contract_invalid",
+    }
+)
+
+
+_HANDS_UNUSABLE_FREE_KINDS = frozenset(
+    {
+        "service_unavailable",
+        "provider_server_error",
+        "connection_lost",
+        "response_contract_invalid",
+        "timeout",
+    }
+)
+
+
+def _hands_free_unusable(target, pressure, now: float) -> bool:
+    """Hands only: the paired free target is in an active non-quota cooldown.
+
+    The router then excludes free; without this, Hands would have no usable
+    target at all (paid demanded quota evidence). The paid attempt stays bounded
+    by the same reservation, caps and once-only invocation rules.
+    """
+
+    from jarvis.model_routing.eligibility import TargetHealthEligibility
+
+    return (
+        "hands_planning" in target.capabilities
+        and pressure is not None
+        and pressure.state is TargetHealthEligibility.COOLDOWN
+        and pressure.last_failure_kind in _HANDS_UNUSABLE_FREE_KINDS
+        and pressure.cooldown_until_epoch is not None
+        and now < pressure.cooldown_until_epoch
+    )
+
+
+class FreeAttemptDeadlineExceeded(RuntimeError):
+    """The bounded free Hands attempt did not answer in time (no provider status)."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        super().__init__(f"free attempt deadline exceeded after {seconds:.1f}s")
+
+
+_PLANNING_FAILURE_KINDS = {
+    "timeout": "timeout",
+    "rate_limited": "rate_limited",
+    "quota_exhausted": "rate_limited",
+    "service_unavailable": "unavailable",
+    "provider_server_error": "unavailable",
+    "connection_lost": "unavailable",
+    "response_contract_invalid": "invalid_response",
+    "request_rejected": "rejected",
+}
+
+
 class RoutedInferenceFailure(RuntimeError):
     def __init__(self, failure):
         self.failure = failure
+        # Content-free classification the Hands planner reports and logs.
+        self.failure_kind = _PLANNING_FAILURE_KINDS.get(failure.kind.value, "failed")
         super().__init__(f"Routed inference unavailable: {failure.kind.value}")
 
 
 StructuredClientFactory = Callable[[str, str], StructuredOutputClient]
+
+
+# Set by the Hands routed client running on the long-lived voice event loop: the
+# routed free/paid planner clients then use the same pooled keep-alive TLS
+# connection as the direct planner (the paid benchmark measured pooled clients;
+# SDK-managed clients drop idle connections after ~5 s, so each voice command
+# minutes apart paid a new TCP+TLS handshake). Keyed by event loop: a pooled
+# connection is never reused across loops.
+ROUTED_POOLED_CONNECTION: ContextVar[bool] = ContextVar(
+    "jarvis_routed_pooled_connection", default=False
+)
+
+
+def _loop_token(loop) -> str:
+    """Stable identity of one event loop (``id()`` can be reused after a loop is
+    garbage-collected; a pooled connection must never outlive its loop)."""
+
+    token = getattr(loop, "_jarvis_pool_token", None)
+    if token is None:
+        token = uuid.uuid4().hex
+        loop._jarvis_pool_token = token
+    return token
 
 
 def _default_client_factory(
@@ -101,8 +195,11 @@ def _default_client_factory(
     *,
     credential_ref: str | None = None,
     max_output_tokens: int | None = None,
+    pooled_connection: bool = False,
 ) -> StructuredOutputClient:
     options = {}
+    if pooled_connection:
+        options["pooled_connection"] = True
     if credential_ref is not None:
         options["credential_ref"] = credential_ref
     if max_output_tokens is not None:
@@ -147,9 +244,11 @@ class StructuredOutputModelAdapter:
                         "Routed provider client cleanup unavailable"
                     )
 
-    def _client_for(
-        self, target: ModelTarget, *, max_output_tokens: int | None = None
-    ) -> StructuredOutputClient:
+    def _client_key(
+        self, target: ModelTarget, max_output_tokens: int | None
+    ) -> tuple[tuple, bool, bool]:
+        """Cache key, pooled flag and default-factory flag for one target (on loop)."""
+
         if target.adapter_id != self.adapter_id:
             raise ValueError("target adapter_id does not match invocation adapter")
         if target.provider_id != self.provider_id:
@@ -165,6 +264,7 @@ class StructuredOutputModelAdapter:
                 else resolve_target_api_key(target)
             )
             generation = hashlib.sha256(key.encode()).digest()
+        pooled = default and ROUTED_POOLED_CONNECTION.get()
         cache_key = (
             target.target_id,
             target.model_id,
@@ -173,34 +273,86 @@ class StructuredOutputModelAdapter:
             generation,
             max_output_tokens,
         )
-        client = self._clients.get(cache_key)
-        if client is None:
-            if self._target_client_factory is not None:
-                client = self._target_client_factory(
-                    target=target, max_output_tokens=max_output_tokens
-                )
-            elif default:
-                client = self._client_factory(
-                    target.provider_id,
-                    target.model_id,
-                    credential_ref=target.credential_ref,
-                    max_output_tokens=max_output_tokens,
-                )
-            else:
-                if (
-                    target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
-                    or max_output_tokens is not None
-                ):
-                    raise PaidBudgetDenied(
-                        "Legacy client factory cannot attest Paid credential/output bounds"
-                    )
-                client = self._client_factory(target.provider_id, target.model_id)
-            self._clients[cache_key] = client
+        if pooled:
+            try:
+                cache_key += ("pooled", _loop_token(asyncio.get_running_loop()))
+            except RuntimeError:
+                pooled = False
+        return cache_key, pooled, default
+
+    def _construct_client(
+        self,
+        target: ModelTarget,
+        max_output_tokens: int | None,
+        *,
+        pooled: bool,
+        default: bool,
+    ) -> StructuredOutputClient:
+        if self._target_client_factory is not None:
+            return self._target_client_factory(
+                target=target, max_output_tokens=max_output_tokens
+            )
+        if default:
+            return self._client_factory(
+                target.provider_id,
+                target.model_id,
+                credential_ref=target.credential_ref,
+                max_output_tokens=max_output_tokens,
+                **({"pooled_connection": True} if pooled else {}),
+            )
+        if (
+            target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
+            or max_output_tokens is not None
+        ):
+            raise PaidBudgetDenied(
+                "Legacy client factory cannot attest Paid credential/output bounds"
+            )
+        return self._client_factory(target.provider_id, target.model_id)
+
+    @staticmethod
+    def _checked(client: StructuredOutputClient, target: ModelTarget):
         if client.provider_name.strip().casefold() != target.provider_id:
             raise ValueError("structured client provider does not match target")
         if client.model_name.strip() != target.model_id:
             raise ValueError("structured client model does not match target")
         return client
+
+    def _client_for(
+        self, target: ModelTarget, *, max_output_tokens: int | None = None
+    ) -> StructuredOutputClient:
+        cache_key, pooled, default = self._client_key(target, max_output_tokens)
+        client = self._clients.get(cache_key)
+        if client is None:
+            client = self._construct_client(
+                target, max_output_tokens, pooled=pooled, default=default
+            )
+            self._clients[cache_key] = client
+        return self._checked(client, target)
+
+    async def client_for_off_loop(
+        self, target: ModelTarget, *, max_output_tokens: int | None = None
+    ) -> StructuredOutputClient:
+        """The same cached client as ``_client_for``, constructed in a worker thread.
+
+        Construction builds several TLS contexts (certificate loading) and the
+        SDK client: 60-130 ms here and 433 ms on the Windows CI runner even
+        after the SDK prewarm. The wake-time warm-up must not spend that on the
+        voice event loop. The cache key (including the pooled loop token) is
+        still computed on the loop, so the result is the identical cache entry.
+        """
+
+        cache_key, pooled, default = self._client_key(target, max_output_tokens)
+        client = self._clients.get(cache_key)
+        if client is None:
+            built = await asyncio.to_thread(
+                self._construct_client,
+                target,
+                max_output_tokens,
+                pooled=pooled,
+                default=default,
+            )
+            client = self._clients.setdefault(cache_key, built)
+        return self._checked(client, target)
 
     async def invoke_structured(
         self,
@@ -351,14 +503,17 @@ class ModelInvoker:
             )
             hands_503_admitted = bool(attempts) and (
                 attempts[-1].target_id == free_id
-                and attempts[-1].failure_class == "service_unavailable_http_503"
+                and attempts[-1].failure_class in HANDS_ONE_SHOT_FAILURE_CLASSES
                 and attempts[-1].scope_id == request_context.scope_id
                 and request_context.attempt_id
                 == f"{request_context.decision_id}:{attempts[-1].attempt_ordinal + 1}"
             )
         if not hands_503_admitted and (
             pressure is None
-            or pressure.last_failure_kind not in {"quota_exhausted", "rate_limited"}
+            or (
+                pressure.last_failure_kind not in {"quota_exhausted", "rate_limited"}
+                and not _hands_free_unusable(target, pressure, float(self._clock()))
+            )
         ):
             raise PaidBudgetDenied(
                 "No eligible Free pressure authorizes Paid admission"
@@ -426,12 +581,58 @@ class ModelInvoker:
                 request_context=request_context,
                 max_output_tokens=bound,
             )
-        except BaseException:
+        except BaseException as exc:
+            from jarvis.provider_resilience import (
+                gemini_confirmed_unbilled_rejection,
+                provider_error_summary,
+            )
+
+            if gemini_confirmed_unbilled_rejection(exc):
+                # The provider RECEIVED the request and answered HTTP 400/500,
+                # which it documents as not charged. Settle at zero with that
+                # evidence instead of leaving an uncertain reservation that would
+                # block every later paid request. Timeouts, dropped connections
+                # and every other status stay uncertain (below).
+                summary = provider_error_summary(exc)
+                LOGGER.info(
+                    "Paid request rejected by provider (unbilled) | status=%s | "
+                    "provider_status=%s | message=%s",
+                    summary.get("http_status"),
+                    summary.get("provider_status", "-"),
+                    summary.get("message", "-"),
+                )
+                self.paid_budget.settle(
+                    reservation_id=reservation.reservation_id,
+                    usage={"input_tokens": 0, "output_tokens": 0},
+                    usage_complete=True,
+                    event_id=request_context.attempt_id + ":provider_rejected",
+                    evidence={
+                        "basis": "received_http_status_documented_unbilled",
+                        "http_status": summary.get("http_status"),
+                        "provider_status": summary.get("provider_status"),
+                        "source": "ai.google.dev/gemini-api/docs/billing",
+                    },
+                )
+                raise
+            # An answered but unusable response (HTTP 200, invalid structure) is
+            # billed: settle its observed usage. Without complete usage the
+            # reservation stays fully counted and the budget needs reconciliation.
+            usage, complete = _paid_structured_usage(
+                SimpleNamespace(
+                    usage={
+                        k: v
+                        for k, v in dict(getattr(exc, "usage", None) or {}).items()
+                        if type(v) is int and v >= 0
+                    },
+                    usage_observed=getattr(exc, "usage_observed", False) is True,
+                )
+            )
             self.paid_budget.settle(
                 reservation_id=reservation.reservation_id,
-                usage={},
-                usage_complete=False,
-                event_id=request_context.attempt_id + ":unavailable",
+                usage=usage if complete else {},
+                usage_complete=complete,
+                event_id=request_context.attempt_id
+                + (":invalid_response" if complete else ":unavailable"),
             )
             raise
         usage, complete = _paid_structured_usage(result)
@@ -454,12 +655,14 @@ class ModelInvoker:
         exposure,
         free_output_tokens=None,
         before_dispatch=None,
+        free_attempt_timeout_seconds=None,
     ):
         from jarvis.chatgpt_plan import ChatGPTPlanError
         from jarvis.model_routing.cost import estimate_usage_cost_usd
         from jarvis.model_routing.eligibility import TargetHealthEligibility
         from jarvis.model_routing.gemini import (
             GeminiFallbackConfig,
+            gemini_one_shot_fallback,
             gemini_paid_fallback_allowed,
         )
         from jarvis.model_routing.health import (
@@ -537,9 +740,12 @@ class ModelInvoker:
                 else:
                     eligible = (
                         pressure is not None
-                        and pressure.last_failure_kind
-                        in {"quota_exhausted", "rate_limited"}
                         and pressure.state is TargetHealthEligibility.COOLDOWN
+                        and (
+                            pressure.last_failure_kind
+                            in {"quota_exhausted", "rate_limited"}
+                            or _hands_free_unusable(target, pressure, now)
+                        )
                     )
                 if not eligible:
                     raise PaidBudgetDenied(
@@ -594,23 +800,72 @@ class ModelInvoker:
             error = None
             health_action = None
             paid_fallback_eligible = False
-            try:
-                result = await self.invoke_structured_with_telemetry(
-                    target=target,
-                    system_prompt=system_prompt,
-                    input_payload=input_payload,
-                    response_model=response_model,
-                    request_context=context,
-                    exposure=exposure,
-                    max_output_tokens=free_output_tokens,
+            attempt = self.invoke_structured_with_telemetry(
+                target=target,
+                system_prompt=system_prompt,
+                input_payload=input_payload,
+                response_model=response_model,
+                request_context=context,
+                exposure=exposure,
+                max_output_tokens=free_output_tokens,
+            )
+            bounded = (
+                free_attempt_timeout_seconds is not None
+                and request.scope_kind == "hands"
+                and target.provider_id == "gemini"
+                and target.credential_ref == gemini_credential_ref("free")
+                and any(
+                    registry.require(candidate_id).credential_ref
+                    == "JARVIS_GEMINI_PAID_API_KEY"
+                    for _, candidate_id in pending
                 )
+            )
+            try:
+                if bounded:
+                    try:
+                        result = await asyncio.wait_for(
+                            attempt, timeout=float(free_attempt_timeout_seconds)
+                        )
+                    except TimeoutError:
+                        raise FreeAttemptDeadlineExceeded(
+                            float(free_attempt_timeout_seconds)
+                        ) from None
+                else:
+                    result = await attempt
             except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalize provider errors and preserve cancellation exposure
                 error = exc
                 failure = classify_provider_failure(exc, provider=target.provider_id)
+                from jarvis.provider_resilience import (
+                    provider_error_summary,
+                    received_http_status,
+                )
+
+                if received_http_status(exc) is not None:
+                    # Sanitized evidence of what the provider actually answered
+                    # (status, provider status, redacted message; no content).
+                    detail = provider_error_summary(exc)
+                    detail["slot"] = (
+                        "paid"
+                        if target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
+                        else "free"
+                    )
+                    detail["scope"] = request.scope_kind
+                    detail["schema"] = getattr(response_model, "__name__", "?")
+                    LOGGER.info(
+                        "Routed provider HTTP error | scope=%s | slot=%s | "
+                        "status=%s | provider_status=%s | schema=%s | message=%s",
+                        detail["scope"],
+                        detail["slot"],
+                        detail.get("http_status"),
+                        detail.get("provider_status", "-"),
+                        detail["schema"],
+                        detail.get("message", "-"),
+                        extra={"provider_error": detail},
+                    )
                 paid_fallback_eligible = gemini_paid_fallback_allowed(
                     failure, source_target=target
                 ) and (
-                    failure.kind is not ProviderFailureKind.SERVICE_UNAVAILABLE
+                    not gemini_one_shot_fallback(failure)
                     or any(
                         registry.require(candidate_id).credential_ref
                         == "JARVIS_GEMINI_PAID_API_KEY"
@@ -618,9 +873,10 @@ class ModelInvoker:
                     )
                 )
                 if paid_fallback_eligible:
-                    # A Hands 503 admits one Paid attempt for this invocation only.
-                    # It does not prove quota pressure or create persistent Paid routing.
-                    if failure.kind is not ProviderFailureKind.SERVICE_UNAVAILABLE:
+                    # A Hands 503 or bounded free timeout admits one Paid attempt for
+                    # this invocation only. It does not prove quota pressure or
+                    # create persistent Paid routing.
+                    if not gemini_one_shot_fallback(failure):
                         config = (
                             self.paid_budget.config
                             if self.paid_budget is not None
@@ -632,6 +888,37 @@ class ModelInvoker:
                             config=config,
                             now_epoch=float(self._clock()),
                         )
+                    elif (
+                        request.scope_kind == "hands"
+                        and target.credential_ref == gemini_credential_ref("free")
+                        and failure.kind
+                        is not ProviderFailureKind.RESPONSE_CONTRACT_INVALID
+                    ):
+                        # Hands only (role-scoped target id): feed the standard
+                        # transient-failure health policy, which is bounded and
+                        # self-recovering (degraded, then 30 s..300 s cooldown;
+                        # the router restores it when the cooldown ends). Without
+                        # this, every later request paid the same free failure
+                        # before reaching paid. Live and other scopes untouched.
+                        from jarvis.model_routing.store import RoutingStoreError
+
+                        old = store.get_health(target_id)
+                        mutation = apply_provider_failure(
+                            old or TargetHealthRecord(target_id),
+                            failure,
+                            now_epoch=float(self._clock()),
+                        )
+                        try:
+                            if old is None:
+                                store.create_health(mutation.record)
+                            else:
+                                store.save_health(
+                                    mutation.record, expected_version=old.version
+                                )
+                        except RoutingStoreError:
+                            # A concurrent request updated health first; never
+                            # let that mask the provider failure being handled.
+                            LOGGER.info("Hands free health update lost a race")
                 elif (
                     target.credential_ref == "JARVIS_GEMINI_PAID_API_KEY"
                     and failure.kind
@@ -643,6 +930,15 @@ class ModelInvoker:
                     store.disable_paid_credential(
                         failure=failure, now_epoch=float(self._clock())
                     )
+                elif (
+                    request.scope_kind == "hands"
+                    and failure.kind is ProviderFailureKind.RESPONSE_CONTRACT_INVALID
+                ):
+                    # One structurally invalid planning answer is about this
+                    # request, not target health: no cooldown (a paid cooldown
+                    # after one bad answer left Hands with no target at all -
+                    # RoutingUnavailableError on the next request).
+                    health_action = None
                 elif isinstance(exc, Exception) and not isinstance(
                     exc, PaidBudgetDenied
                 ):
@@ -668,6 +964,17 @@ class ModelInvoker:
             ):
                 # Admission needs exact HTTP evidence, not the broader 5xx class.
                 failure_class = "service_unavailable_http_503"
+            elif (
+                failure is not None
+                and request.scope_kind == "hands"
+                and gemini_one_shot_fallback(failure)
+                and gemini_paid_fallback_allowed(failure, source_target=target)
+            ):
+                failure_class = (
+                    "hands_free_attempt_timeout"
+                    if failure.kind is ProviderFailureKind.TIMEOUT
+                    else f"hands_free_{failure.kind.value}"
+                )
             store.record_scoped_attempt(
                 ScopedRoutingAttempt(
                     scope_kind=request.scope_kind,
@@ -705,6 +1012,26 @@ class ModelInvoker:
             if result is not None:
                 if lease is not None:
                     store.complete_free_recovery(lease, now_epoch=ended)
+                elif (
+                    request.scope_kind == "hands"
+                    and target.credential_ref == gemini_credential_ref("free")
+                ):
+                    current = store.get_health(target_id)
+                    if (
+                        current is not None
+                        and current.consecutive_failures
+                        and current.state is TargetHealthEligibility.DEGRADED
+                    ):
+                        # A free success ends the transient streak (recoverable).
+                        from jarvis.model_routing.store import RoutingStoreError
+
+                        try:
+                            store.save_health(
+                                current.recovered(now_epoch=ended),
+                                expected_version=current.version,
+                            )
+                        except RoutingStoreError:
+                            LOGGER.info("Hands free health reset lost a race")
                 store.finish_scoped_invocation(decision_id=decision.decision_id)
                 return result
             if lease is not None:

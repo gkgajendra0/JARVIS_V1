@@ -246,6 +246,18 @@ class WindowsSendText(StrictContract):
     text: str = Field(min_length=1, max_length=500)
 
 
+class WindowsPressKeys(StrictContract):
+    """Keyboard chords, e.g. "ctrl+a delete" or "enter" (named keys + modifiers).
+
+    Only when the user names the keys/command, or live UI evidence shows the
+    accelerator. Text to type belongs to ``send_text``.
+    """
+
+    action: Literal["press_keys"]
+    keys: str = Field(min_length=1, max_length=120)
+    selector: str | None = Field(default=None, max_length=300)
+
+
 class WindowsSetValue(WindowsSelectorAction):
     action: Literal["set_value"]
     text: str = Field(min_length=1, max_length=500)
@@ -271,6 +283,7 @@ WindowsAction = (
     | WindowsClick
     | WindowsInvoke
     | WindowsSendText
+    | WindowsPressKeys
     | WindowsSetValue
     | WindowsWaitFor
     | WindowsWaitUntilRunning
@@ -329,6 +342,7 @@ _OPERATION_PARAMETER_MODELS: dict[str, type[BaseModel]] = {
     "create_pptx": PptxParams,
     "add_pptx_text_slide": PptxParams,
     "execute_browser_plan": BrowserPlanParams,
+    "open_chrome_tab": EmptyParams,
     "list_displays": EmptyParams,
     "get_display_brightness": DisplayReadParams,
     "set_display_brightness": DisplaySetParams,
@@ -379,10 +393,23 @@ class PlannerTurn:
     action: PlannedAction | None = None
     goal_complete: bool = False
     clarification_question: str | None = None
+    # The planner's decomposition of the latest USER goal (requirement ledger).
+    # JARVIS validates it against the transcript and proves each requirement
+    # from executed effects; the planner never decides completion by itself.
+    requirements: tuple[dict[str, Any], ...] = ()
 
 
 class PlannerResponseError(ValueError):
-    pass
+    """The planner's turn violates the response contract.
+
+    ``code`` names the exact rejected condition (content-free, safe to log).
+    """
+
+    failure_kind = "invalid_response"
+
+    def __init__(self, message: str, *, code: str = "invalid_turn") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def build_action_response_model(
@@ -427,9 +454,26 @@ def build_action_response_model(
         action_type = reduce(operator.or_, call_models)
 
     digest = hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:10]
+    # Internal model only (the provider sees HandsPlannerEnvelope). Fields not
+    # stated by the planner are absent or null.
+    requirement_model = create_model(
+        f"HandsRequirement_{digest}",
+        __base__=StrictContract,
+        span=(str, Field(min_length=1, max_length=400)),
+        operation=(Literal[names], ...),
+        kind=(Literal["change", "read"], "change"),
+        target=(str | None, Field(default=None, max_length=160)),
+        text=(str | None, Field(default=None, max_length=2000)),
+        keys=(str | None, Field(default=None, max_length=120)),
+        order_free=(bool, False),
+    )
     return create_model(
         f"HandsPlannerTurn_{digest}",
         __base__=StrictContract,
+        goal_requirements=(
+            list[requirement_model],
+            Field(default_factory=list, max_length=8),
+        ),
         actions=(list[action_type], Field(default_factory=list, max_length=1)),
         goal_complete=(bool, False),
         clarification_question=(
@@ -444,31 +488,263 @@ def materialize_planner_response(response: BaseModel) -> PlannerTurn:
     clarification = getattr(response, "clarification_question", None)
     goal_complete = bool(getattr(response, "goal_complete", False))
     if not isinstance(actions, list):
-        raise PlannerResponseError("planner actions must be a list")
+        raise PlannerResponseError(
+            "planner actions must be a list", code="actions_not_a_list"
+        )
+    requirements = tuple(
+        item.model_dump(exclude_none=True)
+        for item in (getattr(response, "goal_requirements", None) or ())
+        if isinstance(item, BaseModel)
+    )
     if clarification:
         if actions or goal_complete:
             raise PlannerResponseError(
-                "planner clarification cannot be combined with action/completion"
+                "planner clarification cannot be combined with action/completion",
+                code="clarification_with_action_or_completion",
             )
         return PlannerTurn(clarification_question=str(clarification))
-    if goal_complete:
-        if actions:
-            raise PlannerResponseError(
-                "planner completion cannot be combined with another action"
-            )
-        return PlannerTurn(goal_complete=True)
+    if goal_complete and not actions:
+        return PlannerTurn(goal_complete=True, requirements=requirements)
+    # ``goal_complete`` together with ONE action means "this action finishes the
+    # goal". Completion is never taken from the planner (JARVIS proves it from
+    # executed, verified effects), so the claim is dropped and the action is
+    # validated and executed like any other. (14 Dec g07: rejecting it wasted the
+    # answer and the paid call.) Several actions remain invalid below.
     if len(actions) != 1:
         raise PlannerResponseError(
-            "planner must return exactly one action, completion, or clarification"
+            "planner must return exactly one action, completion, or clarification",
+            code="no_action_completion_or_clarification"
+            if not actions
+            else "multiple_actions",
         )
     action = actions[0]
     parameters_model = getattr(action, "parameters", None)
     if not isinstance(parameters_model, BaseModel):
-        raise PlannerResponseError("planner action parameters were not typed")
+        raise PlannerResponseError(
+            "planner action parameters were not typed", code="untyped_parameters"
+        )
     return PlannerTurn(
         action=PlannedAction(
             operation=str(action.operation),
             parameters=parameters_model.model_dump(exclude_none=True),
             evidence=str(action.evidence),
-        )
+        ),
+        requirements=requirements,
     )
+
+
+# --- Provider-facing planner envelope (15 Dec 2026) ---------------------------
+#
+# The typed turn above is a union of every shortlisted operation's parameter
+# model. Its constrained-decoding automaton grows with the shortlist, and Gemini
+# rejected four production shortlists with HTTP 400 "too many states for
+# serving" (Windows probe, 15 Dec). The provider therefore sees only this small
+# envelope, identical for every shortlist; operation parameters and the
+# requirement ledger travel as bounded JSON text. Everything is decoded locally,
+# strictly, and then validated by the SAME typed contracts as before, so
+# internal validation is unchanged.
+
+PLANNER_DECISIONS = ("action", "clarification", "complete")
+MAX_PARAMETERS_JSON_CHARS = 16_000
+MAX_REQUIREMENTS_JSON_CHARS = 12_000
+MAX_JSON_DEPTH = 8
+MAX_REQUIREMENTS = 8
+
+
+class HandsPlannerEnvelope(StrictContract):
+    """Stable provider response schema. All fields required (null where unused)."""
+
+    decision: Literal["action", "clarification", "complete"] = Field(
+        description="action: run ONE operation now; clarification: ask the user; "
+        "complete: no action is needed because the goal is already satisfied"
+    )
+    operation: str | None = Field(
+        max_length=80,
+        description="for decision=action: one operation name from candidate_operations; "
+        "otherwise null",
+    )
+    parameters_json: str | None = Field(
+        max_length=MAX_PARAMETERS_JSON_CHARS,
+        description="for decision=action: a JSON object that matches that operation's "
+        "parameter_schema exactly (no extra keys); otherwise null",
+    )
+    evidence: str | None = Field(
+        max_length=600,
+        description="for decision=action: short verbatim phrase from the accepted USER "
+        "conversation that supports this exact action; otherwise null",
+    )
+    clarification_question: str | None = Field(
+        max_length=400,
+        description="for decision=clarification: the one question; otherwise null",
+    )
+    goal_requirements_json: str | None = Field(
+        max_length=MAX_REQUIREMENTS_JSON_CHARS,
+        description="JSON array (at most 8) of requirement objects with keys span, "
+        "operation, kind, target, text, keys, order_free; null or [] when not declared",
+    )
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _DuplicateKeyError(key)
+        out[key] = value
+    return out
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _depth(value: Any) -> int:
+    if isinstance(value, dict):
+        return 1 + max((_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((_depth(v) for v in value), default=0)
+    return 0
+
+
+def strict_json(text: str, *, field: str, max_chars: int, expect: type) -> Any:
+    """Decode planner JSON text strictly (content-free error codes)."""
+
+    import json
+
+    if not isinstance(text, str):
+        raise PlannerResponseError(
+            f"{field} must be JSON text", code=f"{field}_not_text"
+        )
+    if len(text) > max_chars:
+        raise PlannerResponseError(f"{field} is too large", code=f"{field}_too_large")
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicates,
+            parse_constant=_reject_constant,
+        )
+    except _DuplicateKeyError as exc:
+        raise PlannerResponseError(
+            f"{field} has a duplicate key", code=f"{field}_duplicate_key"
+        ) from exc
+    except (ValueError, RecursionError) as exc:
+        raise PlannerResponseError(
+            f"{field} is not valid JSON", code=f"{field}_malformed"
+        ) from exc
+    if not isinstance(value, expect):
+        raise PlannerResponseError(
+            f"{field} has the wrong JSON type", code=f"{field}_wrong_type"
+        )
+    if _depth(value) > MAX_JSON_DEPTH:
+        raise PlannerResponseError(
+            f"{field} is nested too deeply", code=f"{field}_too_deep"
+        )
+    return value
+
+
+def decode_planner_envelope(
+    envelope: BaseModel, operation_names: tuple[str, ...]
+) -> PlannerTurn:
+    """Envelope -> typed turn -> PlannerTurn, with no weaker validation than before.
+
+    Structural decision rules are checked here; operation membership, parameter
+    names and types, UI primitives and the requirement ledger shape are then
+    validated by ``build_action_response_model`` (the previous provider schema,
+    now internal) and ``materialize_planner_response``.
+    """
+
+    from pydantic import ValidationError
+
+    if not isinstance(envelope, HandsPlannerEnvelope):
+        raise PlannerResponseError(
+            "planner envelope was not typed", code="untyped_envelope"
+        )
+    names = tuple(dict.fromkeys(str(item).strip() for item in operation_names if item))
+    decision = envelope.decision
+    operation = envelope.operation or None
+    has_parameters = envelope.parameters_json not in (None, "")
+    question = (envelope.clarification_question or "").strip() or None
+    if decision == "action":
+        if operation is None or not has_parameters or question is not None:
+            raise PlannerResponseError(
+                "an action decision needs an operation and parameters and no question",
+                code="contradictory_decision",
+            )
+        if operation not in names:
+            raise PlannerResponseError(
+                "planner chose an operation outside the candidates",
+                code="unknown_operation",
+            )
+    elif decision == "clarification":
+        if question is None or operation is not None or has_parameters:
+            raise PlannerResponseError(
+                "a clarification needs a question and no action",
+                code="contradictory_decision",
+            )
+    elif operation is not None or has_parameters or question is not None:
+        raise PlannerResponseError(
+            "a completion cannot carry an action or a question",
+            code="contradictory_decision",
+        )
+
+    requirements: list[Any] = []
+    if envelope.goal_requirements_json not in (None, ""):
+        requirements = strict_json(
+            envelope.goal_requirements_json,
+            field="goal_requirements_json",
+            max_chars=MAX_REQUIREMENTS_JSON_CHARS,
+            expect=list,
+        )
+        if len(requirements) > MAX_REQUIREMENTS:
+            raise PlannerResponseError(
+                "too many requirements", code="goal_requirements_json_too_many"
+            )
+        # null == not stated: drop null members so defaults apply. A null span or
+        # operation therefore still fails the typed contract (both are required).
+        requirements = [
+            {key: value for key, value in item.items() if value is not None}
+            if isinstance(item, dict)
+            else item
+            for item in requirements
+        ]
+    payload: dict[str, Any] = {
+        "goal_requirements": requirements,
+        "actions": [],
+        "goal_complete": decision == "complete",
+        "clarification_question": question,
+    }
+    if decision == "action":
+        payload["actions"] = [
+            {
+                "operation": operation,
+                "parameters": strict_json(
+                    envelope.parameters_json,
+                    field="parameters_json",
+                    max_chars=MAX_PARAMETERS_JSON_CHARS,
+                    expect=dict,
+                ),
+                "evidence": envelope.evidence,
+            }
+        ]
+    typed_model = build_action_response_model(names)
+    try:
+        typed = typed_model.model_validate(payload, strict=False)
+    except ValidationError as exc:
+        locations = {
+            str(error["loc"][0]) if error.get("loc") else "turn"
+            for error in exc.errors()
+        }
+        code = (
+            "invalid_requirements"
+            if locations == {"goal_requirements"}
+            else "invalid_action"
+            if "actions" in locations
+            else "invalid_turn"
+        )
+        raise PlannerResponseError(
+            "planner turn failed the typed contract", code=code
+        ) from exc
+    return materialize_planner_response(typed)
