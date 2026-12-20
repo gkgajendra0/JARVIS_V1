@@ -269,6 +269,8 @@ ARJUN = Owner(
             "Sinhagad trek kab gaya tha?",
             ("a19",),
             (("17",), ("dec", "दिसंबर")),
+            # It was three days before the question, not "yesterday".
+            ("kal", "कल", "yesterday"),
         ),
         Q(
             "A17",

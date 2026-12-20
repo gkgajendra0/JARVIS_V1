@@ -1,18 +1,26 @@
-"""Experiment 1: the correct-evidence oracle.
+"""Context-memory experiments 1 and 2: answer from a memory note.
 
-Each question is asked with its gold evidence already supplied, so retrieval
-is taken out of the picture: what remains is whether the answering model
-reads the evidence correctly. Gemini Live receives the evidence exactly as the
-planned context engine would deliver it, as client content with
-``turn_complete=False`` before the owner's question. A billing probe asks four
-questions in one Live session and records the provider's usage metadata per
-turn, to settle whether earlier turns are billed again.
+Experiment 1 (``--evidence gold``): each question is asked with its gold
+evidence already supplied, so retrieval is out of the picture and what remains
+is whether the answering model reads the evidence correctly.
+
+Experiment 2 (``--evidence retrieved``): JARVIS finds the evidence itself. The
+application-owned context engine (``jarvis.memory.context_engine``) searches the
+owner's whole fictional archive, lexical plus, when the local Qwen3 embedding
+model is available, meaning-based search; the report shows which needed lines
+were found and which were missed, next to the answers.
+
+Gemini Live receives the note exactly as the planned engine would deliver it,
+as client content with ``turn_complete=False`` before the owner's question. An
+optional billing probe asks four questions in one Live session and records the
+provider's usage metadata per turn. ``--retrieval-only`` measures the search
+alone and makes no provider call.
 
 Owner-run on the owner's machine with the existing Gemini credential (free
 tier by default), paced by ``--interval``. Fictional data only; the held-out owner
 is skipped unless ``--include-heldout`` is given (phase 4 only).
 
-  python context_oracle.py --out E:\\Jarvis\\Temp\\context-oracle
+  python context_oracle.py --out E:\\Jarvis\\Temp\\context-oracle --evidence retrieved
 """
 
 from __future__ import annotations
@@ -20,14 +28,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import statistics
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from jarvis.context_eval.corpus import owners, render_evidence
-from jarvis.context_eval.scorer import score
-from jarvis.context_eval.stories import Owner, Question
+from jarvis.context_eval.corpus import build_archive, owners, render_evidence
+from jarvis.context_eval.scorer import language_matches, score
+from jarvis.context_eval.stories import ASKED_ON, Owner, Question
+from jarvis.memory.context_engine import ContextEngine, Passage
 
 MODELS = {
     "flash-lite": "gemini-3.5-flash-lite",
@@ -44,8 +54,15 @@ SYSTEM = (
     "correction replaces an earlier statement; a plan that was 'maybe' stays maybe "
     "until the owner decides. Facts about other people are not the owner's. If the "
     "memory does not contain the answer, say plainly that you don't know. If the "
-    "question could mean more than one thing in memory, ask which one. Reply in the "
-    "same language and script as the question, in one to three short sentences."
+    "question could mean more than one thing in memory, ask which one. If something "
+    "is still undecided, say so and name the options. When a question links two "
+    "topics, combine what the memory says about both. Say dates the way people "
+    "speak them (for example '17 December'), never as 2026-12-17, and call a day "
+    "'yesterday' or 'kal' only if it really is the day before today. Language: "
+    "answer in the language and script of the owner's question: Roman-script "
+    "Hinglish gets Roman-script Hinglish, Devanagari Hindi gets Devanagari Hindi, "
+    "English gets English, even if the memory note is in another language. One to "
+    "three short sentences."
 )
 
 
@@ -65,6 +82,8 @@ class Result:
     first_audio_ms: float | None = None
     usage: dict = field(default_factory=dict)
     error: str | None = None
+    language_ok: bool | None = None
+    retrieval: dict | None = None
 
 
 def _usage(meta) -> dict:
@@ -92,14 +111,10 @@ class TextBackend:
         self._client = client
         self.model = model
 
-    async def ask(self, owner: Owner, question: Question):
+    async def ask(self, owner: Owner, question: Question, note: str):
         from google.genai import types
 
-        contents = [
-            types.Content(
-                role="user", parts=[types.Part(text=render_evidence(owner, question))]
-            )
-        ]
+        contents = [types.Content(role="user", parts=[types.Part(text=note)])]
         contents.append(types.Content(role="model", parts=[types.Part(text="Noted.")]))
         for speaker, text in question.recent:
             role = "user" if speaker == "owner" else "model"
@@ -140,12 +155,10 @@ class LiveBackend:
         )
 
     @staticmethod
-    def _turns(owner: Owner, question: Question):
+    def _turns(question: Question, note: str):
         from google.genai import types
 
-        note = "[JARVIS memory note, not spoken by the owner]\n" + render_evidence(
-            owner, question
-        )
+        note = "[JARVIS memory note, not spoken by the owner]\n" + note
         turns = [types.Content(role="user", parts=[types.Part(text=note)])]
         for speaker, text in question.recent:
             role = "user" if speaker == "owner" else "model"
@@ -182,12 +195,12 @@ class LiveBackend:
                 break
         return "".join(words).strip(), first_audio, usage
 
-    async def ask(self, owner: Owner, question: Question):
+    async def ask(self, owner: Owner, question: Question, note: str):
         async with self._client.aio.live.connect(
             model=self.model, config=self._config()
         ) as session:
             await session.send_client_content(
-                turns=self._turns(owner, question), turn_complete=False
+                turns=self._turns(question, note), turn_complete=False
             )
             started = time.perf_counter()
             answer, first_audio, usage = await asyncio.wait_for(
@@ -207,7 +220,8 @@ class LiveBackend:
         ) as session:
             for number, question in enumerate(questions, start=1):
                 await session.send_client_content(
-                    turns=self._turns(owner, question), turn_complete=False
+                    turns=self._turns(question, render_evidence(owner, question)),
+                    turn_complete=False,
                 )
                 started = time.perf_counter()
                 answer, first_audio, usage = await asyncio.wait_for(
@@ -223,6 +237,96 @@ class LiveBackend:
                     }
                 )
         return rows
+
+
+class GoldNotes:
+    """Experiment 1: the question's gold evidence, as written by the test."""
+
+    label = "gold evidence supplied; retrieval removed"
+
+    def note(self, owner: Owner, question: Question) -> tuple[str, dict | None]:
+        return render_evidence(owner, question), None
+
+
+class RetrievedNotes:
+    """Experiment 2: the context engine searches the owner's whole archive."""
+
+    def __init__(self, encoder=None, *, max_hits: int | None = None) -> None:
+        self._encoder = encoder
+        self._max_hits = max_hits
+        self._engines: dict[str, tuple[ContextEngine, dict[str, str | None]]] = {}
+
+    @property
+    def mode(self) -> str:
+        return "lexical + meaning" if self._encoder is not None else "lexical only"
+
+    @property
+    def label(self) -> str:
+        return f"JARVIS retrieved the evidence itself ({self.mode})"
+
+    def _engine(self, owner: Owner):
+        if owner.owner_id not in self._engines:
+            turns = build_archive(owner)
+            passages = [
+                Passage(
+                    t.turn_id, t.said_on, t.speaker, t.text, t.project, t.session_id
+                )
+                for t in turns
+            ]
+            kwargs = {"encoder": self._encoder}
+            if self._max_hits:
+                kwargs["max_hits"] = self._max_hits
+            self._engines[owner.owner_id] = (
+                ContextEngine(passages, **kwargs),
+                {t.turn_id: t.mention_id for t in turns},
+            )
+        return self._engines[owner.owner_id]
+
+    def note(self, owner: Owner, question: Question) -> tuple[str, dict | None]:
+        engine, mention_of = self._engine(owner)
+        hits = engine.search(question.text, recent=question.recent)
+        found = sorted({m for h in hits if (m := mention_of.get(h.passage.passage_id))})
+        needed = sorted(question.evidence)
+        retrieval = {
+            "mode": self.mode,
+            "needed": needed,
+            "found": found,
+            "missing": sorted(set(needed) - set(found)),
+            "complete": set(needed) <= set(found),
+            "graded": question.expect != "abstain",
+            "lines": len(hits),
+        }
+        note = ContextEngine.render_note(hits, owner_name=owner.name, today=ASKED_ON)
+        return note, retrieval
+
+
+def load_encoder(mode: str):
+    """The local Qwen3 embedding model, or None with a reason.
+
+    ``auto`` never downloads: it uses the model only if it is already in the
+    local Hugging Face cache. ``on`` may download it (about 1.2 GB, once).
+    """
+
+    if mode == "off":
+        return None, "meaning search off"
+    if mode == "auto":
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    try:
+        import torch
+
+        from jarvis.memory.retrieval_models import Qwen3EmbeddingEncoder
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        encoder = Qwen3EmbeddingEncoder(device=device)
+        encoder.encode_query("probe")
+    except Exception as exc:
+        if mode == "on":
+            raise
+        return (
+            None,
+            f"meaning model unavailable ({type(exc).__name__}: {str(exc)[:120]})",
+        )
+    return encoder, f"meaning model loaded on {device}"
 
 
 def selected_questions(split: str, include_heldout: bool, only: set[str] | None):
@@ -248,15 +352,19 @@ async def run(
     interval: float,
     retries: int = 2,
     sleep=asyncio.sleep,
+    notes=None,
 ):
+    notes = notes or GoldNotes()
+    prepared = {q.question_id: notes.note(owner, q) for owner, q in items}
     results: list[Result] = []
     for name, backend in backends.items():
         for owner, question in items:
+            note, retrieval = prepared[question.question_id]
             attempt = 0
             while True:
                 try:
                     answer, latency, first_audio, usage = await backend.ask(
-                        owner, question
+                        owner, question, note
                     )
                     error = None
                     break
@@ -284,6 +392,8 @@ async def run(
                     round(first_audio, 1) if first_audio else None,
                     usage,
                     error,
+                    language_matches(question, answer) if answer else None,
+                    retrieval,
                 )
             )
             print(
@@ -302,33 +412,78 @@ def _pct(values, q):
     return round(values[min(len(values) - 1, round(q * (len(values) - 1)))])
 
 
-def report(results: list[Result], probe: list[dict] | None = None) -> str:
+def retrieval_lines(retrievals: list[tuple[str, str, dict]]) -> list[str]:
+    """Markdown for the search alone: (question_id, question, retrieval)."""
+
+    graded = [(qid, q, r) for qid, q, r in retrievals if r and r["graded"]]
+    if not graded:
+        return []
+    complete = sum(r["complete"] for _, _, r in graded)
     lines = [
-        "# Context memory oracle (experiment 1)",
         "",
-        "Gold evidence supplied; retrieval removed. Fictional data. Deterministic scorer.",
+        f"## Retrieval ({graded[0][2]['mode']})",
+        "",
+        (
+            f"All needed lines found for {complete}/{len(graded)} answerable questions "
+            "(questions that expect 'I don't know' are not graded here)."
+        ),
+        "",
+    ]
+    for qid, question, r in graded:
+        if not r["complete"]:
+            lines.append(
+                f"- **{qid}** missing {', '.join(r['missing'])} "
+                f"(found {len(r['found'])} of {len(r['needed'])}). Q: {question}"
+            )
+    return lines
+
+
+def report(
+    results: list[Result],
+    probe: list[dict] | None = None,
+    *,
+    label: str = "gold evidence supplied; retrieval removed",
+) -> str:
+    lines = [
+        "# Context memory oracle",
+        "",
+        f"Evidence: {label}. Fictional data. Deterministic scorer.",
         "",
     ]
     models = sorted({r.model for r in results})
     lines += [
-        "| Model | Passed | Rate | Errors | Latency p50 ms | p95 ms | First audio p50 ms |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        (
+            "| Model | Passed | Rate | Errors | Language kept | Latency p50 ms | p95 ms "
+            "| First audio p50 ms |"
+        ),
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for model in models:
         rows = [r for r in results if r.model == model]
         ok = sum(r.passed for r in rows)
         errors = sum(1 for r in rows if r.error)
+        answered = [r for r in rows if r.language_ok is not None]
+        kept = sum(bool(r.language_ok) for r in answered)
         lines.append(
             f"| {model} | {ok}/{len(rows)} | {ok / len(rows):.0%} | {errors} | "
+            f"{kept}/{len(answered)} | "
             f"{_pct([r.latency_ms for r in rows], 0.5)} | {_pct([r.latency_ms for r in rows], 0.95)} | "
             f"{_pct([r.first_audio_ms for r in rows], 0.5)} |"
         )
-    for key, label in (("category", "Category"), ("language", "Language")):
+    first_model = models[0] if models else None
+    lines += retrieval_lines(
+        [
+            (r.question_id, r.question, r.retrieval)
+            for r in results
+            if r.model == first_model and r.retrieval
+        ]
+    )
+    for key, heading in (("category", "Category"), ("language", "Language")):
         lines += [
             "",
-            f"## By {label.lower()}",
+            f"## By {heading.lower()}",
             "",
-            f"| {label} | " + " | ".join(models) + " |",
+            f"| {heading} | " + " | ".join(models) + " |",
             "| --- | " + " | ".join("---" for _ in models) + " |",
         ]
         for value in sorted({getattr(r, key) for r in results}):
@@ -344,9 +499,22 @@ def report(results: list[Result], probe: list[dict] | None = None) -> str:
     lines += ["", "## Failures", ""]
     for r in results:
         if not r.passed:
+            searched = ""
+            if r.retrieval and r.retrieval["graded"]:
+                searched = (
+                    " Search found every needed line."
+                    if r.retrieval["complete"]
+                    else f" Search missed {', '.join(r.retrieval['missing'])}."
+                )
             lines.append(
                 f"- **{r.model} {r.question_id}** ({r.category}, {r.language}) "
-                f"{'; '.join(r.reasons)}. Q: {r.question} A: {r.answer[:200]!r}"
+                f"{'; '.join(r.reasons)}.{searched} Q: {r.question} A: {r.answer[:200]!r}"
+            )
+    lines += ["", "## Language not kept", ""]
+    for r in results:
+        if r.language_ok is False:
+            lines.append(
+                f"- {r.model} {r.question_id} (asked in {r.language}): {r.answer[:90]!r}"
             )
     if probe:
         lines += [
@@ -376,7 +544,24 @@ def main(argv=None) -> int:
     parser.add_argument("--questions", default="")
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--billing-probe", action="store_true")
+    parser.add_argument("--evidence", default="gold", choices=("gold", "retrieved"))
+    parser.add_argument("--dense", default="auto", choices=("auto", "on", "off"))
+    parser.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="measure the search alone; no provider call",
+    )
     args = parser.parse_args(argv)
+    print(f"Source: {Path(__file__).resolve()}", flush=True)
+    only = {q.strip().upper() for q in args.questions.split(",") if q.strip()} or None
+    items = list(selected_questions(args.split, args.include_heldout, only))
+    notes = GoldNotes()
+    if args.evidence == "retrieved" or args.retrieval_only:
+        encoder, why = load_encoder(args.dense)
+        print(f"Context engine: {why}", flush=True)
+        notes = RetrievedNotes(encoder)
+    if args.retrieval_only:
+        return _retrieval_only(notes, items, args.out)
 
     from google import genai
 
@@ -393,14 +578,12 @@ def main(argv=None) -> int:
             if "live" in model
             else TextBackend(client, model)
         )
-    only = {q.strip().upper() for q in args.questions.split(",") if q.strip()} or None
-    items = list(selected_questions(args.split, args.include_heldout, only))
-    print(f"Source: {Path(__file__).resolve()}", flush=True)
     print(
-        f"{len(items)} questions x {len(backends)} models, {args.interval}s apart",
+        f"{len(items)} questions x {len(backends)} models, {args.interval}s apart; "
+        f"evidence: {notes.label}",
         flush=True,
     )
-    results = asyncio.run(run(backends, items, interval=args.interval))
+    results = asyncio.run(run(backends, items, interval=args.interval, notes=notes))
     probe = None
     if args.billing_probe:
         live = next((b for b in backends.values() if isinstance(b, LiveBackend)), None)
@@ -418,12 +601,40 @@ def main(argv=None) -> int:
     with (args.out / "results.jsonl").open("w", encoding="utf-8") as handle:
         for r in results:
             handle.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
-    (args.out / "report.md").write_text(report(results, probe), encoding="utf-8")
+    (args.out / "report.md").write_text(
+        report(results, probe, label=notes.label), encoding="utf-8"
+    )
     print(f"Report: {args.out / 'report.md'}")
     rates = {
         m: statistics.mean(r.passed for r in results if r.model == m) for m in backends
     }
     print("Pass rates:", json.dumps({k: round(v, 3) for k, v in rates.items()}))
+    return 0
+
+
+def _retrieval_only(notes, items, out: Path) -> int:
+    retrievals = []
+    for owner, question in items:
+        _, retrieval = notes.note(owner, question)
+        retrievals.append((question.question_id, question.text, retrieval))
+        if retrieval["graded"]:
+            state = "FOUND" if retrieval["complete"] else "MISS "
+            print(
+                f"{state} {question.question_id} missing={retrieval['missing']} "
+                f"{question.text}",
+                flush=True,
+            )
+    text = "\n".join(
+        ["# Context engine search (no provider call)", "", f"Evidence: {notes.label}."]
+        + retrieval_lines(retrievals)
+    )
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "retrieval.md").write_text(text + "\n", encoding="utf-8")
+    graded = [r for _, _, r in retrievals if r["graded"]]
+    print(
+        f"Retrieval complete: {sum(r['complete'] for r in graded)}/{len(graded)}; "
+        f"report: {out / 'retrieval.md'}"
+    )
     return 0
 
 

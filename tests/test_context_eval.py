@@ -26,7 +26,7 @@ def test_archive_is_deterministic_and_holds_every_mention_once():
     for owner in OWNERS:
         first = build_archive(owner)
         assert first == build_archive(owner)
-        assert 1000 <= len(first) <= 1600
+        assert 1000 <= len(first) <= 1800
         assert len({t.turn_id for t in first}) == len(first)
         mentioned = [t.mention_id for t in first if t.mention_id]
         assert sorted(mentioned) == sorted(m.mention_id for m in owner.mentions)
@@ -112,8 +112,9 @@ class _Backend:
         self.fail_first = fail_first
         self.calls = 0
 
-    async def ask(self, owner, question):
+    async def ask(self, owner, question, note):
         self.calls += 1
+        self.notes = getattr(self, "notes", []) + [note]
         if self.calls <= self.fail_first:
             raise RuntimeError("429 quota")
         return (
@@ -142,6 +143,7 @@ def test_run_scores_retries_and_reports():
         results, [{"turn": 1, "question_id": "A01", "prompt_token_count": 900}]
     )
     assert "| fake | 1/2 | 50% |" in text and "billing probe" in text and "A17" in text
+    assert "Language kept" in text and "gold evidence" in text
 
 
 def test_run_records_a_backend_that_keeps_failing():
@@ -204,7 +206,7 @@ def test_live_receives_the_memory_note_before_the_question():
     client = _LiveClient()
     backend = oracle.LiveBackend(client, "gemini-3.8-live")
     answer, _latency, first_audio, usage = asyncio.run(
-        backend.ask(owners("dev")[0], _question("A20"))
+        backend.ask(owners("dev")[0], _question("A20"), "NOTE")
     )
     assert answer == "You got it in September."
     assert first_audio is not None and usage["prompt_token_count"] == 812
@@ -239,7 +241,7 @@ def test_text_backend_sends_note_history_and_question():
         aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
     )
     answer, *_ = asyncio.run(
-        oracle.TextBackend(client, "m").ask(owners("dev")[0], _question("A20"))
+        oracle.TextBackend(client, "m").ask(owners("dev")[0], _question("A20"), "NOTE")
     )
     assert answer.startswith("Pixel 10")
     roles = [role for role, _ in seen["contents"]]

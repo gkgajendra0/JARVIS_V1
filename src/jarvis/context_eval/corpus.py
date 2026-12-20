@@ -89,6 +89,128 @@ _SMALL_TALK = {
     ),
 }
 
+# Look-alike lines: each is said once, on a fixed pseudo-random day. They share
+# words with real mentions (vehicles, trips, people, prices) but never change a
+# gold answer, so retrieval must pick the right line, not any matching word.
+_LOOKALIKES = {
+    "A": (
+        "Papa ki Alto ab bahut purani ho gayi hai, unko nayi gaadi chahiye.",
+        "Rohan bol raha tha uski Thar ka mileage bahut kam hai.",
+        "Kunal ne office ke liye naya MacBook liya hai.",
+        "Neha ko Goa bahut pasand hai, har saal jaati hai.",
+        "Office wale Ladakh trip plan kar rahe hain, main unke saath nahi ja raha.",
+        "Jimny ke liye naye seat covers dekh raha tha online.",
+        "Royal Enfield ki chain lubricate karni hai is weekend.",
+        "Ek colleague apna purana iPhone bech raha hai.",
+        "Spiti ke roads ke videos dekh raha tha YouTube pe, kaafi risky lagte hain.",
+        "Kaza mein homestay ke reviews padh raha tha.",
+        "FC Road pe naya veg restaurant khula hai, kabhi try karenge.",
+        "Meera ne logo ke teen drafts bheje hain.",
+        "Client ne homepage ka colour change karne ko bola.",
+        "Neha aur jiju ki anniversary June mein hai.",
+        "Rohan ki behen ki shaadi February mein hai.",
+        "Sinhagad pe weekends pe bahut bheed hoti hai.",
+        "Tata ki nayi electric gaadiyan kaafi achhi lag rahi hain.",
+        "Mere building mein kisi ne nayi Creta li hai.",
+        "Bike service center wale ka call aaya tha, appointment ke liye.",
+        "Flight ke tickets aaj kal bahut mehenge ho gaye hain.",
+        "Goa mein Rohan ka cousin rehta hai.",
+        "Pixel ke ads har jagah dikh rahe hain.",
+        "Budget phones mein Redmi accha hai sun raha hoon.",
+        "Trek ke liye naye shoes lene hain.",
+        "Website ka staging server aaj down tha.",
+    ),
+    "B": (
+        "पड़ोसी की Creta लाल रंग की है।",
+        "अमित बता रहा था दिल्ली में बहुत प्रदूषण है।",
+        "स्कूल की प्रिंसिपल पिछले साल वाराणसी गई थीं।",
+        "रसोई के लिए नया मिक्सर देख रही थी।",
+        "चाय की दुकान पर आज बहुत भीड़ थी।",
+        "ट्रेन का सफ़र मुझे हमेशा अच्छा लगता है।",
+        "Activa के लिए नया हेलमेट लेना है।",
+        "भाभी ने दिवाली पर गुलाबी साड़ी खरीदी।",
+        "बच्चों को आज गणित में भिन्न पढ़ाए।",
+        "अखबार में पढ़ा कि मार्बल की कीमतें बढ़ गई हैं।",
+        "पड़ोस में किसी के बाथरूम का काम चल रहा है, बहुत शोर है।",
+        "मेरी सहेली सुनीता ऋषिकेश में योग सीखने गई है।",
+        "पापा का पुराना स्कूटर अब भी चलता है।",
+        "अमित की बेटी का जन्मदिन अगले महीने है।",
+        "टीवी पर गाड़ियों की सर्विस का एक विज्ञापन देखा।",
+        "जयपुर में नया कॉफ़ी कैफ़े खुला है।",
+        "किचन की चिमनी बहुत अच्छी चल रही है।",
+        "स्कूल की बस का रंग बदल दिया गया है।",
+        "त्योहारों में रेलवे स्टेशन पर बहुत भीड़ रहती है।",
+        "ऑनलाइन टाइल्स के डिज़ाइन देख रही थी, बस ऐसे ही।",
+    ),
+}
+
+# Everyday variety: templates x fillers give ~150 distinct lines per dev owner,
+# each said once, so the index holds many unique, unrelated sentences (a real
+# archive is mostly unique text, not repeated small talk).
+_VARIETY = {
+    "A": (
+        (
+            "Aaj {food} khaya {place} mein.",
+            "{person} ka phone aaya tha, {topic} ke baare mein.",
+            "{day} ko {activity} karne ka mann hai.",
+            "{place} mein aaj {weather} thi.",
+            "{person} ne {item} ki photo bheji.",
+        ),
+        {
+            "food": ("pav bhaji", "misal", "biryani", "dosa", "vada pav", "momos"),
+            "place": (
+                "Koregaon Park",
+                "Baner",
+                "Hinjewadi",
+                "Kothrud",
+                "Aundh",
+                "Wakad",
+            ),
+            "person": ("Sneha", "Vikram", "Pooja", "Rahul", "Mummy", "Karan"),
+            "topic": ("cricket", "office", "shaadi", "movie", "stock market", "IPL"),
+            "day": ("Monday", "Tuesday", "Thursday", "Friday", "Saturday", "Sunday"),
+            "activity": ("cycling", "swimming", "shopping", "cleaning", "reading"),
+            "weather": ("baarish", "dhoop", "thand", "humidity", "dhundh"),
+            "item": ("naye shoes", "painting", "puppy", "garden", "cake", "bookshelf"),
+        },
+    ),
+    "B": (
+        (
+            "आज {place} से {food} मंगवाई।",
+            "{person} का फ़ोन आया था, {topic} के बारे में।",
+            "{day} को {activity} का सोचा है।",
+            "{place} में आज {weather} थी।",
+            "{person} ने {item} की फ़ोटो भेजी।",
+        ),
+        {
+            "food": ("कढ़ी", "खीर", "गट्टे की सब्ज़ी", "मिस्सी रोटी", "दाल", "खिचड़ी"),
+            "place": ("मानसरोवर", "वैशाली नगर", "मालवीय नगर", "राजा पार्क", "सांगानेर"),
+            "person": ("मम्मी", "पापा", "सुनीता", "कविता", "नीलम", "पूजा"),
+            "topic": ("शादी", "बच्चों की पढ़ाई", "बाज़ार", "पूजा", "त्योहार", "मौसम"),
+            "day": ("सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शनिवार", "रविवार"),
+            "activity": ("सिलाई", "बागवानी", "खरीदारी", "सफ़ाई", "पढ़ाई"),
+            "weather": ("धूप", "ठंड", "बारिश", "धुंध", "उमस"),
+            "item": ("नई साड़ी", "बगीचे", "केक", "किताबों", "रंगोली", "मिठाई"),
+        },
+    ),
+}
+_VARIETY_LINES = 150
+
+
+def _variety(owner_id: str, rng: random.Random) -> list[str]:
+    spec = _VARIETY.get(owner_id)
+    if spec is None:
+        return []
+    templates, fillers = spec
+    lines: set[str] = set()
+    for _ in range(_VARIETY_LINES * 20):  # bounded: stops even if combos run out
+        if len(lines) >= _VARIETY_LINES:
+            break
+        template = rng.choice(templates)
+        lines.add(template.format(**{k: rng.choice(v) for k, v in fillers.items()}))
+    return sorted(lines)
+
+
 _REPLIES = {
     "hinglish": (
         "Theek hai, ho gaya.",
@@ -105,13 +227,23 @@ _LANGUAGE = {"A": "hinglish", "B": "hi", "C": "en"}
 
 
 def build_archive(owner: Owner, *, seed: int = 20261220) -> list[Turn]:
-    """About 1,500 turns over 61 days: mentions on their days, small talk around them."""
+    """About 1,300-1,600 turns over 61 days: mentions on their days, small talk,
+    look-alike lines and everyday variety around them."""
 
     rng = random.Random(f"{seed}:{owner.owner_id}")
     language = _LANGUAGE[owner.owner_id]
     by_day: dict[str, list] = {}
     for mention in owner.mentions:
         by_day.setdefault(mention.said_on, []).append(mention)
+    placing = random.Random(f"{seed}:{owner.owner_id}:lookalike")
+    days = (END - START).days + 1
+    lookalikes_by_day: dict[str, list[str]] = {}
+    extra = list(_LOOKALIKES.get(owner.owner_id, ())) + _variety(
+        owner.owner_id, placing
+    )
+    for line in extra:
+        iso = (START + dt.timedelta(days=placing.randrange(days))).isoformat()
+        lookalikes_by_day.setdefault(iso, []).append(line)
     turns: list[Turn] = []
     day = START
     while day <= END:
@@ -120,6 +252,9 @@ def build_archive(owner: Owner, *, seed: int = 20261220) -> list[Turn]:
         for number in range(rng.choice((1, 2, 2, 3))):
             session = f"{owner.owner_id}-{iso}-{number + 1}"
             lines = rng.sample(_SMALL_TALK[language], k=rng.randint(4, 6))
+            if number == 0:
+                for line in lookalikes_by_day.get(iso, ()):
+                    lines.insert(placing.randint(0, len(lines)), line)
             if mentions and number == 0:
                 for mention in mentions:
                     lines.insert(rng.randint(0, len(lines)), mention)

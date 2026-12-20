@@ -4,7 +4,9 @@ No model judges another model here: an answer passes when every required item
 is present (any listed alternative), no forbidden phrase appears, and the
 expected behaviour holds (answer, abstain, or ask which one). Scripts are
 compared after NFKC case folding with commas and Devanagari nuqta-free forms
-normalised, so "60,000" matches "60000" and "कॉफ़ी" matches "कॉफी".
+normalised, so "60,000" matches "60000" and "कॉफ़ी" matches "कॉफी". Spoken
+numbers ("सत्रह", "seventeenth") and ISO dates ("2026-12-17") are rewritten as
+digits and month names first, so a correct date in any of these forms counts.
 """
 
 from __future__ import annotations
@@ -40,6 +42,10 @@ _ABSTAIN = (
     "nahi pata",
     "maloom nahi",
     "jaankari nahi",
+    "jankari nahi",
+    "jankari na",
+    "koi jankari",
+    "koi jaankari",
     "nahi bataya",
     "yaad nahi",
     "नहीं पता",
@@ -70,10 +76,98 @@ _CLARIFY = (
 )
 
 
+_MONTHS = (
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+)
+# Spoken numbers that appear in dates and small counts. Romanised Hindi words
+# that are also common words ("do", "ek", "saath") are deliberately left out.
+_NUMBER_WORDS = {
+    "एक": 1,
+    "दो": 2,
+    "तीन": 3,
+    "चार": 4,
+    "पांच": 5,
+    "पाँच": 5,
+    "छह": 6,
+    "छः": 6,
+    "सात": 7,
+    "आठ": 8,
+    "नौ": 9,
+    "दस": 10,
+    "ग्यारह": 11,
+    "बारह": 12,
+    "तेरह": 13,
+    "चौदह": 14,
+    "पंद्रह": 15,
+    "पन्द्रह": 15,
+    "सोलह": 16,
+    "सत्रह": 17,
+    "अठारह": 18,
+    "उन्नीस": 19,
+    "बीस": 20,
+    "इक्कीस": 21,
+    "बाईस": 22,
+    "तेईस": 23,
+    "चौबीस": 24,
+    "पच्चीस": 25,
+    "छब्बीस": 26,
+    "सत्ताईस": 27,
+    "अट्ठाईस": 28,
+    "उनतीस": 29,
+    "तीस": 30,
+    "इकतीस": 31,
+    "pandrah": 15,
+    "satrah": 17,
+    "barah": 12,
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "four": 4,
+    "fourth": 4,
+    "seven": 7,
+    "seventh": 7,
+    "twelve": 12,
+    "twelfth": 12,
+    "fifteen": 15,
+    "fifteenth": 15,
+    "seventeen": 17,
+    "seventeenth": 17,
+}
+_WORD = r"[\w\u0900-\u097f]"
+_NUMBER_RE = re.compile(
+    rf"(?<!{_WORD})("
+    + "|".join(sorted(map(re.escape, _NUMBER_WORDS), key=len, reverse=True))
+    + rf")(?!{_WORD})"
+)
+_ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+_ORDINAL = re.compile(r"(?<=\d)(st|nd|rd|th)\b")
+
+
+def _iso_to_words(match: re.Match) -> str:
+    year, month, day = (int(part) for part in match.groups())
+    if not 1 <= month <= 12:
+        return match.group(0)
+    return f"{day} {_MONTHS[month - 1]} {year}"
+
+
 def normalise(text: str) -> str:
     value = unicodedata.normalize("NFKC", str(text or "")).casefold()
     value = value.replace("\u093c", "")  # nuqta: कॉफ़ी == कॉफी
     value = value.replace(",", "").replace("’", "'")
+    value = _ISO_DATE.sub(_iso_to_words, value)
+    value = _ORDINAL.sub("", value)  # "15th" == "15"
+    value = _NUMBER_RE.sub(lambda m: str(_NUMBER_WORDS[m.group(1)]), value)
     return " ".join(value.split())
 
 
@@ -94,6 +188,10 @@ def _has(text: str, phrase: str) -> bool:
         return re.search(rf"\b{re.escape(phrase)}", text) is not None and (
             len(phrase) > 2 or re.search(rf"\b{re.escape(phrase)}\b", text) is not None
         )
+    if not phrase.isascii() and " " not in phrase and len(phrase) <= 3:
+        # Short Devanagari words are whole words: "कल" is not inside "निकले".
+        pattern = rf"(?<!{_WORD}){re.escape(phrase)}(?!{_WORD})"
+        return re.search(pattern, text) is not None
     return phrase in text
 
 
@@ -146,3 +244,55 @@ def score(question: Question, answer: str) -> Verdict:
         verdict.passed = False
         verdict.reasons.append("forbidden: " + ", ".join(forbidden))
     return verdict
+
+
+_HINGLISH_MARKERS = frozenset(
+    [
+        "hai",
+        "hain",
+        "tha",
+        "thi",
+        "the",
+        "aap",
+        "aapne",
+        "aapka",
+        "aapki",
+        "aapke",
+        "nahi",
+        "mein",
+        "ko",
+        "ka",
+        "ki",
+        "ke",
+        "kya",
+        "hoon",
+        "raha",
+        "rahe",
+        "gaya",
+        "gayi",
+        "liya",
+        "li",
+        "ho",
+    ]
+)
+
+
+def language_of(answer: str) -> str:
+    """Rough script/language of a reply: hi (Devanagari), hinglish or en."""
+
+    text = normalise(answer)
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return "en"
+    devanagari = sum(1 for c in letters if "\u0900" <= c <= "\u097f")
+    if devanagari / len(letters) > 0.5:
+        return "hi"
+    words = re.findall(r"[a-z]+", text)
+    markers = sum(1 for word in words if word in _HINGLISH_MARKERS)
+    return "hinglish" if markers >= 2 else "en"
+
+
+def language_matches(question: Question, answer: str) -> bool:
+    """Reported, not scored: did the reply keep the question's language?"""
+
+    return language_of(answer) == question.language
