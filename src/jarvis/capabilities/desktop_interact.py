@@ -125,6 +125,7 @@ BLOCKED_CONTROL_TERMS = (
 CONSEQUENCES = frozenset(CONSEQUENTIAL_CONTROL_TERMS.values())
 
 _MODIFIERS = {"CTRL", "SHIFT", "ALT"}
+_MOUSE_MODES = frozenset({"click", "right_click", "hover"})
 _NAVIGATION_KEYS = {
     "UP",
     "DOWN",
@@ -157,6 +158,21 @@ _CTRL_KEYS = {
     "RIGHT",
     "S",  # save: consequential, confirmed first
     "P",  # print: consequential, confirmed first
+    "F",  # find / search box: owner run 20 Dec (WhatsApp search refused)
+    "K",  # quick search in chat and browser apps
+    "L",  # address or search bar
+}
+# Spellings models use for the same keys.
+_KEY_ALIASES = {
+    "CONTROL": "CTRL",
+    "ESC": "ESCAPE",
+    "DEL": "DELETE",
+    "PGUP": "PAGEUP",
+    "PGDN": "PAGEDOWN",
+    "ARROWUP": "UP",
+    "ARROWDOWN": "DOWN",
+    "ARROWLEFT": "LEFT",
+    "ARROWRIGHT": "RIGHT",
 }
 # Keys whose effect is consequential in general: Enter may submit or send.
 _KEY_CONSEQUENCES = {
@@ -204,7 +220,10 @@ def normalize_keys(value: object) -> tuple[str, ...]:
     raw = str(value or "").strip()
     if not raw or len(raw) > 40:
         raise ValueError("keys must be one short chord such as CTRL+A")
-    parts = tuple(part.strip().upper() for part in raw.split("+"))
+    parts = tuple(
+        _KEY_ALIASES.get(key, key)
+        for key in (part.strip().upper().replace(" ", "") for part in raw.split("+"))
+    )
     if not all(parts) or len(parts) > 3 or len(set(parts)) != len(parts):
         raise ValueError("keys must be one chord such as CTRL+A")
     *modifiers, key = parts
@@ -222,7 +241,10 @@ def normalize_keys(value: object) -> tuple[str, ...]:
         or (not modifiers and _SINGLE_CHARACTER.match(key) is not None)
     ):
         return parts
-    raise ValueError(f"{raw} is not an allowed editing or navigation key")
+    raise ValueError(
+        f"{raw} is not an allowed editing or navigation key; to enter words use "
+        "action=type with text"
+    )
 
 
 def _named(term: str, label: str) -> bool:
@@ -426,6 +448,13 @@ class DesktopInteractExecutor:
                     f"{target_name!r} is outside interactive desktop control"
                 )
             step["target_name"] = target_name
+            mouse = str(params.get("mouse") or "click")
+            if mouse not in _MOUSE_MODES:
+                raise ValueError("mouse must be click, right_click or hover")
+            if mouse != "click":
+                # A context menu or hover reveals options; it does not act.
+                step["mouse"] = mouse
+                consequence = ""
             step["point"] = list(_point(params.get("point")))
             step["look_id"] = str(params.get("look_id") or "")[:64]
             if not re.fullmatch(r"[a-f0-9]{8,64}", step["look_id"]):
@@ -966,7 +995,12 @@ class DesktopInteractExecutor:
         )
         # One picture answers one click: the screen changes after it.
         self._looks.pop(binding["window_ref"], None)
-        acted = engine.click_point(fx, fy, request_id=request_id)
+        mouse = step.get("mouse", "click")
+        acted = (
+            engine.click_point(fx, fy, request_id=request_id)
+            if mouse == "click"
+            else engine.click_point(fx, fy, request_id=request_id, mouse=mouse)
+        )
         check: dict[str, Any] = {}
         try:
             # The check: a fresh picture (and its text) after the click, so the

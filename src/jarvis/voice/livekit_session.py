@@ -310,6 +310,13 @@ class LiveKitConversationBridge:
         # >0 while Jarvis itself requests a system utterance (speech_created is
         # emitted synchronously inside generate_reply).
         self._system_replies = 0
+        # Owner run 20 Dec: a stale tool result sent SILENT while Gemini was
+        # still holding the owner's newer utterance left that utterance
+        # unanswered. Any generation or tool execution after the silencing
+        # counts as an answer; otherwise one explicit reply is requested.
+        self.unanswered_reply_after = 2.5
+        self._reply_activity = 0
+        self._unanswered_task: asyncio.Task | None = None
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("conversation_item_added", self._on_conversation_item_added)
         session.on("speech_created", self._on_speech_created)
@@ -320,6 +327,7 @@ class LiveKitConversationBridge:
         _note_instructions_sent(session)
 
     def _on_speech_created(self, event) -> None:
+        self._reply_activity += 1
         # ``say`` (scripted/system audio) never acquires request authority, and
         # nothing created while the transport is being replaced is bound.
         if self._transport_paused or getattr(event, "source", None) != "generate_reply":
@@ -470,6 +478,7 @@ class LiveKitConversationBridge:
         return not any(getattr(output, "id", None) in ids for output in outputs)
 
     def _on_function_tools_executed(self, event) -> None:
+        self._reply_activity += 1
         if self._transport_paused:
             return
         calls = tuple(getattr(event, "function_calls", ()) or ())
@@ -500,9 +509,51 @@ class LiveKitConversationBridge:
             LOGGER.info(
                 "Stale tool results will be sent SILENT | calls=%s", len(outputs)
             )
+            self._watch_unanswered_turn()
             return True
 
         self.conversation.note_tool_results(origins, silence=silence)
+
+    def _latest_user_turn_id(self) -> str | None:
+        turns = self.conversation.turns
+        if not turns or turns[-1].role is not ConversationRole.USER:
+            return None
+        return turns[-1].turn_id
+
+    def _watch_unanswered_turn(self) -> None:
+        """Ask for one reply if the owner's newest turn gets none at all."""
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._unanswered_task is not None and not self._unanswered_task.done():
+            self._unanswered_task.cancel()
+        self._unanswered_task = loop.create_task(
+            self._answer_if_unanswered(self._reply_activity),
+            name="jarvis-unanswered-turn",
+        )
+
+    async def _answer_if_unanswered(self, baseline: int) -> None:
+        from jarvis.conversation import ConversationStatus
+
+        await asyncio.sleep(self.unanswered_reply_after)
+        turn_id = self._latest_user_turn_id()
+        if (
+            turn_id is None
+            or self._transport_paused
+            or self._reply_activity != baseline
+            or self.conversation.status is not ConversationStatus.ACTIVE
+            or self.conversation.contested
+        ):
+            return
+        LOGGER.info(
+            "Owner turn unanswered after stale results were silenced; requesting a reply"
+        )
+        try:
+            self.livekit_session.generate_reply()
+        except Exception:
+            LOGGER.exception("Could not request a reply for the unanswered turn")
 
     def project_accepted_context(self):
         from livekit.agents import ChatContext
@@ -774,6 +825,8 @@ class LiveKitConversationBridge:
         self.conversation.fail()
 
     def _on_close(self, event: CloseEvent) -> None:
+        if self._unanswered_task is not None:
+            self._unanswered_task.cancel()
         if event.error is not None or event.reason is CloseReason.ERROR:
             self.conversation.fail()
         else:

@@ -120,6 +120,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         confirmed: bool = False,
         point: str = "",
         label: str = "",
+        mouse: Literal["click", "right_click", "hover"] = "click",
     ) -> dict[str, object] | ToolResult:
         """Do one step inside an application window; decide the next from the result.
 
@@ -133,7 +134,8 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         list_windows (what is open), look (a picture of the window, only when
         observe/find do not show what is needed), click_point (click a spot in
         the latest picture: point "y,x" in 0-1000 of the picture and label =
-        what you are clicking).
+        what you are clicking; mouse=right_click opens its context menu,
+        mouse=hover only moves the pointer there to reveal hover buttons).
         step_number: 1, 2, 3... in order within one user request.
         app: only when the user names the application, else empty.
         element: a ref such as "r12" returned by observe or find in this app.
@@ -169,6 +171,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             confirmed=bool(confirmed),
             point=str(point),
             label=str(label),
+            mouse=str(mouse),
         )
         if result.get("image"):
             from jarvis.voice.desktop_vision import show_picture

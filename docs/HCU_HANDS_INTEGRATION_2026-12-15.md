@@ -340,3 +340,22 @@ Changes (all generic):
 - **No silent dead end.** While the conversation is contested (the existing safety rule stays): a confirmation whose result was swallowed is asked aloud by JARVIS; the owner's answer is carried out (or declined) by JARVIS itself through Authority with the spoken confirmation; any other utterance gets one spoken apology and the session restarts so the owner can repeat it without the wake word.
 - **Diagnostics.** When no Chromium renderer is found, the window class names in the app's window tree are logged once per process.
 - **Stage 1:** P1 handles the point-again step; new T1 proves Windows OCR reads the Notepad window on the owner's PC.
+
+## 19. Owner run on e30f6256 (20 Dec) and pre-merge fixes
+
+Stage 1 17/17 (I1: 26 of 38 installer-based apps resolve to their program).
+Voice: WhatsApp search/open/type/send worked; Chrome profile clicks were
+allowed (identity fix) but rough edges remained. Fixed before merge:
+
+| Seen | Cause | Fix |
+|---|---|---|
+| No reply to "select first profile with DP" | an older result was sent SILENT while Gemini held the newer turn | `LiveKitConversationBridge`: if the owner's newest turn gets no generation or tool call within 2.5 s of such silencing (and the conversation is not contested), one explicit `generate_reply()` is requested |
+| "galat profile… close Chrome" timed out in the planner | one action, two sentences (count rule) | `_remark_then_command`: exactly one sentence names the proposed action and target; others are not commands and contain no negation; only that action runs and the rest is reported back |
+| "क्लोज Chrome" never parsed | grammar did not read Devanagari loanword verbs | guarded second reading with command words respelled; a particle ("kar do", "आप") is never taken as an app |
+| WhatsApp search took 22 steps and was reported as impossible | `CTRL+F` refused; model tried keys instead of `type` | `CTRL+F/K/L` allowed; key spellings (Control, Esc, Del, ArrowDown) accepted; invalid-key reply says to use `type`; habits updated |
+| Wrong Chrome profile for "first profile" | controls had no position | each control carries `at` (centre x,y); "first/second/last" = reading order |
+| Thumbs-up became a sent message | no right-click/hover; send question did not say what goes out | `click_point mouse=right_click/hover` (no consequence by itself); the Enter question now quotes the typed text |
+
+Defaults unchanged: the HCU engine is used only with
+`JARVIS_HANDS_DESKTOP_ENGINE=hcu`, and spoken owner verification only with
+`JARVIS_OWNER_VERIFICATION=spoken`; Windows Hello remains the default.

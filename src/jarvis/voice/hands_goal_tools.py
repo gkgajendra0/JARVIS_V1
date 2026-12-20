@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from livekit.agents import RunContext, function_tool
 from livekit.agents.llm import StopResponse, ToolError
 
+from jarvis.authority.spoken_confirmation import mentions_negation
 from jarvis.capabilities.browser_chrome_tab import is_chrome_tab_goal
 from jarvis.capabilities.models import (
     CapabilityOutcomeUnknown,
@@ -437,6 +438,35 @@ def _decode_fast_parameters(value: str) -> dict[str, object]:
     if not isinstance(decoded, dict):
         raise TypeError("Hands fast-path parameters must be a JSON object")
     return decoded
+
+
+# Open/close verbs in both scripts, for the remark-plus-command case only: the
+# deterministic grammar does not read Devanagari loanwords ("क्लोज Chrome").
+_APP_VERBS = {
+    "close_app": frozenset({"close", "band", "quit", "exit", "क्लोज", "बंद"}),
+    "open_app": frozenset({"open", "kholo", "khol", "launch", "ओपन", "खोलो", "खोल"}),
+}
+
+
+def _clause_words(text: str) -> list[str]:
+    return [w.strip(".,!?;:\"'()[]।॥…-") for w in str(text or "").casefold().split()]
+
+
+def _app_verb_words(text: str) -> bool:
+    words = set(_clause_words(text))
+    return any(words & verbs for verbs in _APP_VERBS.values())
+
+
+def _names_this_action(proposal, clause: str) -> bool:
+    if corroborate(proposal.operation, proposal.parameters, clause):
+        return True
+    verbs = _APP_VERBS.get(proposal.operation)
+    target = proposal.parameters.get("app")
+    if not verbs or not isinstance(target, str) or not target.strip():
+        return False
+    words = _clause_words(clause)
+    wanted = _clause_words(target)
+    return bool(set(words) & verbs) and all(w in words for w in wanted)
 
 
 class HandsGoalAgentTools:
@@ -873,6 +903,23 @@ class HandsGoalAgentTools:
                     reference=reference,
                     actions_json=actions_json,
                 )
+            if handoff is None and clauses_text is None:
+                handoff = await self._remark_then_command(
+                    admission=admission,
+                    parsed=parsed,
+                    orchestrator=orchestrator,
+                    turn=turn,
+                    generation=generation,
+                    recent_user_turns=recent_user_turns,
+                    is_current=is_current,
+                    ledger=ledger,
+                    governed_ledger=governed_ledger,
+                    operation_hint=operation_hint,
+                    parameters_json=parameters_json,
+                    evidence=evidence,
+                    reference=reference,
+                    actions_json=actions_json,
+                )
             if handoff is not None:
                 return handoff
             LOGGER.info(
@@ -1158,6 +1205,60 @@ class HandsGoalAgentTools:
                 "observe the app, then act on its refs (search box first to find "
                 "a chat, file or item; scroll if there is no search). Do not "
                 "call use_computer again for this request."
+            ),
+        }
+
+    async def _remark_then_command(
+        self, *, admission, parsed, turn, **kwargs: object
+    ) -> dict[str, object] | None:
+        """ "Wrong profile was selected. Close Chrome.": a remark plus one command.
+
+        Owner run 20 Dec: the one proposed action matched only the last
+        sentence, so the count rule sent it to the (timing-out) planner. Here
+        exactly one sentence must corroborate the single proposal on its own,
+        no other sentence may parse as a command, and none may contain a
+        negation ("no", "wait", "mat", "ruko", "नहीं"). Only that one action
+        runs; the rest is reported back, never guessed at.
+        """
+
+        if len(parsed) != 1 or not admission.category.startswith("count_mismatch"):
+            return None
+        clauses = admission.clauses
+        if len(clauses) < 2 or any(mentions_negation(c) for c in clauses):
+            return None
+        proposal = parsed[0]
+        matching = [c for c in clauses if _names_this_action(proposal, c)]
+        if len(matching) != 1:
+            return None
+        others = [c for c in clauses if c != matching[0]]
+        if any(
+            parse_canonical_command(c) is not None or _app_verb_words(c) for c in others
+        ):
+            return None
+        result = await self._execute_live_proposals(
+            turn=turn, clauses_text=matching[0], **kwargs
+        )
+        if result is None:
+            return None
+        LOGGER.info(
+            "Hands remark with one command | other_sentences=%s | ok=%s",
+            len(others),
+            result.get("ok"),
+        )
+        if result.get("ok") is not True:
+            return result
+        return {
+            **result,
+            "completion_mode": "remark_then_command",
+            "request_complete": False,
+            "not_acted_on": others,
+            "guidance": (
+                "Done: "
+                + matching[0]
+                + ". Nothing was done for: "
+                + " | ".join(others)
+                + ". If that was a request, carry it out with operate_app or "
+                "ask; if it was only a remark, acknowledge it briefly."
             ),
         }
 

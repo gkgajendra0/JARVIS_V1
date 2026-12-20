@@ -78,7 +78,20 @@ def _element(raw: Any) -> EngineElement:
         actions=tuple(str(item) for item in (actions or ())),
         parent=str(raw.get("parent") or ""),
         depth=int(raw.get("depth") or 0),
+        bounds=_bounds(raw.get("bounds") if isinstance(raw, dict) else None),
     )
+
+
+def _bounds(raw: Any) -> tuple[int, int, int, int] | None:
+    if not isinstance(raw, list | tuple) or len(raw) != 4:
+        return None
+    try:
+        x, y, w, h = (round(float(v)) for v in raw)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return (x, y, w, h)
 
 
 def _evidence(record: Any) -> dict[str, Any]:
@@ -428,12 +441,17 @@ class HcuDesktopEngine:
             raise DesktopEngineError("capture_failed", "the zoom result had no image")
         return out
 
-    def click_point(self, x: float, y: float, *, request_id: str) -> EngineActResult:
-        record = self._call(
-            "GUI",
-            {"actions": [{"type": "click", "x": float(x), "y": float(y)}]},
-            request_id=request_id,
-        )
+    def click_point(
+        self, x: float, y: float, *, request_id: str, mouse: str = "click"
+    ) -> EngineActResult:
+        action: dict[str, Any] = {"type": "click", "x": float(x), "y": float(y)}
+        if mouse == "right_click":
+            action["button"] = "right"
+        elif mouse == "hover":
+            action = {"type": "move", "x": float(x), "y": float(y)}
+        elif mouse != "click":
+            raise ValueError(f"unknown pointer action {mouse!r}")
+        record = self._call("GUI", {"actions": [action]}, request_id=request_id)
         return EngineActResult(
             input_emitted=bool(record.get("input_emitted")),
             evidence=_evidence(record),

@@ -1313,3 +1313,126 @@ async def test_an_app_named_with_a_generic_word_still_opens(world):
     )
     assert result.get("status") != "use_operate_app", result
     assert result.get("ok") is True, result
+
+
+@pytest.mark.asyncio
+async def test_a_remark_before_one_command_still_runs_the_command(world):
+    # Owner run 20 Dec: "Wrong profile was selected. Close Chrome." went to
+    # the planner (count rule) and timed out.
+    await _goal_raw(
+        world, "Open Calculator.", hint="open_app", parameters='{"app": "Calculator"}'
+    )
+    result = await _goal_raw(
+        world,
+        "That was the wrong window. Close Calculator.",
+        hint="close_app",
+        parameters='{"app": "Calculator"}',
+    )
+    assert result.get("ok") is True, result
+    assert result["completion_mode"] == "remark_then_command"
+    assert result["not_acted_on"] == ["that was the wrong window"]
+    assert world.planner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_negation_next_to_the_command_never_runs_it(world):
+    await _goal_raw(
+        world, "Open Calculator.", hint="open_app", parameters='{"app": "Calculator"}'
+    )
+    result = await _goal_raw(
+        world,
+        "Wait, not yet. Close Calculator.",
+        hint="close_app",
+        parameters='{"app": "Calculator"}',
+    )
+    assert result.get("completion_mode") != "remark_then_command", result
+    assert result.get("ok") is not True, result
+
+
+@pytest.mark.asyncio
+async def test_hindi_remark_then_hindi_script_close_runs_the_close(world):
+    await _goal_raw(
+        world, "Open Calculator.", hint="open_app", parameters='{"app": "Calculator"}'
+    )
+    result = await _goal_raw(
+        world,
+        "गलत विंडो सेलेक्ट करी है। क्लोज Calculator",
+        hint="close_app",
+        parameters='{"app": "Calculator"}',
+    )
+    assert result.get("ok") is True, result
+    assert result["completion_mode"] == "remark_then_command"
+    assert world.planner.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_two_commands_with_one_proposed_never_drop_the_other(world):
+    await _goal_raw(
+        world, "Open Calculator.", hint="open_app", parameters='{"app": "Calculator"}'
+    )
+    result = await _goal_raw(
+        world,
+        "Notepad खोलो। Close Calculator.",
+        hint="close_app",
+        parameters='{"app": "Calculator"}',
+    )
+    assert result.get("completion_mode") != "remark_then_command", result
+
+
+@pytest.mark.asyncio
+async def test_right_click_and_hover_reveal_options_without_acting(world, tmp_path):
+    # Owner run 20 Dec: "react thumbs up to the latest message" became a typed
+    # and sent message. Reacting needs the message's own menu or hover button.
+    from jarvis.computer.screen_ocr import OcrLine, OcrWord
+
+    world.ocr.lines = [OcrLine("Send", (OcrWord("Send", 100, 100, 40, 20),))]
+    ctx, _ = _seeing(world, "React to the last message in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    right = await world.step(
+        ctx,
+        "click_point",
+        2,
+        app="Fictional Chat",
+        point="500,500",
+        label="Send",
+        mouse="right_click",
+        last_step=False,
+    )
+    # A context menu on a 'Send'-labelled item sends nothing: no yes needed.
+    assert right["status"] == "succeeded", right
+    assert world.daemon.inputs[-1]["button"] == "right"
+    await world.step(ctx, "look", 3, app="Fictional Chat", last_step=False)
+    hovered = await world.step(
+        ctx,
+        "click_point",
+        4,
+        app="Fictional Chat",
+        point="500,500",
+        label="Send",
+        mouse="hover",
+    )
+    assert hovered["status"] == "succeeded", hovered
+    assert world.daemon.inputs[-1]["gui"] == "move"
+
+
+@pytest.mark.asyncio
+async def test_the_send_question_says_what_will_be_sent(spoken):
+    world = spoken
+    ctx = world.utter("Type hello there in Fictional Chat.")
+    world.daemon.active = "w3"
+    await world.step(ctx, "observe", 1, app="Fictional Chat", last_step=False)
+    typed = await world.step(
+        ctx,
+        "type",
+        2,
+        app="Fictional Chat",
+        element="r20",
+        text="hello there",
+        last_step=False,
+    )
+    assert typed["ok"] is True, typed
+    asked = await world.step(ctx, "press_keys", 3, app="Fictional Chat", keys="ENTER")
+    assert asked["status"] == "confirmation_required", asked
+    assert '"hello there"' in asked["confirm"]
+    assert "hello there" in world.tools._desktop.pending_question()

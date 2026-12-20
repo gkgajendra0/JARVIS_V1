@@ -241,6 +241,15 @@ def _spoken_words(text: str) -> list[str]:
     return [w for w in words if w]
 
 
+def mentions_negation(text: str) -> bool:
+    """Any no / don't / wait / ruko / नहीं, at any length."""
+
+    words = _spoken_words(text)
+    return bool(_NEGATION.search(" ".join(words))) or any(
+        w in _NEGATION_WORDS for w in words
+    )
+
+
 def is_spoken_no(text: str) -> bool:
     """A short refusal ("no", "mat bhejo", "नहीं")."""
 

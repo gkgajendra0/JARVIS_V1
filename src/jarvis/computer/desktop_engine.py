@@ -66,6 +66,8 @@ class EngineElement:
     actions: tuple[str, ...] = ()
     parent: str = ""
     depth: int = 0
+    # Screen bounds (x, y, width, height) when the engine reports them.
+    bounds: tuple[int, int, int, int] | None = None
 
     def summary(self, *, value_chars: int = 120) -> dict[str, str]:
         item = {"ref": self.ref, "role": self.role}
@@ -73,6 +75,11 @@ class EngineElement:
             item["name"] = self.name[:160]
         if self.value:
             item["value"] = self.value[:value_chars]
+        if self.bounds is not None:
+            x, y, w, h = self.bounds
+            # Centre point, screen pixels: lets the model tell "first",
+            # "second" or "last" by reading order on screen.
+            item["at"] = f"{x + w // 2},{y + h // 2}"
         return item
 
 
@@ -162,7 +169,7 @@ class DesktopEngine(Protocol):
     def zoom(self, region: tuple[float, float, float, float]) -> EngineZoom: ...
 
     def click_point(
-        self, x: float, y: float, *, request_id: str
+        self, x: float, y: float, *, request_id: str, mouse: str = "click"
     ) -> EngineActResult: ...
 
     def diagnostics(self) -> dict[str, Any]: ...

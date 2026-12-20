@@ -414,12 +414,43 @@ class CanonicalCommand:
     normalized: str = ""
 
 
+# Speech recognition often writes Hindi-English command words in Devanagari
+# ("क्लोज Chrome", "Chrome बंद करो"). Whole command/particle words only are
+# spelled the way the grammar already reads them; every other word, including
+# app names, stays exactly as heard.
+_DEVANAGARI_COMMAND_WORDS = {
+    "क्लोज": "close",
+    "ओपन": "open",
+    "बंद": "band",
+    "खोलो": "kholo",
+    "खोल": "khol",
+    "करो": "karo",
+    "कर": "kar",
+    "दो": "do",
+    "दीजिए": "dijiye",
+    "कीजिए": "kijiye",
+    "प्लीज": "please",
+    "प्लीज़": "please",
+}
+
+
 def _normalise(text: str) -> str:
     value = unicodedata.normalize("NFC", str(text)).casefold()
     value = value.replace("’", "'").replace("‘", "'")
     value = re.sub(r"(\d)\s*%", r"\1 %", value)
     value = re.sub(r"([,;])", r" \1 ", value)
     return " ".join(value.split())
+
+
+def _command_words(normalized: str) -> str:
+    """Grammar-only spelling of Devanagari command words (see the table)."""
+
+    words = []
+    for word in normalized.split():
+        bare = word.rstrip("।.!?")
+        mapped = _DEVANAGARI_COMMAND_WORDS.get(bare)
+        words.append(mapped + word[len(bare) :] if mapped else word)
+    return " ".join(words)
 
 
 def _clauses(text: str) -> list[list[str]]:
@@ -747,6 +778,9 @@ def parse_canonical_command(text: str) -> CanonicalCommand | None:
     command = _parse(text)
     if command is not None:
         return command
+    command = _parse_devanagari_command_words(text)
+    if command is not None:
+        return command
     # An unrecognised utterance that names an impossible percentage (for example
     # "... 250%") is never planned into a clamped or truncated value.
     numeric = _replace_number_words(_normalise(text))
@@ -762,6 +796,31 @@ def parse_canonical_command(text: str) -> CanonicalCommand | None:
                 normalized=numeric,
             )
     return None
+
+
+_PARTICLE_TARGET_WORDS = frozenset(
+    {"kar", "karo", "do", "de", "dijiye", "kijiye", "please", "आप", "तुम", "इसे", "उसे"}
+)
+
+
+def _parse_devanagari_command_words(text: str) -> CanonicalCommand | None:
+    """Second reading with Devanagari command words spelled as the grammar
+    expects; only when the text has one, and never with a particle such as
+    "kar do" or "आप" taken for the application."""
+
+    normalized = _normalise(text)
+    mapped = _command_words(normalized)
+    if mapped == normalized:
+        return None
+    command = _parse(mapped)
+    if command is None or command.kind != "action":
+        return None
+    target = command.parameters.get("app")
+    if isinstance(target, str) and all(
+        word in _PARTICLE_TARGET_WORDS for word in target.split()
+    ):
+        return None
+    return command
 
 
 def _parse(text: str) -> CanonicalCommand | None:

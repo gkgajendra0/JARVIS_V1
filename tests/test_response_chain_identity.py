@@ -440,3 +440,42 @@ async def test_real_stale_causes_still_contest_after_the_change():
     speak(conversation, "Open Notepad")
     assert conversation.contested
     assert authority(conversation, generation(session)) is None
+
+
+def _stale_silent_setup():
+    session, bridge, conversation, _clock = bridge_for()
+    bridge._results_sent_silent_when_unreplied = lambda: True
+    bridge._results_not_yet_sent = lambda outputs: True
+    bridge.unanswered_reply_after = 0.01
+    requested = []
+    session.generate_reply = lambda *a, **k: requested.append(k)
+    speak(conversation, "Open Chrome.")
+    handle = generation(session)
+    speak(conversation, "Select the first profile.")
+    return session, bridge, conversation, handle, requested
+
+
+async def test_owner_turn_left_unanswered_by_silenced_results_gets_a_reply():
+    # Owner run 20 Dec: the 'Open Chrome' result went SILENT while Gemini held
+    # 'Select first profile with DP' and nothing ever answered it.
+    session, _bridge, conversation, handle, requested = _stale_silent_setup()
+    call_tool(session, handle)
+    await asyncio.sleep(0.05)
+    assert requested == [{}]
+    assert not conversation.contested
+
+
+async def test_no_extra_reply_when_the_provider_answers_anyway():
+    session, _bridge, _conversation, handle, requested = _stale_silent_setup()
+    call_tool(session, handle)
+    generation(session)  # Gemini answered the owner after all
+    await asyncio.sleep(0.05)
+    assert requested == []
+
+
+async def test_no_reply_is_requested_while_contested():
+    session, _bridge, conversation, handle, requested = _stale_silent_setup()
+    call_tool(session, handle)
+    conversation._contest("test")
+    await asyncio.sleep(0.05)
+    assert requested == []

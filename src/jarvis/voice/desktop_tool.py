@@ -129,8 +129,17 @@ Be quick: every result has a "next" hint; follow it. Do not re-observe or list
 windows just to double-check; a find match's ref can be clicked directly.
 Habits that work in every app:
 - To find a chat, contact, file, song or setting by name: use the app's search
-  box first (find query="search", click it, type the words), then click the
-  matching result. Long lists only show what is on screen.
+  box first (find query="search" and click it, or press_keys CTRL+F), then
+  action=type the words straight away (a clicked search box has the cursor
+  even when the picture shows no change), then click the matching result.
+  Long lists only show what is on screen. Words are always entered with
+  action=type, never with press_keys.
+- "First", "second", "last" mean reading order on screen: top to bottom, then
+  left to right. Each control's "at" is its centre (x,y); prefer a control
+  whose name matches what the user described, and look when unsure.
+- To react to, reply to or open something already on screen (a message, a
+  post, a file), act on that item (hover it, its menu, or a right-click);
+  never type and send a new message unless the user asked to send one.
 - No search box: scroll the list (scroll with element=<the list>, direction)
   and observe again; stop after 10 scrolls or when nothing changes, and ask.
 - Use action=look (a picture of the window, with text_lines read from it)
@@ -353,6 +362,8 @@ class DesktopSession:
         self._clock = clock
         # The one consequential step the owner was asked to confirm.
         self._pending_confirmation: dict[str, Any] | None = None
+        # Text typed per window, so a send question can say what goes out.
+        self._typed: dict[str, str] = {}
         session_id = getattr(conversation, "session_id", None)
         if session_id:
             _SESSIONS[str(session_id)] = self
@@ -656,6 +667,9 @@ class DesktopSession:
             parameters["look_id"] = self.context.last_look
             parameters["point"] = str(args.get("point") or "")
             parameters["target_name"] = str(args.get("label") or "")[:160]
+            mouse = str(args.get("mouse") or "click")
+            if mouse != "click":
+                parameters["mouse"] = mouse
         if action in {"type", "replace_text"}:
             parameters["newline_safe"] = self.context.newline_safe()
         for name in ("query", "role", "text", "keys", "direction", "text_origin"):
@@ -672,6 +686,12 @@ class DesktopSession:
                 # The yes was given but the request no longer matched it.
                 BROKER.clear(self._conversation.session_id)
             summary = BROKER.pending_summary(self._conversation.session_id) or action
+            typed = self._typed.get(binding.window_ref, "")
+            if action == "press_keys" and typed:
+                # Say WHAT would go out, so a wrong message is caught before it
+                # is sent (owner run 20 Dec: a reaction became a sent message).
+                shown = typed if len(typed) <= 60 else typed[:57] + "..."
+                summary = f'{summary}, which sends: "{shown}"'
             self._pending_confirmation = {
                 "args": _core_args(args),
                 "full_args": {k: v for k, v in args.items() if k != "confirmed"},
@@ -695,6 +715,10 @@ class DesktopSession:
             }
         if confirmed:
             self._pending_confirmation = None
+        if result.ok and action in {"type", "replace_text"}:
+            self._typed[binding.window_ref] = str(args.get("text") or "")
+        elif result.ok and action == "press_keys":
+            self._typed.pop(binding.window_ref, None)
         if (
             action == "observe"
             and not result.ok

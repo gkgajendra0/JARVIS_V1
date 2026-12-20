@@ -349,3 +349,35 @@ def test_real_start_menu_shortcuts_report_their_target_program():
     found = {k: v for k, v in resolved.items() if v}
     assert found, f"no bare-AUMID item reported a target program: {sorted(bare)[:10]}"
     assert all(os.path.isfile(v) for v in found.values())
+
+
+@pytest.mark.parametrize(
+    ("keys", "parts"),
+    [
+        ("CTRL+F", ("CTRL", "F")),
+        ("Control+K", ("CTRL", "K")),
+        ("ctrl + l", ("CTRL", "L")),
+        ("Esc", ("ESCAPE",)),
+        ("ArrowDown", ("DOWN",)),
+    ],
+)
+def test_search_chords_and_common_key_spellings_are_accepted(keys, parts):
+    from jarvis.capabilities.desktop_interact import normalize_keys
+
+    assert normalize_keys(keys) == parts
+
+
+def test_controls_carry_their_screen_centre_for_ordinal_requests():
+    from jarvis.computer.hcu_engine import _element
+
+    first = _element(
+        {"ref": "r1", "role": "button", "name": "A", "bounds": [10, 20, 100, 40]}
+    )
+    assert first.summary()["at"] == "60,40"
+    assert (
+        "at"
+        not in _element(
+            {"ref": "r2", "role": "button", "bounds": [0, 0, 0, 0]}
+        ).summary()
+    )
+    assert "at" not in _element({"ref": "r3", "role": "button"}).summary()

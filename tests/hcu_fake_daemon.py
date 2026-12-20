@@ -446,7 +446,12 @@ class FakeHcuDaemon:
             return {**self.replays[request_id], "replayed": True}
         for action in actions:
             self.inputs.append(
-                {"gui": action["type"], "x": action["x"], "y": action["y"]}
+                {
+                    "gui": action["type"],
+                    "x": action["x"],
+                    "y": action["y"],
+                    **({"button": action["button"]} if "button" in action else {}),
+                }
             )
         window = self.windows.get(self.active)
         if window is not None and not any(
