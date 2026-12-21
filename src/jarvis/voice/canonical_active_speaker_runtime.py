@@ -152,16 +152,16 @@ def _with_recall(tools, conversation, *, personal, project_turns, gap_store=None
     if not recall_enabled() or (personal is None and project_turns is None):
         return tools
 
+    def owner_turns():
+        return [t for t in conversation.turns if t.role is ConversationRole.USER]
+
     def owner_words():
-        turn = next(
-            (
-                t
-                for t in reversed(conversation.turns)
-                if t.role is ConversationRole.USER
-            ),
-            None,
-        )
-        return getattr(turn, "text", None)
+        turns = owner_turns()
+        return turns[-1].text if turns else None
+
+    def previous_words():
+        turns = owner_turns()
+        return turns[-2].text if len(turns) > 1 else None
 
     gap_sink = None
     if gap_store is not None and personal is not None and gaps_enabled():
@@ -178,6 +178,7 @@ def _with_recall(tools, conversation, *, personal, project_turns, gap_store=None
         personal=personal,
         project_turns=project_turns,
         question_getter=owner_words,
+        previous_getter=previous_words,
         gap_sink=gap_sink,
     )
     return [*kept, *recall.tools]

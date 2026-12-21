@@ -22,8 +22,9 @@ class _History:
         self._rows = list(rows)
         self._status = status
 
-    async def search_history(self, query):
+    async def search_history(self, query, **kwargs):
         self.queries.append(query)
+        self.options = kwargs
         return {
             "status": self._status if self._rows else "no_match",
             "history": self._rows,
@@ -108,6 +109,7 @@ async def test_recall_combines_facts_and_saved_conversation(learning):
         )
         note = (await tools.recall_for("when did the jimny arrive"))["memory"]
     assert history.queries == [search_words(question)]
+    assert history.options == {"rerank": question, "previous": None}
     lines = note.splitlines()
     assert lines[1].startswith("Current facts JARVIS has checked")
     assert any("Jimny" in line and "state owned" in line for line in lines)
@@ -127,7 +129,7 @@ async def test_history_only_recall_and_unavailable_history():
     assert found["status"] == "found" and "Bathroom ki tiles" in found["memory"]
 
     class Broken:
-        async def search_history(self, query):
+        async def search_history(self, query, **kwargs):
             raise RuntimeError("PRIVATE-CANARY")
 
     broken = await RecallAgentTools(project_turns=Broken()).recall_for(question)

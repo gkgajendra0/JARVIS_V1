@@ -364,6 +364,31 @@ async def test_search_finds_facts_older_than_the_preload(lab, clock):
 
 
 @pytest.mark.asyncio
+async def test_recall_rerank_finds_the_old_fact_and_keeps_owner_rows(lab, clock):
+    voice = await long_project(lab, clock)
+    wake = FastWake(voice)
+    await wake.preload()
+    wake.speech()
+    wake.transcript("Kathmandu mein kaunsa hotel book kiya tha?")
+    found = await wake.turns.search_history(
+        "kathmandu hotel book",
+        rerank="Kathmandu mein kaunsa hotel book kiya tha?",
+        previous=None,
+    )
+    assert found["status"] in {"complete", "partial"}
+    assert any("Yak and Yeti" in r["text"] for r in found["history"])
+    assert all(r["role"] == "owner" for r in found["history"])
+    assert sum(len(r["text"]) + 40 for r in found["history"]) <= SEARCH_MAX_CHARS
+    # Same budget as any search.
+    assert (await wake.turns.search_history("hotel", rerank="hotel?"))["status"] != (
+        "denied"
+    )
+    assert (await wake.turns.search_history("hotel"))["reason"] == (
+        "search_budget_exhausted"
+    )
+
+
+@pytest.mark.asyncio
 async def test_newer_correction_comes_last_and_is_marked_current(lab, clock):
     voice = await long_project(lab, clock, filler=10)
     wake = Wake(voice)

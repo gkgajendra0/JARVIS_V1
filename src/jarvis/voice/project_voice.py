@@ -140,6 +140,8 @@ PAUSED_NOTICE_INSTRUCTIONS = (
 SEARCHES_PER_UTTERANCE = 2
 SEARCH_HITS = 8
 SEARCH_MAX_CHARS = 2400
+# recall re-ranks this many relevance-ordered matches (jarvis.voice.recall_tool).
+RECALL_CANDIDATES = 60
 # Candidates read across projects when the owner named one; only that project's
 # hits are kept (at most SEARCH_HITS), the rest never reach the model.
 NAMED_SEARCH_CANDIDATES = 64
@@ -2376,8 +2378,15 @@ class VoiceProjectTurns:
             return replace(wider, sources=()), "no_match_in_named_project"
         return replace(wider, sources=sources[:SEARCH_HITS]), "other_projects"
 
-    async def search_history(self, query) -> dict:
-        """Bounded archive search for older project facts (FTS5, authorized)."""
+    async def search_history(self, query, *, rerank=None, previous=None) -> dict:
+        """Bounded archive search for older project facts (FTS5, authorized).
+
+        ``rerank`` (recall only): the owner's question. Up to
+        ``RECALL_CANDIDATES`` matches are read in relevance order through the
+        same authorized snapshot, the context engine keeps the best
+        ``SEARCH_HITS`` owner rows for that question (and ``previous``, the
+        owner's previous turn), and everything after that is unchanged.
+        """
         from jarvis.memory.project_access import conversation_search_terms
         from jarvis.memory.project_routing import owner_search_scope
 
@@ -2422,9 +2431,10 @@ class VoiceProjectTurns:
             result = await owner.access.snapshot(
                 selection,
                 query=str(query),
-                limit=SEARCH_HITS,
+                limit=RECALL_CANDIDATES if rerank else SEARCH_HITS,
                 project_wide=True,
                 exclude_request_id=exclude,
+                relevance=bool(rerank),
             )
             status = result.status
             if status == "no_match" and scope == "all":
@@ -2432,12 +2442,17 @@ class VoiceProjectTurns:
                 wider = await owner.access.snapshot(
                     selection,
                     query=str(query),
-                    limit=SEARCH_HITS,
+                    limit=RECALL_CANDIDATES if rerank else SEARCH_HITS,
                     all_projects=True,
                     exclude_request_id=exclude,
+                    relevance=bool(rerank),
                 )
                 if wider.sources:
                     result, status = wider, "other_projects"
+        if rerank:
+            result = replace(
+                result, sources=_best_sources(result.sources, rerank, previous)
+            )
         rows, given, already, total = [], [], 0, 0
         for source in sorted(
             result.sources, key=lambda s: (s.event.accepted_at, s.sequence)
@@ -2534,6 +2549,37 @@ _FORGET_DESCRIPTION = (
     "those messages are removed with them; use forget_memory only for a saved "
     "fact this reports as kept."
 )
+
+
+def _best_sources(sources, question, previous):
+    """The owner rows that best answer ``question``, best first.
+
+    Context engine ranking (words, stems, everyday synonyms, the owner's
+    previous turn, project and entity hops) over the already authorized
+    candidate rows. Jarvis rows are left out: owner rows decide.
+    """
+    from jarvis.memory.context_engine import ContextEngine, Passage
+
+    by_id = {s.event.event_id: s for s in sources if s.event.role == "user"}
+    if not by_id:
+        return ()
+    passages = [
+        Passage(
+            event_id,
+            source.event.accepted_at.date().isoformat(),
+            "owner",
+            source.event.text,
+            source.project_id or "personal",
+        )
+        for event_id, source in by_id.items()
+    ]
+    engine = ContextEngine(passages, max_hits=SEARCH_HITS)
+    try:
+        recent = (("owner", previous),) if previous else ()
+        hits = engine.search(question, recent=recent)
+    finally:
+        engine.close()
+    return tuple(by_id[hit.passage.passage_id] for hit in hits)
 
 
 class VoiceProjectTools:

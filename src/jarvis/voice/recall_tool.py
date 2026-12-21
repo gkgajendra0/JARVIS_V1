@@ -195,11 +195,19 @@ class RecallAgentTools:
     """The single memory-read tool; writes and forgets keep their own tools."""
 
     def __init__(
-        self, *, personal=None, project_turns=None, question_getter=None, gap_sink=None
+        self,
+        *,
+        personal=None,
+        project_turns=None,
+        question_getter=None,
+        previous_getter=None,
+        gap_sink=None,
     ):
         self._personal = personal
         self._project_turns = project_turns
         self._question_getter = question_getter or (lambda: None)
+        # The owner's previous turn, for follow-ups ("aur uski battery?").
+        self._previous_getter = previous_getter or (lambda: None)
         # async (question, reason) -> None; the encrypted gap list, if kept.
         self._gap_sink = gap_sink
         self._last_note: str | None = None
@@ -239,10 +247,14 @@ class RecallAgentTools:
                 detail = released.get("reason")
                 reasons.append(f"facts_{status}" + (f"_{detail}" if detail else ""))
         if self._project_turns is not None:
-            words = search_words(asked)
+            previous = self._previous_getter()
+            previous = previous if isinstance(previous, str) and previous else None
+            words = search_words(f"{previous} {asked}" if previous else asked)
             if words:
                 try:
-                    found = await self._project_turns.search_history(words)
+                    found = await self._project_turns.search_history(
+                        words, rerank=asked, previous=previous
+                    )
                 except Exception:  # noqa: BLE001
                     found = {"status": "unavailable"}
                 history = list(found.get("history") or ())

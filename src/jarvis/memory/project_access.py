@@ -256,9 +256,15 @@ class ProjectArchiveAccess:
         project_wide=False,
         exclude_request_id=None,
         all_projects=False,
+        relevance=False,
     ):
+        """``relevance=True`` (searches only): order matches by BM25 instead of
+        the default newest-evidence balance, for a caller that re-ranks a
+        larger candidate set itself (jarvis.voice.recall_tool)."""
         if type(project_wide) is not bool or type(all_projects) is not bool:
             raise ValueError("explicit project scope required")
+        if type(relevance) is not bool or (relevance and query is None):
+            raise ValueError("relevance order is only for a search")
         if all_projects and (query is None) == (source_ids is None):
             raise ValueError("all-project scope is only for one search or source read")
         if type(limit) is not int or not 1 <= limit <= 512:
@@ -288,6 +294,7 @@ class ProjectArchiveAccess:
             "project_wide": project_wide,
             "exclude_request_id": exclude_request_id,
             "all_projects": all_projects,
+            "relevance": relevance,
         }
         terms = conversation_search_terms(query) if query is not None else ()
 
@@ -357,6 +364,22 @@ class ProjectArchiveAccess:
             )
             if query is not None and not terms:
                 rows = []
+            elif query is not None and relevance:
+                qualified = ",".join("e." + c for c in columns.split(","))
+                sql = (
+                    "SELECT "
+                    + qualified
+                    + ", 1 AS search_priority, "
+                    + title
+                    + " FROM conversation_event_fts JOIN conversation_event e "
+                    "ON e.rowid=conversation_event_fts.rowid WHERE "
+                    "conversation_event_fts MATCH ? AND "
+                    + filters
+                    + " ORDER BY bm25(conversation_event_fts),e.accepted_at DESC,"
+                    "e.event_id DESC LIMIT ?"
+                )
+                parameters = [conversation_match_expression(terms), *parameters]
+                rows = conn.execute(sql, (*parameters, limit + 1)).fetchall()
             elif query is not None:
                 # BM25 relevance over the derived FTS5 index; the canonical row is
                 # always re-read from conversation_event. Promote one best match

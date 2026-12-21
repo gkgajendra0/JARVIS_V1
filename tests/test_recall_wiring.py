@@ -65,8 +65,9 @@ def test_recall_searches_the_owners_accepted_words(monkeypatch):
     seen = []
 
     class History:
-        async def search_history(self, query):
+        async def search_history(self, query, **kwargs):
             seen.append(query)
+            seen.append(kwargs)
             return {"status": "no_match", "history": []}
 
     import asyncio
@@ -81,6 +82,32 @@ def test_recall_searches_the_owners_accepted_words(monkeypatch):
     result = asyncio.run(recall({"question": "trip budget"}))
     assert result["status"] == "nothing_saved"
     assert seen and "spiti" in seen[0] and "budget" in seen[0]
+    assert seen[1] == {"rerank": "Spiti trip ka budget kitna hai?", "previous": None}
+
+
+def test_recall_follow_up_searches_with_the_previous_owner_turn(monkeypatch):
+    monkeypatch.delenv("JARVIS_MEMORY_RECALL", raising=False)
+    seen = []
+
+    class History:
+        async def search_history(self, query, **kwargs):
+            seen.append((query, kwargs))
+            return {"status": "no_match", "history": []}
+
+    import asyncio
+
+    conversation = _conversation("Pixel 10 ka camera kaisa hai?")
+    conversation.accept_turn(ConversationRole.USER, "Aur uski battery?")
+    (recall,) = active._with_recall(
+        [], conversation, personal=None, project_turns=History()
+    )
+    asyncio.run(recall({"question": "battery"}))
+    query, options = seen[0]
+    assert "pixel" in query and "battery" in query
+    assert options == {
+        "rerank": "Aur uski battery?",
+        "previous": "Pixel 10 ka camera kaisa hai?",
+    }
 
 
 def test_agent_instructions_send_memory_reads_to_recall(monkeypatch):
