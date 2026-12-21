@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import os
+import shutil
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +143,10 @@ def _scalar(connection: Any, sql: str) -> Any:
     return None if row is None else row[0]
 
 
+LOGGER = logging.getLogger(__name__)
+MIGRATION_BACKUPS_KEPT = 3
+
+
 class SqlCipherMemoryDatabaseFactory:
     """Open the canonical memory DB only through the approved SQLCipher runtime."""
 
@@ -188,6 +195,8 @@ class SqlCipherMemoryDatabaseFactory:
             self._key_connection(connection, raw_key)
             self._verify_encrypted_connection(connection)
             self._configure_connection(connection)
+            if database_existed and self._migration_runner.pending(connection):
+                self._backup_before_migration(connection)
             self._migration_runner.apply(connection)
             return connection
         except Exception as exc:
@@ -210,6 +219,54 @@ class SqlCipherMemoryDatabaseFactory:
             raise
         finally:
             del raw_key
+
+    @property
+    def backup_directory(self) -> Path:
+        return self._database_path.parent / "backups"
+
+    def _backup_before_migration(self, connection: Any) -> Path:
+        """Copy the encrypted database file before a schema migration.
+
+        The copy is the same SQLCipher file under the same protected key, so it
+        is restored by putting it back in place while JARVIS is stopped. The WAL
+        is checkpointed first and the write lock is held while copying, so the
+        copy is a consistent snapshot. Only the newest copies are kept.
+        """
+
+        current = self._migration_runner.current_version(connection)
+        latest = self._migration_runner.latest_version
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        directory = self.backup_directory
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        name = self._database_path.name
+        target = directory / f"{name}.v{current}-before-v{latest}.{stamp}"
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            shutil.copy2(self._database_path, target)
+            wal = Path(f"{self._database_path}-wal")
+            if wal.exists() and wal.stat().st_size:
+                shutil.copy2(wal, Path(f"{target}-wal"))
+        finally:
+            connection.execute("ROLLBACK")
+        copies = sorted(
+            (
+                path
+                for path in directory.glob(f"{name}.v*-before-v*")
+                if not path.name.endswith("-wal")
+            ),
+            key=lambda path: path.name.rsplit(".", 1)[-1],
+        )
+        for old in copies[:-MIGRATION_BACKUPS_KEPT]:
+            old.unlink(missing_ok=True)
+            Path(f"{old}-wal").unlink(missing_ok=True)
+        LOGGER.info(
+            "Memory database backed up before migration | from=v%s | to=v%s | file=%s",
+            current,
+            latest,
+            target.name,
+        )
+        return target
 
     @staticmethod
     def _key_connection(connection: Any, raw_key: bytes) -> None:
