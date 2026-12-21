@@ -16,6 +16,7 @@ import pytest
 from jarvis.context_eval.corpus import build_archive, owners
 from jarvis.context_eval.scorer import language_of, normalise, score
 from jarvis.context_eval.stories import ARJUN, RITU
+from jarvis.context_eval.stories import SAMEER as SAMEER_OWNER
 from jarvis.memory.context_engine import (
     ContextEngine,
     EngineSettings,
@@ -296,7 +297,8 @@ def test_retrieval_only_makes_no_provider_call(tmp_path, monkeypatch, capsys):
         == 0
     )
     text = (tmp_path / "retrieval.md").read_text(encoding="utf-8")
-    assert "lexical only" in text and "2/2" in text and "lines 12" in text
+    assert "lexical only" in text and "2/2" in text and "lines 10" in text
+    assert "current owned-item facts at the top" in text
     assert "meaning search off" in capsys.readouterr().out
 
 
@@ -367,13 +369,13 @@ def test_settings_are_validated_and_synonyms_reach_the_meaning_query():
         EngineSettings(dense_weight=0)
     inner = _CountingEncoder()
     passages = [_p("1", "2026-10-24", "Finally Jimny le li!")]
-    ContextEngine(passages, encoder=inner).search("Meri gaadiyan?")
+    ContextEngine(
+        passages, encoder=inner, settings=EngineSettings(dense_synonyms=True)
+    ).search("Meri gaadiyan?")
     assert "vehicle" in inner.queries[-1] and "car" in inner.queries[-1]
     plain = _CountingEncoder()
-    ContextEngine(
-        passages, encoder=plain, settings=EngineSettings(dense_synonyms=False)
-    ).search("Meri gaadiyan?")
-    assert plain.queries[-1] == "Meri gaadiyan?"
+    ContextEngine(passages, encoder=plain).search("Meri gaadiyan?")
+    assert plain.queries[-1] == "Meri gaadiyan?"  # measured default: no synonyms
     assert ContextEngine(passages, max_hits=3).settings.max_hits == 3
 
 
@@ -423,3 +425,51 @@ def test_note_fixes_the_reply_language_from_the_question():
     )
     every = [q for o in owners("dev") for q in o.questions]
     assert all(question_language(q.text) == q.language for q in every)
+
+
+def test_current_facts_open_the_note_and_count_as_found():
+    note = ContextEngine.render_note(
+        [EvidenceHit(_p("1", "2026-11-01", "Old line."), 0.5)],
+        owner_name="Arjun",
+        today="2026-12-20",
+        current_facts=["Tata Tigor (vehicle): SOLD."],
+    )
+    lines = note.splitlines()
+    assert lines[0].startswith("Today is 2026-12-20. Current facts JARVIS has checked")
+    assert lines[1] == "- Tata Tigor (vehicle): SOLD."
+    assert lines[2].startswith("Earlier: things Arjun told JARVIS")
+    question = next(q for q in ARJUN.questions if q.question_id == "A01")
+    with_facts, found = oracle.RetrievedNotes().note(ARJUN, question)
+    assert found["complete"] and "SOLD" in with_facts
+    without, missing = oracle.RetrievedNotes(facts=False).note(ARJUN, question)
+    assert not missing["complete"] and "SOLD" not in without
+
+
+def test_scaled_archive_adds_unique_lines_without_touching_gold_answers():
+    from jarvis.context_eval.corpus import scaled_archive
+
+    base = build_archive(ARJUN)
+    bigger = scaled_archive(ARJUN, 2000)
+    assert bigger[: len(base)] == base and len(bigger) == len(base) + 2000
+    added = [t.text for t in bigger[len(base) :]]
+    assert len(set(added)) == 2000
+    gold_nouns = (
+        "Jimny",
+        "Tigor",
+        "Classic",
+        "Thar",
+        "Spiti",
+        "Goa",
+        "Pixel",
+        "iPhone",
+    )
+    assert not any(noun in text for text in added for noun in gold_nouns)
+    assert scaled_archive(SAMEER_OWNER, 50) == build_archive(SAMEER_OWNER)
+
+
+def test_scale_check_reports_size_time_and_completeness():
+    items = [(ARJUN, q) for q in ARJUN.questions[:3]]
+    lines = oracle.scale_check(None, items, EngineSettings(), 500)
+    text = "\n".join(lines)
+    assert "Scale check: 500 more lines per owner" in text
+    assert "| A | " in text and "Complete at scale:" in text

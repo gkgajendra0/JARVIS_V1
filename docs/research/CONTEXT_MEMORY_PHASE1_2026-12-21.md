@@ -97,6 +97,33 @@ Changes after the runs:
   leaving the language to the model.
 - Query embeddings and line embeddings are cached per text during a sweep.
 
+## Third owner run (3b908033, sweep, Qwen3 on CUDA)
+
+**Live 44/46 = 95.7%**, search complete 40/42. The sweep chose 10 lines,
+meaning weight 0.5, meaning depth 10, no synonyms in the meaning query, hop
+0.5; these are now the defaults. Remaining: A01 and A19 ("which/all of my
+vehicles"): A01 named the sold Tigor as owned.
+
+## Round 4: current facts and a scale check
+
+- **Current facts.** "What do I have now" is a list question; searching old
+  lines answers it badly at any archive size. The note now opens with the
+  checked current facts about owned things, each with its status (owned, SOLD,
+  corrected), as JARVIS's learning system holds them. In this test they are
+  written by hand from the owner's own mentions (`CURRENT_FACTS` in
+  `stories.py`, with source ids); extracting them automatically is the
+  per-session learning phase. `--no-facts` (launcher `-NoFacts`) measures
+  without them. Lexical search with facts: 41/42 complete (B10 still needs
+  meaning).
+- **Scale check** (`--scale N`, launcher default 20,000): each development
+  owner's archive gets N more unique lines, including other people's vehicles,
+  phones and trips (nouns chosen so that no gold answer changes), and the
+  search is timed with nothing cached: index build (and embedding every line
+  when meaning search is on) and, per question, the question's embedding.
+  Lexical, in the cloud workspace: ~20,200 lines per owner, build 0.5-0.7 s,
+  search p50 1.2-2.1 ms, p95 5.6-7.4 ms, complete 40/42 (B10, and B20 whose
+  "वहाँ कब" follow-up met many "... घूमने जा रही है" lines).
+
 ## Production finding (not changed here)
 
 The production FTS5 tables (`conversation_event_fts`,

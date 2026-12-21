@@ -768,3 +768,45 @@ SAMEER = Owner(
 )
 
 OWNERS = (ARJUN, RITU, SAMEER)
+
+
+@dataclass(frozen=True)
+class CurrentFact:
+    """One checked fact as JARVIS's learning system would hold it today.
+
+    Only owned things (with their status: owned, sold, corrected) are listed:
+    "what do I have now" is a list question that searching old lines answers
+    badly. The facts are written from the owner's own mentions (``sources``);
+    extracting them automatically is the per-session learning phase, not this
+    test.
+    """
+
+    text: str
+    sources: tuple[str, ...]
+
+
+CURRENT_FACTS: dict[str, tuple[CurrentFact, ...]] = {
+    "A": (
+        CurrentFact(
+            "Royal Enfield Classic 350 (vehicle): owned; bought in 2021.", ("a01",)
+        ),
+        CurrentFact(
+            "Jimny (vehicle): owned; delivered in September 2026 (first said "
+            "October, corrected on 2026-11-02).",
+            ("a03", "a04"),
+        ),
+        CurrentFact(
+            "Tata Tigor (vehicle): SOLD in the week before 2026-11-18; no longer "
+            "owned. Bought in March 2017.",
+            ("a02", "a05"),
+        ),
+    ),
+    "B": (
+        CurrentFact("Activa (scooter): owned since 2019.", ("b01",)),
+        CurrentFact(
+            "Hyundai Creta (car): owned; bought in August 2026; grey (first said "
+            "white, corrected on 2026-10-29).",
+            ("b02", "b03"),
+        ),
+    ),
+}

@@ -313,3 +313,123 @@ def render_evidence(owner: Owner, question: Question) -> str:
             f"- said on {mention.said_on} (project: {mention.project}): {mention.text}"
         )
     return "\n".join(lines)
+
+
+# Scale check: many more unique lines, including other people's vehicles,
+# phones and trips (so the search meets look-alikes at scale). The nouns are
+# chosen so that no gold answer changes: no owner's own vehicle, trip, phone or
+# named person from the stories appears.
+_SCALE = {
+    "A": (
+        (
+            "{person} ne nayi {vehicle} li, {number} ki padi.",
+            "{person} {place} trip pe ja raha hai {month} mein.",
+            "{person} ka naya {phone} {number} ka aaya.",
+            "{place} mein {food} ke liye {number} rupaye diye.",
+            "{person} se {topic} pe {number} minute baat hui.",
+            "{day} ko {activity} kiya, {number} calories gayi.",
+        ),
+        {
+            "person": (
+                "Sneha",
+                "Vikram",
+                "Pooja",
+                "Rahul",
+                "Karan",
+                "Ishaan",
+                "Tanvi",
+                "Aditya",
+            ),
+            "vehicle": (
+                "Swift",
+                "Nexon",
+                "Verna",
+                "Scorpio",
+                "Baleno",
+                "Honda City",
+                "XUV700",
+            ),
+            "phone": ("Samsung S25", "OnePlus 14", "Redmi Note", "Vivo X200"),
+            "place": (
+                "Manali",
+                "Udaipur",
+                "Kerala",
+                "Ooty",
+                "Coorg",
+                "Lonavala",
+                "Mahabaleshwar",
+            ),
+            "month": ("March", "April", "May", "June", "July"),
+            "food": ("pav bhaji", "biryani", "dosa", "momos", "thali", "pizza"),
+            "topic": ("cricket", "office", "shaadi", "movie", "IPL", "stocks"),
+            "day": ("Monday", "Tuesday", "Thursday", "Friday", "Saturday", "Sunday"),
+            "activity": ("cycling", "swimming", "running", "yoga", "gym"),
+        },
+    ),
+    "B": (
+        (
+            "{person} ने नई {vehicle} ली, {number} की पड़ी।",
+            "{person} {month} में {place} घूमने जा रही है।",
+            "{person} का नया {phone} {number} का आया।",
+            "{place} वाली दुकान से {food} {number} रुपये में लिया।",
+            "{person} से {topic} पर {number} मिनट बात हुई।",
+            "{day} को {activity} की, {number} मिनट लगे।",
+        ),
+        {
+            "person": ("सुनीता", "कविता", "नीलम", "पूजा", "रेखा", "मीनू", "सीमा", "अंजलि"),
+            "vehicle": (
+                "Swift",
+                "Nexon",
+                "Verna",
+                "Scorpio",
+                "Baleno",
+                "Honda City",
+                "XUV700",
+            ),
+            "phone": ("Samsung फ़ोन", "OnePlus फ़ोन", "Redmi फ़ोन", "Vivo फ़ोन"),
+            "place": ("उदयपुर", "केरल", "ऊटी", "मनाली", "पुष्कर", "माउंट आबू", "जोधपुर"),
+            "month": ("अप्रैल", "मई", "जून", "जुलाई", "अगस्त"),
+            "food": ("मिठाई", "सब्ज़ी", "फल", "मसाले", "दाल", "आटा"),
+            "topic": ("शादी", "बच्चों की पढ़ाई", "बाज़ार", "त्योहार", "मौसम"),
+            "day": ("सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शनिवार", "रविवार"),
+            "activity": ("सिलाई", "बागवानी", "योग", "सफ़ाई", "पढ़ाई"),
+        },
+    ),
+}
+
+
+def scaled_archive(owner: Owner, extra: int, seed: int = 20261220) -> list[Turn]:
+    """The owner's archive plus ``extra`` unique owner lines over the same days."""
+
+    turns = build_archive(owner, seed=seed)
+    spec = _SCALE.get(owner.owner_id)
+    if spec is None or extra <= 0:
+        return turns
+    templates, fillers = spec
+    rng = random.Random(f"{seed}:{owner.owner_id}:scale")
+    days = (END - START).days + 1
+    seen = {t.text for t in turns}
+    added: list[Turn] = []
+    attempts = 0
+    while len(added) < extra and attempts < extra * 20:
+        attempts += 1
+        values = {k: rng.choice(v) for k, v in fillers.items()}
+        values["number"] = str(rng.randint(2, 99_999))
+        text = rng.choice(templates).format(**values)
+        if text in seen:
+            continue
+        seen.add(text)
+        said_on = (START + dt.timedelta(days=rng.randrange(days))).isoformat()
+        added.append(
+            Turn(
+                turn_id=f"{owner.owner_id}-scale-{len(added):06d}",
+                owner_id=owner.owner_id,
+                session_id=f"{owner.owner_id}-scale-{said_on}",
+                said_on=said_on,
+                speaker="owner",
+                text=text,
+                project="personal",
+                mention_id=None,
+            )
+        )
+    return turns + added

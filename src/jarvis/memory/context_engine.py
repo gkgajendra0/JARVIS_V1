@@ -55,11 +55,13 @@ class EngineSettings:
     lines of the same project or entity.
     """
 
-    max_hits: int = 12
-    dense_weight: float = 0.7
+    # Chosen by the owner-run settings sweep of 21 Dec 2026 (40/42 searches
+    # complete with Qwen3 on CUDA, 44/46 Live answers).
+    max_hits: int = 10
+    dense_weight: float = 0.5
     dense_depth: int = 10
-    dense_synonyms: bool = True
-    hop_weight: float = 0.8
+    dense_synonyms: bool = False
+    hop_weight: float = 0.5
 
     def __post_init__(self) -> None:
         if self.max_hits < 1 or self.dense_depth < 1:
@@ -517,15 +519,24 @@ class ContextEngine:
         owner_name: str,
         today: str,
         question: str | None = None,
+        current_facts: Sequence[str] = (),
     ) -> str:
-        """The note handed to the voice model: verbatim lines, oldest first,
-        then the reply language decided from the question when one is given."""
+        """The note handed to the voice model: checked current facts first (if
+        any), then verbatim lines, oldest first, then the reply language decided
+        from the question when one is given."""
 
-        header = (
-            f"Today is {today}. Memory: things {owner_name} told JARVIS earlier, "
+        lines = []
+        if current_facts:
+            lines.append(
+                f"Today is {today}. Current facts JARVIS has checked about "
+                f"{owner_name} (status as of today; these override older lines):"
+            )
+            lines += [f"- {fact}" for fact in current_facts]
+        opening = "Earlier" if current_facts else f"Today is {today}. Memory"
+        lines.append(
+            f"{opening}: things {owner_name} told JARVIS earlier, "
             "verbatim, with the date each was said."
         )
-        lines = [header]
         for hit in sorted(
             hits, key=lambda h: (h.passage.said_on, h.passage.passage_id)
         ):

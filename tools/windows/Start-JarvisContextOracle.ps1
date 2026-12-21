@@ -7,7 +7,9 @@
 # download it, about 1.2 GB once; -Dense off skips it). -BillingProbe adds the
 # four-turn Live billing probe. With retrieved evidence a settings sweep runs
 # first (search only, no Gemini call) and the best settings are used; -NoSweep
-# keeps the defaults. Uses the existing GOOGLE_API_KEY.
+# keeps the defaults. -Scale (default 20000) also times the search with that
+# many extra lines per owner (search only); -Scale 0 skips it. -NoFacts leaves
+# the current owned-item facts out of the note. Uses the existing GOOGLE_API_KEY.
 # Exact local commit only: no install, merge, activation or change to
 # E:\Jarvis\App's checkout, profile or memory. Fictional data only; the
 # held-out owner is not asked.
@@ -23,7 +25,9 @@ param(
     [ValidateSet("auto", "on", "off")][string]$Dense = "auto",
     [switch]$RetrievalOnly,
     [switch]$BillingProbe,
-    [switch]$NoSweep
+    [switch]$NoSweep,
+    [ValidateRange(0, 200000)][int]$Scale = 20000,
+    [switch]$NoFacts
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -61,6 +65,8 @@ $src = Join-Path $source "src"
 $argsList = @("--out", $out, "--models", $Models, "--interval", "$Interval", "--evidence", $Evidence, "--dense", $Dense)
 if ($BillingProbe) { $argsList += "--billing-probe" }
 if (($Evidence -eq "retrieved" -or $RetrievalOnly) -and -not $NoSweep) { $argsList += "--sweep" }
+if (($Evidence -eq "retrieved" -or $RetrievalOnly) -and $Scale -gt 0) { $argsList += @("--scale", "$Scale") }
+if ($NoFacts) { $argsList += "--no-facts" }
 if ($RetrievalOnly) { $argsList += "--retrieval-only" }
 if ($Questions) { $argsList += @("--questions", $Questions) }
 $runner = Join-Path $source "tools\windows\context_oracle.py"

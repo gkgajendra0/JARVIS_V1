@@ -34,9 +34,14 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from jarvis.context_eval.corpus import build_archive, owners, render_evidence
+from jarvis.context_eval.corpus import (
+    build_archive,
+    owners,
+    render_evidence,
+    scaled_archive,
+)
 from jarvis.context_eval.scorer import language_matches, score
-from jarvis.context_eval.stories import ASKED_ON, Owner, Question
+from jarvis.context_eval.stories import ASKED_ON, CURRENT_FACTS, Owner, Question
 from jarvis.memory.context_engine import ContextEngine, EngineSettings, Passage
 
 MODELS = {
@@ -280,10 +285,14 @@ class RetrievedNotes:
         *,
         max_hits: int | None = None,
         settings: EngineSettings | None = None,
+        facts: bool = True,
+        archive=None,
     ) -> None:
         self._encoder = encoder
         self._max_hits = max_hits
         self._settings = settings or EngineSettings()
+        self._facts = facts
+        self._archive = archive or build_archive
         self._engines: dict[str, tuple[ContextEngine, dict[str, str | None]]] = {}
 
     @property
@@ -292,14 +301,15 @@ class RetrievedNotes:
 
     @property
     def label(self) -> str:
+        facts = "current owned-item facts at the top" if self._facts else "no facts"
         return (
             f"JARVIS retrieved the evidence itself ({self.mode}; "
-            f"{self._settings.label()})"
+            f"{self._settings.label()}; {facts})"
         )
 
     def _engine(self, owner: Owner):
         if owner.owner_id not in self._engines:
-            turns = build_archive(owner)
+            turns = self._archive(owner)
             passages = [
                 Passage(
                     t.turn_id, t.said_on, t.speaker, t.text, t.project, t.session_id
@@ -318,7 +328,11 @@ class RetrievedNotes:
     def note(self, owner: Owner, question: Question) -> tuple[str, dict | None]:
         engine, mention_of = self._engine(owner)
         hits = engine.search(question.text, recent=question.recent)
-        found = sorted({m for h in hits if (m := mention_of.get(h.passage.passage_id))})
+        facts = CURRENT_FACTS.get(owner.owner_id, ()) if self._facts else ()
+        found = sorted(
+            {m for h in hits if (m := mention_of.get(h.passage.passage_id))}
+            | {source for fact in facts for source in fact.sources}
+        )
         needed = sorted(question.evidence)
         retrieval = {
             "mode": self.mode,
@@ -330,7 +344,11 @@ class RetrievedNotes:
             "lines": len(hits),
         }
         note = ContextEngine.render_note(
-            hits, owner_name=owner.name, today=ASKED_ON, question=question.text
+            hits,
+            owner_name=owner.name,
+            today=ASKED_ON,
+            question=question.text,
+            current_facts=[fact.text for fact in facts],
         )
         return note, retrieval
 
@@ -360,7 +378,7 @@ def sweep_settings(dense: bool) -> list[EngineSettings]:
     return list(dict.fromkeys(grid))
 
 
-def sweep(encoder, items) -> tuple[EngineSettings, list[str]]:
+def sweep(encoder, items, *, facts: bool = True) -> tuple[EngineSettings, list[str]]:
     """Search-only comparison of settings; returns the best and a markdown table.
 
     Best = most answerable questions with every needed line; ties go to the
@@ -369,7 +387,7 @@ def sweep(encoder, items) -> tuple[EngineSettings, list[str]]:
 
     rows = []
     for settings in sweep_settings(encoder is not None):
-        notes = RetrievedNotes(encoder, settings=settings)
+        notes = RetrievedNotes(encoder, settings=settings, facts=facts)
         missed = []
         graded = 0
         for owner, question in items:
@@ -393,6 +411,64 @@ def sweep(encoder, items) -> tuple[EngineSettings, list[str]]:
             f"| {complete}/{graded}{mark} | {settings.label()} | {', '.join(missed)} |"
         )
     return best[0], lines
+
+
+def scale_check(encoder, items, settings: EngineSettings, extra: int) -> list[str]:
+    """Search-only check on archives with ``extra`` more unique lines per owner.
+
+    Times include building the index (and embedding every line, if meaning
+    search is on) and, per question, embedding the question; nothing is cached
+    from the earlier runs.
+    """
+
+    fresh = (
+        CachedEncoder(encoder._encoder)
+        if isinstance(encoder, CachedEncoder)
+        else encoder
+    )
+    notes = RetrievedNotes(
+        fresh, settings=settings, archive=lambda owner: scaled_archive(owner, extra)
+    )
+    lines = [
+        "",
+        f"## Scale check: {extra:,} more lines per owner (search only)",
+        "",
+        "| Owner | Lines indexed | Build s | Search p50 ms | p95 ms | Complete |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    total = complete = 0
+    misses: list[str] = []
+    for owner in sorted({o for o, _ in items}, key=lambda o: o.owner_id):
+        started = time.perf_counter()
+        engine, _ = notes._engine(owner)
+        build = time.perf_counter() - started
+        timings = []
+        done = graded = 0
+        for item_owner, question in items:
+            if item_owner is not owner:
+                continue
+            started = time.perf_counter()
+            _, retrieval = notes.note(owner, question)
+            timings.append((time.perf_counter() - started) * 1000)
+            if retrieval["graded"]:
+                graded += 1
+                done += retrieval["complete"]
+                if not retrieval["complete"]:
+                    misses.append(
+                        f"{question.question_id} (missing {', '.join(retrieval['missing'])})"
+                    )
+        total += graded
+        complete += done
+        lines.append(
+            f"| {owner.owner_id} | {len(engine.passages):,} | {build:.1f} | "
+            f"{_quantile(timings, 0.5):.1f} | {_quantile(timings, 0.95):.1f} | "
+            f"{done}/{graded} |"
+        )
+    lines += [
+        "",
+        f"Complete at scale: {complete}/{total}. Missed: {', '.join(misses) or 'none'}.",
+    ]
+    return lines
 
 
 def load_encoder(mode: str):
@@ -498,6 +574,13 @@ async def run(
             )
             await sleep(interval)
     return results
+
+
+def _quantile(values, q) -> float:
+    values = sorted(values)
+    if not values:
+        return 0.0
+    return values[min(len(values) - 1, round(q * (len(values) - 1)))]
 
 
 def _pct(values, q):
@@ -647,6 +730,17 @@ def main(argv=None) -> int:
         help="try search settings first (no provider call) and use the best",
     )
     parser.add_argument(
+        "--scale",
+        type=int,
+        default=0,
+        help="also time the search with this many extra lines per owner",
+    )
+    parser.add_argument(
+        "--no-facts",
+        action="store_true",
+        help="leave the current owned-item facts out of the note",
+    )
+    parser.add_argument(
         "--retrieval-only",
         action="store_true",
         help="measure the search alone; no provider call",
@@ -662,10 +756,15 @@ def main(argv=None) -> int:
         print(f"Context engine: {why}", flush=True)
         settings = EngineSettings()
         if args.sweep:
-            settings, sweep_lines = sweep(encoder, items)
+            settings, sweep_lines = sweep(encoder, items, facts=not args.no_facts)
             print("\n".join(sweep_lines[:9]), flush=True)
             print(f"Chosen: {settings.label()}", flush=True)
-        notes = RetrievedNotes(encoder, settings=settings)
+        notes = RetrievedNotes(encoder, settings=settings, facts=not args.no_facts)
+        if args.scale > 0:
+            print(f"Scale check: {args.scale:,} more lines per owner...", flush=True)
+            scale_lines = scale_check(encoder, items, settings, args.scale)
+            print("\n".join(scale_lines), flush=True)
+            sweep_lines = sweep_lines + scale_lines
     if args.retrieval_only:
         return _retrieval_only(notes, items, args.out, sweep_lines)
 
