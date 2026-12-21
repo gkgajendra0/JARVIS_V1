@@ -39,14 +39,14 @@ def _event(connection, event_id, text, sequence):
 
 def test_migration_rebuilds_conversation_search_with_whole_hindi_words():
     migrations = discover_memory_migrations()
-    assert migrations[-1].name == "0008_hindi_fts_tokens.sql"
+    assert migrations[7].name == "0008_hindi_fts_tokens.sql"
     connection = sqlite3.connect(":memory:")
     MemoryMigrationRunner(migrations[:7]).apply(connection)
     _event(connection, "e1", HINDI, 1)
     before = _terms(connection, "conversation_event_fts")
     assert "बाथरूम" not in before  # the old tokenizer splits it into fragments
 
-    assert MemoryMigrationRunner().apply(connection) == 8
+    assert MemoryMigrationRunner().apply(connection) == 9
     after = _terms(connection, "conversation_event_fts")
     assert {"बाथरूम", "टाइल्स", "विकल्प"} <= after
     match = (
@@ -82,7 +82,7 @@ def test_migration_rebuilds_fact_search_and_keeps_secure_delete():
 
 
 def test_migration_token_characters_match_the_context_engine():
-    sql = discover_memory_migrations()[-1].sql
+    sql = discover_memory_migrations()[7].sql
     tokenizers = [line for line in sql.splitlines() if "tokenize=" in line]
     assert len(tokenizers) == 2
     for line in tokenizers:
@@ -110,11 +110,11 @@ def test_existing_database_is_backed_up_before_migrating(tmp_path):
 
     upgraded = _factory(path, driver).open()
     try:
-        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 9
     finally:
         upgraded.close()
     backups = sorted((tmp_path / "backups").iterdir())
-    assert [b.name.split(".")[1:3] for b in backups] == [["db", "v7-before-v8"]]
+    assert [b.name.split(".")[1:3] for b in backups] == [["db", "v7-before-v9"]]
     copy = sqlite3.connect(backups[0])
     try:
         assert copy.execute("PRAGMA user_version").fetchone()[0] == 7
@@ -134,8 +134,9 @@ def test_no_backup_for_a_new_or_current_database_and_only_three_are_kept(tmp_pat
 
     for _ in range(4):
         connection = _factory(path, driver).open()
-        connection.execute("PRAGMA user_version = 7")
-        connection.execute("DELETE FROM jarvis_schema_migration WHERE version = 8")
+        connection.execute("PRAGMA user_version = 8")
+        connection.execute("DROP TABLE memory_recall_gap")
+        connection.execute("DELETE FROM jarvis_schema_migration WHERE version = 9")
         connection.execute("COMMIT")
         connection.close()
         _factory(path, driver).open().close()
@@ -163,7 +164,7 @@ def test_real_sqlcipher_backup_opens_with_the_same_key(tmp_path):
     current = SqlCipherMemoryDatabaseFactory(path, key_protector=StubKeyProtector())
     connection = current.open()
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
         match = (
             "SELECT count(*) FROM conversation_event_fts "
             "WHERE conversation_event_fts MATCH '\"बाथरूम\"'"

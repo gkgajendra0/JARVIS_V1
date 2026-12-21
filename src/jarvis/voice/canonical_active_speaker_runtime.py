@@ -39,7 +39,7 @@ from jarvis.voice.personal_context import (
     PersonalContextSession,
 )
 from jarvis.voice.personal_context_audio import PersonalContextAudioOutput
-from jarvis.voice.recall_tool import RecallAgentTools, recall_enabled
+from jarvis.voice.recall_tool import RecallAgentTools, gaps_enabled, recall_enabled
 from jarvis.voice.research_tools import ResearchAgentTools
 from jarvis.voice.runtime import VoiceRuntimeController, VoiceRuntimeState
 from jarvis.voice.runtime_prewarm import (
@@ -131,6 +131,7 @@ class _SessionToolBundle:
             if self._memory_runtime is not None
             else None,
             project_turns=project_turns,
+            gap_store=getattr(self._memory_runtime, "recall_gaps", None),
         )
 
 
@@ -140,7 +141,7 @@ _RECALL_REPLACES = frozenset(
 )
 
 
-def _with_recall(tools, conversation, *, personal, project_turns):
+def _with_recall(tools, conversation, *, personal, project_turns, gap_store=None):
     """Add ``recall`` and drop the model-driven reads it replaces.
 
     On by default; ``JARVIS_MEMORY_RECALL=off`` restores the previous tools.
@@ -162,9 +163,22 @@ def _with_recall(tools, conversation, *, personal, project_turns):
         )
         return getattr(turn, "text", None)
 
+    gap_sink = None
+    if gap_store is not None and personal is not None and gaps_enabled():
+
+        async def session_open():
+            # Only while the owner's memory session (one Windows Hello) holds.
+            return await personal._learning_session_status() == "active"
+
+        async def gap_sink(question, reason):
+            await gap_store.add(question, reason, authorized=session_open)
+
     kept = [t for t in tools if getattr(t, "id", None) not in _RECALL_REPLACES]
     recall = RecallAgentTools(
-        personal=personal, project_turns=project_turns, question_getter=owner_words
+        personal=personal,
+        project_turns=project_turns,
+        question_getter=owner_words,
+        gap_sink=gap_sink,
     )
     return [*kept, *recall.tools]
 

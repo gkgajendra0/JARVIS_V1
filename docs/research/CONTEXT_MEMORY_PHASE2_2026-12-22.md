@@ -59,8 +59,12 @@ itself), so the application answers one model-called tool instead.
 - Unchanged existing behaviour: after private facts are released, the wake
   session ends when that answer finishes; the next personal question needs a
   new wake.
-- The gap list lives in memory for the run; persisting it (encrypted) and the
-  nightly evaluation are next.
+- Gap list: unanswered recall questions are kept in the encrypted memory
+  database (migration 0009, `jarvis.memory.recall_gaps`), only while the
+  owner's memory session (one Windows Hello) is active, at most 200 rows and 30
+  days. `python -m jarvis.memory.recall_gaps list|clear` (owner, on the PC).
+  `JARVIS_MEMORY_RECALL_GAPS=off` stops keeping them. Turning a gap into a test
+  case is an owner decision; nothing is sent anywhere.
 - Meaning search (Qwen3) is not used in the production recall yet; lexical +
   synonyms only (lexical with facts found every needed line for 41/42
   fictional questions).

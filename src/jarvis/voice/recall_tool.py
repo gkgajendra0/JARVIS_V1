@@ -49,6 +49,7 @@ from jarvis.memory.personal_context_projection import PersonalContextRequest
 LOGGER = logging.getLogger(__name__)
 
 RECALL_SETTING = "JARVIS_MEMORY_RECALL"
+GAPS_SETTING = "JARVIS_MEMORY_RECALL_GAPS"
 MAX_SCOPES = 4
 MAX_QUESTION_BYTES = 2000
 GAP_LIMIT = 50
@@ -58,6 +59,13 @@ def recall_enabled(environ=None) -> bool:
     """On unless the owner turns it off (``JARVIS_MEMORY_RECALL=off``)."""
 
     value = (environ if environ is not None else os.environ).get(RECALL_SETTING, "on")
+    return str(value).strip().casefold() not in {"off", "0", "false", "no"}
+
+
+def gaps_enabled(environ=None) -> bool:
+    """Keep unanswered questions in the encrypted gap list unless turned off."""
+
+    value = (environ if environ is not None else os.environ).get(GAPS_SETTING, "on")
     return str(value).strip().casefold() not in {"off", "0", "false", "no"}
 
 
@@ -186,10 +194,14 @@ def render_recall_note(
 class RecallAgentTools:
     """The single memory-read tool; writes and forgets keep their own tools."""
 
-    def __init__(self, *, personal=None, project_turns=None, question_getter=None):
+    def __init__(
+        self, *, personal=None, project_turns=None, question_getter=None, gap_sink=None
+    ):
         self._personal = personal
         self._project_turns = project_turns
         self._question_getter = question_getter or (lambda: None)
+        # async (question, reason) -> None; the encrypted gap list, if kept.
+        self._gap_sink = gap_sink
         self._last_note: str | None = None
 
     @property
@@ -245,7 +257,13 @@ class RecallAgentTools:
         self._last_note = note
         status = "found" if facts or history else "nothing_saved"
         if status == "nothing_saved":
-            GAPS.add(asked, ",".join(reasons) or "nothing_saved")
+            reason = ",".join(reasons) or "nothing_saved"
+            GAPS.add(asked, reason)
+            if self._gap_sink is not None:
+                try:
+                    await self._gap_sink(asked, reason)
+                except Exception:  # noqa: BLE001 - a gap list must never stop an answer
+                    LOGGER.warning("Memory recall gap not kept")
         LOGGER.info(
             "Memory recall | status=%s | facts=%s | history=%s | ms=%s%s",
             status,
