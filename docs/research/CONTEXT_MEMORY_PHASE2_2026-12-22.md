@@ -51,11 +51,12 @@ itself), so the application answers one model-called tool instead.
 
 ## Known limits
 
-- In the installed Jarvis, project memory (conversation history) is off: it
-  is not qualified together with personal learning (blocker B3 in
-  `project-memory-production-readiness`). Recall then answers from current
-  facts only. Conversation history needs project memory on, which is a
-  separate qualification.
+- Conversation history comes from project memory. The owner's live
+  configuration (temporal memory audit, 16 Nov 2026) has
+  `JARVIS_PROJECT_MEMORY_MODE=voice` together with personal context and
+  learning `apply` (coexistence resolved, `docs/PROJECT_MEMORY_COEXISTENCE.md`),
+  so recall reads both facts and saved conversation there. With project memory
+  off, recall answers from current facts only.
 - Unchanged existing behaviour: after private facts are released, the wake
   session ends when that answer finishes; the next personal question needs a
   new wake.
