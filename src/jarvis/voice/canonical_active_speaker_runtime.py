@@ -39,6 +39,7 @@ from jarvis.voice.personal_context import (
     PersonalContextSession,
 )
 from jarvis.voice.personal_context_audio import PersonalContextAudioOutput
+from jarvis.voice.recall_tool import RecallAgentTools, recall_enabled
 from jarvis.voice.research_tools import ResearchAgentTools
 from jarvis.voice.runtime import VoiceRuntimeController, VoiceRuntimeState
 from jarvis.voice.runtime_prewarm import (
@@ -123,7 +124,49 @@ class _SessionToolBundle:
             )
         if self._work_runtime is not None:
             tools.extend(WorkAgentTools(self._work_runtime, conversation).tools)
+        return _with_recall(
+            tools,
+            conversation,
+            personal=self._personal_context_getter()
+            if self._memory_runtime is not None
+            else None,
+            project_turns=project_turns,
+        )
+
+
+# Memory reads the single recall tool replaces (jarvis.voice.recall_tool).
+_RECALL_REPLACES = frozenset(
+    {"read_personal_context_for_question", "search_project_history"}
+)
+
+
+def _with_recall(tools, conversation, *, personal, project_turns):
+    """Add ``recall`` and drop the model-driven reads it replaces.
+
+    On by default; ``JARVIS_MEMORY_RECALL=off`` restores the previous tools.
+    Explicit remember/correct/forget, the correction catalog, topic tools and
+    prepare_project_turn are unchanged.
+    """
+
+    if not recall_enabled() or (personal is None and project_turns is None):
         return tools
+
+    def owner_words():
+        turn = next(
+            (
+                t
+                for t in reversed(conversation.turns)
+                if t.role is ConversationRole.USER
+            ),
+            None,
+        )
+        return getattr(turn, "text", None)
+
+    kept = [t for t in tools if getattr(t, "id", None) not in _RECALL_REPLACES]
+    recall = RecallAgentTools(
+        personal=personal, project_turns=project_turns, question_getter=owner_words
+    )
+    return [*kept, *recall.tools]
 
 
 def personal_speech_finished(personal, project_turns, handle, *, provider) -> None:

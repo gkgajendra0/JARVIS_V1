@@ -508,6 +508,8 @@ class JarvisVoiceAgent(Agent):
             instructions += TOPIC_CONTINUITY_INSTRUCTIONS
         if "prepare_project_turn" in tool_ids:
             instructions += PROJECT_MEMORY_INSTRUCTIONS
+        if "recall" in tool_ids:
+            instructions = with_recall_instructions(instructions)
         super().__init__(
             instructions=instructions,
             tools=tools or [],
@@ -515,6 +517,43 @@ class JarvisVoiceAgent(Agent):
 
     def transcription_node(self, text, model_settings):
         return guarded_transcription(self, text, model_settings)
+
+
+RECALL_INSTRUCTIONS = """
+Memory reads go through recall. Before answering any question about the
+owner's own life (things they own, people, plans, choices, preferences, past
+events, what they said before), and before advice those facts could change,
+call recall with the owner's question in their own words, with no spoken
+preamble. Answer only from what it returns: current facts first, then saved
+conversation. A newer owner statement replaces an older one; not_owned means
+no longer owned; tentative stays tentative. If recall finds nothing relevant,
+say you don't know; never guess a personal detail. If the owner asks what you
+remembered or used, read the returned lines back briefly. General knowledge
+needs no recall.
+"""
+
+# Sentences of older instructions that sent memory reads to other tools.
+_RECALL_REPLACEMENTS = (
+    (
+        (
+            "call\npersonal_context_catalog, then read_personal_context with up to "
+            "four relevant\nzero-based indices before answering."
+        ),
+        "call\nrecall with the owner's question before answering.",
+    ),
+    (
+        "For older details call search_project_history;",
+        "For older details call recall;",
+    ),
+)
+
+
+def with_recall_instructions(instructions: str) -> str:
+    """Point memory reads at recall; the correction catalog route stays."""
+
+    for old, new in _RECALL_REPLACEMENTS:
+        instructions = instructions.replace(old, new)
+    return instructions + RECALL_INSTRUCTIONS
 
 
 PERSONAL_CONTEXT_INSTRUCTIONS = """

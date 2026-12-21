@@ -592,9 +592,15 @@ def test_session_bundle_adds_the_project_tool_only_when_enabled(monkeypatch):
             project_turns_getter=getter,
         )
 
+    monkeypatch.setenv("JARVIS_MEMORY_RECALL", "off")
     assert bundle(lambda: None).tools == []
     turns = object()
     assert bundle(lambda: turns).tools == [(marker, turns)]
+    monkeypatch.delenv("JARVIS_MEMORY_RECALL")
+    # Recall (default on) is added beside the project tool and reads history.
+    with_recall = bundle(lambda: turns).tools
+    assert with_recall[0] == (marker, turns) and with_recall[1].id == "recall"
+    assert bundle(lambda: None).tools == []
     default = active._SessionToolBundle(
         None,
         lambda: conversation,
