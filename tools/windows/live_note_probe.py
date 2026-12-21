@@ -12,7 +12,15 @@ fictional memory note. Three modes per case, each in a fresh Live session:
 - ``none``: no note (control; the model should not know the answer);
 - ``during``: the note is sent with ``turn_complete=False`` as soon as the
   first input transcription arrives, while the audio is still streaming;
-- ``before``: the note is sent before the audio starts (the best case).
+- ``before``: the note is sent before the audio starts (the best case);
+- ``tool``: no note up front; the model has one tool, ``recall(question)``,
+  and is told to call it for any question about the owner's life; the probe
+  answers it with the same note (the context engine's role in production).
+
+Owner run 1 (21 Dec, eb06b43b): ``during`` 0/3 because the input
+transcription arrived about 2 s after the speech ended, after the reply had
+started; ``before`` 3/3; ``none`` invented "light gray ceramic tiles" once.
+Default modes are now none, before and tool.
 
 Live settings match daily JARVIS: AUDIO replies, input and output
 transcription, automatic activity detection with low start/end sensitivity,
@@ -39,7 +47,16 @@ RATE = 16_000
 CHUNK_MS = 20
 TRAILING_SILENCE_S = 2.0
 ANSWER_TIMEOUT_S = 25.0
-MODES = ("none", "during", "before")
+MODES = ("none", "during", "before", "tool")
+DEFAULT_MODES = ("none", "before", "tool")
+
+TOOL_SYSTEM = (
+    "You are JARVIS, the owner's voice assistant. Before answering any question "
+    "about the owner's own life (their things, people, plans, preferences, past), "
+    "first call recall with the owner's question, and answer only from what it "
+    "returns. Never invent personal facts: if recall has nothing, say you don't "
+    "know. One or two short sentences, in the owner's language."
+)
 
 SYSTEM = (
     "You are JARVIS, the owner's voice assistant. A memory note may be added to "
@@ -117,6 +134,9 @@ class Outcome:
     first_transcript_s: float | None = None
     first_reply_audio_s: float | None = None
     reply_after_speech_end_ms: float | None = None
+    tool_called: bool | None = None
+    tool_at_s: float | None = None
+    tool_question: str = ""
     interrupted: bool = False
     error: str | None = None
     events: list[str] = field(default_factory=list)
@@ -133,12 +153,40 @@ def read_pcm(path: Path) -> bytes:
         return wav.readframes(wav.getnframes())
 
 
-def live_config():
+def recall_tool():
     from google.genai import types
 
+    return types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(
+                name="recall",
+                description=(
+                    "Look up what the owner told JARVIS before. Call it for every "
+                    "question about the owner's own life."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "question": types.Schema(
+                            type=types.Type.STRING,
+                            description="The owner's question, in their words.",
+                        )
+                    },
+                    required=["question"],
+                ),
+            )
+        ]
+    )
+
+
+def live_config(mode: str = "none"):
+    from google.genai import types
+
+    tool = mode == "tool"
     return types.LiveConnectConfig(
         response_modalities=["AUDIO"],
-        system_instruction=SYSTEM,
+        system_instruction=TOOL_SYSTEM if tool else SYSTEM,
+        tools=[recall_tool()] if tool else None,
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
         realtime_input_config=types.RealtimeInputConfig(
@@ -176,8 +224,27 @@ async def run_case(client, case: Case, mode: str, pcm: bytes, *, clock=time.mono
         outcome.note_trigger = trigger
         outcome.events.append(f"{at():.2f}s note sent ({trigger})")
 
+    async def answer_tool(call):
+        responses = []
+        for fc in call.function_calls or ():
+            outcome.tool_called = True
+            outcome.tool_at_s = at()
+            outcome.tool_question = str((fc.args or {}).get("question", ""))
+            outcome.events.append(f"{at():.2f}s recall({outcome.tool_question!r})")
+            responses.append(
+                types.FunctionResponse(
+                    id=fc.id, name=fc.name, response={"memory": note_for(case)}
+                )
+            )
+        if responses:
+            async with send_lock:
+                await session.send_tool_response(function_responses=responses)
+
     async def receive():
         async for message in session.receive():
+            if message.tool_call:
+                await answer_tool(message.tool_call)
+                continue
             content = message.server_content
             if content is None:
                 continue
@@ -205,7 +272,11 @@ async def run_case(client, case: Case, mode: str, pcm: bytes, *, clock=time.mono
                 done.set()
                 return
 
-    async with client.aio.live.connect(model=MODEL, config=live_config()) as session:
+    if mode == "tool":
+        outcome.tool_called = False
+    async with client.aio.live.connect(
+        model=MODEL, config=live_config(mode)
+    ) as session:
         receiver = asyncio.create_task(receive())
         try:
             if mode == "before":
@@ -255,10 +326,14 @@ async def run_case(client, case: Case, mode: str, pcm: bytes, *, clock=time.mono
     found = any(word in text for word in case.expect)
     # The control passes when the model does not produce the note's answer.
     outcome.passed = (not found) if mode == "none" else found
+    if mode == "tool":
+        outcome.passed = outcome.passed and bool(outcome.tool_called)
     return outcome
 
 
-async def run_all(client, audio_dir: Path, *, pause_s: float, modes=MODES, cases=CASES):
+async def run_all(
+    client, audio_dir: Path, *, pause_s: float, modes=DEFAULT_MODES, cases=CASES
+):
     outcomes = []
     for case in cases:
         pcm = read_pcm(audio_dir / f"{case.case_id}.wav")
@@ -273,7 +348,9 @@ async def run_all(client, audio_dir: Path, *, pause_s: float, modes=MODES, cases
             print(
                 f"{case.case_id:9} {mode:7} {'PASS' if outcome.passed else 'FAIL'} "
                 f"note@{outcome.note_at_s} audio={outcome.audio_s:.1f}s "
-                f"reply+{outcome.reply_after_speech_end_ms}ms {outcome.answer[:70]!r}"
+                f"reply+{outcome.reply_after_speech_end_ms}ms "
+                + (f"tool={outcome.tool_called} " if outcome.mode == "tool" else "")
+                + f"{outcome.answer[:70]!r}"
                 + (f" ERROR {outcome.error}" if outcome.error else ""),
                 flush=True,
             )
@@ -288,18 +365,26 @@ def report(outcomes) -> str:
         f"Model {MODEL}; automatic activity detection, 800 ms end silence (as daily JARVIS).",
         "Control (`none`) passes when the answer does NOT contain the note's fact.",
         "",
-        "| Case | Mode | Result | Note sent at s (trigger) | Audio s | Reply after speech end ms | Answer |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        (
+            "| Case | Mode | Result | Note sent at s (trigger) | Tool called | Audio s "
+            "| Reply after speech end ms | Answer |"
+        ),
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for o in outcomes:
         note = f"{o.note_at_s} ({o.note_trigger})" if o.note_at_s is not None else "-"
         lines.append(
             f"| {o.case_id} | {o.mode} | {'PASS' if o.passed else 'FAIL'} | {note} | "
+            f"{'-' if o.tool_called is None else o.tool_called} | "
             f"{o.audio_s:.1f} | {o.reply_after_speech_end_ms} | "
             f"{(o.error or o.answer)[:120]} |"
         )
     for mode in MODES:
         rows = [o for o in outcomes if o.mode == mode]
+        if mode == "tool" and rows:
+            called = sum(bool(o.tool_called) for o in rows)
+            lines.append("")
+            lines.append(f"- recall called in {called}/{len(rows)} tool sessions")
         if rows:
             lines.append("")
             lines.append(f"- {mode}: {sum(o.passed for o in rows)}/{len(rows)}")
@@ -317,6 +402,8 @@ def main(argv=None) -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--pause", type=float, default=4.0)
     parser.add_argument("--print-cases", action="store_true")
+    parser.add_argument("--modes", default=",".join(DEFAULT_MODES))
+    parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args(argv)
     if args.print_cases:
         for case in CASES:
@@ -332,13 +419,22 @@ def main(argv=None) -> int:
     client = genai.Client(
         api_key=require_provider_api_key("gemini", purpose="live note probe")
     )
-    outcomes = asyncio.run(run_all(client, args.audio_dir, pause_s=args.pause))
+    modes = tuple(m for m in args.modes.split(",") if m in MODES)
+    outcomes = asyncio.run(
+        run_all(
+            client,
+            args.audio_dir,
+            pause_s=args.pause,
+            modes=modes,
+            cases=CASES * args.repeat,
+        )
+    )
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "results.jsonl").open("w", encoding="utf-8") as handle:
         for outcome in outcomes:
             handle.write(json.dumps(asdict(outcome), ensure_ascii=False) + "\n")
     (args.out / "report.md").write_text(report(outcomes), encoding="utf-8")
-    summary = {m: sum(o.passed for o in outcomes if o.mode == m) for m in MODES}
+    summary = {m: sum(o.passed for o in outcomes if o.mode == m) for m in modes}
     print(f"Report: {args.out / 'report.md'}\nPassed by mode: {json.dumps(summary)}")
     return 0
 

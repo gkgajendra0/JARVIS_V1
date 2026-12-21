@@ -1,9 +1,10 @@
 # Live note-timing probe: does Gemini Live use a memory note that arrives while
 # the owner is still speaking? Windows text-to-speech speaks three fictional
 # questions (16 kHz WAVs made here); each is streamed to Gemini 3.8 Live with
-# daily JARVIS's turn detection, with no note, a note sent at the first
-# transcript, and a note sent before the audio. Nine short sessions, about two
-# minutes, existing GOOGLE_API_KEY (free tier). Exact local commit only: no
+# daily JARVIS's turn detection: no note, the note before the audio, and a
+# single recall(question) tool answered with the note. -Repeat 2 (default)
+# runs every case twice: 18 short sessions, about four minutes, existing
+# GOOGLE_API_KEY (free tier). Exact local commit only: no
 # install, merge, activation or change to E:\Jarvis\App's checkout, profile or
 # memory. Fictional data only.
 [CmdletBinding()]
@@ -11,7 +12,9 @@ param(
     [string]$RepoRoot = "E:\Jarvis\App",
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{40}$')][string]$Commit,
     [string]$LabRoot = "E:\Jarvis\Temp\live-note-probe",
-    [ValidateRange(1, 60)][int]$Pause = 4
+    [ValidateRange(1, 60)][int]$Pause = 4,
+    [ValidateRange(1, 5)][int]$Repeat = 2,
+    [ValidatePattern('^[a-z,]{1,40}$')][string]$Modes = "none,before,tool"
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -65,7 +68,7 @@ foreach ($line in $cases) {
 }
 Write-Host "Live note probe: candidate $Commit; questions spoken by Windows TTS into $audio"
 Write-Host "Fictional questions only; nothing is executed and no memory is read or written."
-& $python -X utf8 -c $bootstrap $src $runner --audio-dir $audio --out $out --pause $Pause
+& $python -X utf8 -c $bootstrap $src $runner --audio-dir $audio --out $out --pause $Pause --repeat $Repeat --modes $Modes
 if ($LASTEXITCODE -ne 0) { Fail "Probe run failed (exit $LASTEXITCODE). Output kept in $out" }
 $after = (& $git -C $RepoRoot rev-parse HEAD).Trim()
 Write-Host "Installed JARVIS unchanged: $($after -eq $installedHead) (HEAD $after)"
