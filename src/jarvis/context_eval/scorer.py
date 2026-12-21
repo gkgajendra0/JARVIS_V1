@@ -247,12 +247,13 @@ def score(question: Question, answer: str) -> Verdict:
 
 
 _HINGLISH_MARKERS = frozenset(
+    # Romanised Hindi words that are not also common English words ("the" is
+    # English too, so it is not here).
     [
         "hai",
         "hain",
         "tha",
         "thi",
-        "the",
         "aap",
         "aapne",
         "aapka",
@@ -271,24 +272,28 @@ _HINGLISH_MARKERS = frozenset(
         "gaya",
         "gayi",
         "liya",
-        "li",
-        "ho",
+        "hoga",
+        "hogi",
+        "karna",
+        "karunga",
     ]
 )
 
 
 def language_of(answer: str) -> str:
-    """Rough script/language of a reply: hi (Devanagari), hinglish or en."""
+    """Rough language of a reply: hi (mostly Devanagari words), hinglish or en.
 
-    text = normalise(answer)
-    letters = [c for c in text if c.isalpha()]
-    if not letters:
+    Brand names in Latin letters inside a Hindi sentence do not make it English.
+    """
+
+    words = re.findall(r"[a-z']+|[\u0900-\u097f]+", normalise(answer))
+    if not words:
         return "en"
-    devanagari = sum(1 for c in letters if "\u0900" <= c <= "\u097f")
-    if devanagari / len(letters) > 0.5:
+    devanagari = sum(1 for w in words if "\u0900" <= w[0] <= "\u097f")
+    latin = [w for w in words if w[0].isascii()]
+    if devanagari >= len(latin):
         return "hi"
-    words = re.findall(r"[a-z]+", text)
-    markers = sum(1 for word in words if word in _HINGLISH_MARKERS)
+    markers = sum(1 for w in latin if w in _HINGLISH_MARKERS)
     return "hinglish" if markers >= 2 else "en"
 
 

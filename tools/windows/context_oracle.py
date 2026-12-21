@@ -37,7 +37,7 @@ from pathlib import Path
 from jarvis.context_eval.corpus import build_archive, owners, render_evidence
 from jarvis.context_eval.scorer import language_matches, score
 from jarvis.context_eval.stories import ASKED_ON, Owner, Question
-from jarvis.memory.context_engine import ContextEngine, Passage
+from jarvis.memory.context_engine import ContextEngine, EngineSettings, Passage
 
 MODELS = {
     "flash-lite": "gemini-3.5-flash-lite",
@@ -248,12 +248,42 @@ class GoldNotes:
         return render_evidence(owner, question), None
 
 
+class CachedEncoder:
+    """Remembers vectors by text, so trying many settings encodes each once."""
+
+    def __init__(self, encoder) -> None:
+        self._encoder = encoder
+        self._queries: dict[str, object] = {}
+        self._documents: dict[str, object] = {}
+
+    def encode_query(self, text: str):
+        if text not in self._queries:
+            self._queries[text] = self._encoder.encode_query(text)
+        return self._queries[text]
+
+    def encode_documents(self, texts):
+        missing = [t for t in dict.fromkeys(texts) if t not in self._documents]
+        if missing:
+            for text, vector in zip(
+                missing, self._encoder.encode_documents(missing), strict=True
+            ):
+                self._documents[text] = vector
+        return tuple(self._documents[t] for t in texts)
+
+
 class RetrievedNotes:
     """Experiment 2: the context engine searches the owner's whole archive."""
 
-    def __init__(self, encoder=None, *, max_hits: int | None = None) -> None:
+    def __init__(
+        self,
+        encoder=None,
+        *,
+        max_hits: int | None = None,
+        settings: EngineSettings | None = None,
+    ) -> None:
         self._encoder = encoder
         self._max_hits = max_hits
+        self._settings = settings or EngineSettings()
         self._engines: dict[str, tuple[ContextEngine, dict[str, str | None]]] = {}
 
     @property
@@ -262,7 +292,10 @@ class RetrievedNotes:
 
     @property
     def label(self) -> str:
-        return f"JARVIS retrieved the evidence itself ({self.mode})"
+        return (
+            f"JARVIS retrieved the evidence itself ({self.mode}; "
+            f"{self._settings.label()})"
+        )
 
     def _engine(self, owner: Owner):
         if owner.owner_id not in self._engines:
@@ -273,7 +306,7 @@ class RetrievedNotes:
                 )
                 for t in turns
             ]
-            kwargs = {"encoder": self._encoder}
+            kwargs = {"encoder": self._encoder, "settings": self._settings}
             if self._max_hits:
                 kwargs["max_hits"] = self._max_hits
             self._engines[owner.owner_id] = (
@@ -296,8 +329,70 @@ class RetrievedNotes:
             "graded": question.expect != "abstain",
             "lines": len(hits),
         }
-        note = ContextEngine.render_note(hits, owner_name=owner.name, today=ASKED_ON)
+        note = ContextEngine.render_note(
+            hits, owner_name=owner.name, today=ASKED_ON, question=question.text
+        )
         return note, retrieval
+
+
+def sweep_settings(dense: bool) -> list[EngineSettings]:
+    """Settings tried by ``--sweep``; the default comes first and wins ties."""
+
+    default = EngineSettings()
+    grid = [default]
+    for max_hits in (10, 12, 14):
+        for hop in (0.5, 0.8):
+            if not dense:
+                grid.append(EngineSettings(max_hits=max_hits, hop_weight=hop))
+                continue
+            for weight in (0.5, 0.7, 1.0):
+                for depth in (10, 20):
+                    for synonyms in (False, True):
+                        grid.append(
+                            EngineSettings(
+                                max_hits=max_hits,
+                                hop_weight=hop,
+                                dense_weight=weight,
+                                dense_depth=depth,
+                                dense_synonyms=synonyms,
+                            )
+                        )
+    return list(dict.fromkeys(grid))
+
+
+def sweep(encoder, items) -> tuple[EngineSettings, list[str]]:
+    """Search-only comparison of settings; returns the best and a markdown table.
+
+    Best = most answerable questions with every needed line; ties go to the
+    earlier (default first, then fewer note lines) settings.
+    """
+
+    rows = []
+    for settings in sweep_settings(encoder is not None):
+        notes = RetrievedNotes(encoder, settings=settings)
+        missed = []
+        graded = 0
+        for owner, question in items:
+            _, retrieval = notes.note(owner, question)
+            if retrieval["graded"]:
+                graded += 1
+                if not retrieval["complete"]:
+                    missed.append(question.question_id)
+        rows.append((settings, graded - len(missed), graded, missed))
+    best = max(rows, key=lambda row: row[1])
+    lines = [
+        "",
+        "## Settings sweep (search only, no provider call)",
+        "",
+        "| Complete | Settings | Missed |",
+        "| --- | --- | --- |",
+    ]
+    for settings, complete, graded, missed in sorted(rows, key=lambda r: -r[1]):
+        mark = " **chosen**" if settings == best[0] else ""
+        lines.append(
+            f"| {complete}/{graded}{mark} | {settings.label()} | {', '.join(missed)} |"
+        )
+    return best[0], lines
 
 
 def load_encoder(mode: str):
@@ -317,7 +412,7 @@ def load_encoder(mode: str):
         from jarvis.memory.retrieval_models import Qwen3EmbeddingEncoder
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        encoder = Qwen3EmbeddingEncoder(device=device)
+        encoder = CachedEncoder(Qwen3EmbeddingEncoder(device=device))
         encoder.encode_query("probe")
     except Exception as exc:
         if mode == "on":
@@ -547,6 +642,11 @@ def main(argv=None) -> int:
     parser.add_argument("--evidence", default="gold", choices=("gold", "retrieved"))
     parser.add_argument("--dense", default="auto", choices=("auto", "on", "off"))
     parser.add_argument(
+        "--sweep",
+        action="store_true",
+        help="try search settings first (no provider call) and use the best",
+    )
+    parser.add_argument(
         "--retrieval-only",
         action="store_true",
         help="measure the search alone; no provider call",
@@ -556,12 +656,18 @@ def main(argv=None) -> int:
     only = {q.strip().upper() for q in args.questions.split(",") if q.strip()} or None
     items = list(selected_questions(args.split, args.include_heldout, only))
     notes = GoldNotes()
+    sweep_lines: list[str] = []
     if args.evidence == "retrieved" or args.retrieval_only:
         encoder, why = load_encoder(args.dense)
         print(f"Context engine: {why}", flush=True)
-        notes = RetrievedNotes(encoder)
+        settings = EngineSettings()
+        if args.sweep:
+            settings, sweep_lines = sweep(encoder, items)
+            print("\n".join(sweep_lines[:9]), flush=True)
+            print(f"Chosen: {settings.label()}", flush=True)
+        notes = RetrievedNotes(encoder, settings=settings)
     if args.retrieval_only:
-        return _retrieval_only(notes, items, args.out)
+        return _retrieval_only(notes, items, args.out, sweep_lines)
 
     from google import genai
 
@@ -602,7 +708,8 @@ def main(argv=None) -> int:
         for r in results:
             handle.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
     (args.out / "report.md").write_text(
-        report(results, probe, label=notes.label), encoding="utf-8"
+        report(results, probe, label=notes.label) + "\n".join(sweep_lines) + "\n",
+        encoding="utf-8",
     )
     print(f"Report: {args.out / 'report.md'}")
     rates = {
@@ -612,7 +719,7 @@ def main(argv=None) -> int:
     return 0
 
 
-def _retrieval_only(notes, items, out: Path) -> int:
+def _retrieval_only(notes, items, out: Path, sweep_lines=()) -> int:
     retrievals = []
     for owner, question in items:
         _, retrieval = notes.note(owner, question)
@@ -627,6 +734,7 @@ def _retrieval_only(notes, items, out: Path) -> int:
     text = "\n".join(
         ["# Context engine search (no provider call)", "", f"Evidence: {notes.label}."]
         + retrieval_lines(retrievals)
+        + list(sweep_lines)
     )
     out.mkdir(parents=True, exist_ok=True)
     (out / "retrieval.md").write_text(text + "\n", encoding="utf-8")

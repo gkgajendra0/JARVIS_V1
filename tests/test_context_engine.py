@@ -18,6 +18,7 @@ from jarvis.context_eval.scorer import language_of, normalise, score
 from jarvis.context_eval.stories import ARJUN, RITU
 from jarvis.memory.context_engine import (
     ContextEngine,
+    EngineSettings,
     EvidenceHit,
     Passage,
     content_tokens,
@@ -295,7 +296,7 @@ def test_retrieval_only_makes_no_provider_call(tmp_path, monkeypatch, capsys):
         == 0
     )
     text = (tmp_path / "retrieval.md").read_text(encoding="utf-8")
-    assert "lexical only" in text and "2/2" in text
+    assert "lexical only" in text and "2/2" in text and "lines 12" in text
     assert "meaning search off" in capsys.readouterr().out
 
 
@@ -331,4 +332,94 @@ def test_meaning_model_is_optional(monkeypatch):
 
     monkeypatch.setattr(models, "Qwen3EmbeddingEncoder", Working)
     encoder, why = oracle.load_encoder("auto")
-    assert encoder.device == "cpu" and why == "meaning model loaded on cpu"
+    assert isinstance(encoder, oracle.CachedEncoder)
+    assert why == "meaning model loaded on cpu"
+
+
+class _CountingEncoder(_MeaningEncoder):
+    def __init__(self):
+        self.queries: list[str] = []
+        self.documents = 0
+
+    def encode_query(self, text):
+        self.queries.append(text)
+        return super().encode_query(text)
+
+    def encode_documents(self, texts):
+        self.documents += len(texts)
+        return super().encode_documents(texts)
+
+
+def test_cached_encoder_encodes_each_text_once():
+    inner = _CountingEncoder()
+    cached = oracle.CachedEncoder(inner)
+    cached.encode_documents(["a", "b"])
+    cached.encode_documents(["b", "a", "c"])
+    cached.encode_query("q")
+    cached.encode_query("q")
+    assert inner.documents == 3 and inner.queries == ["q"]
+
+
+def test_settings_are_validated_and_synonyms_reach_the_meaning_query():
+    with pytest.raises(ValueError):
+        EngineSettings(max_hits=0)
+    with pytest.raises(ValueError):
+        EngineSettings(dense_weight=0)
+    inner = _CountingEncoder()
+    passages = [_p("1", "2026-10-24", "Finally Jimny le li!")]
+    ContextEngine(passages, encoder=inner).search("Meri gaadiyan?")
+    assert "vehicle" in inner.queries[-1] and "car" in inner.queries[-1]
+    plain = _CountingEncoder()
+    ContextEngine(
+        passages, encoder=plain, settings=EngineSettings(dense_synonyms=False)
+    ).search("Meri gaadiyan?")
+    assert plain.queries[-1] == "Meri gaadiyan?"
+    assert ContextEngine(passages, max_hits=3).settings.max_hits == 3
+
+
+def test_sweep_picks_the_best_settings_and_keeps_the_default_on_ties():
+    items = [(o, q) for o in owners("dev") for q in o.questions][:6]
+    best, lines = oracle.sweep(None, items)
+    assert best == EngineSettings()
+    assert any("**chosen**" in line for line in lines)
+    assert len(oracle.sweep_settings(False)) == 6  # default is one of them
+    dense_grid = oracle.sweep_settings(True)
+    assert dense_grid[0] == EngineSettings() and len(dense_grid) == len(set(dense_grid))
+    best, _ = oracle.sweep(oracle.CachedEncoder(_MeaningEncoder()), items[:2])
+    assert isinstance(best, EngineSettings)
+
+
+def test_retrieval_only_with_sweep_writes_the_table(tmp_path):
+    assert (
+        oracle.main(
+            [
+                "--out",
+                str(tmp_path),
+                "--retrieval-only",
+                "--dense",
+                "off",
+                "--sweep",
+                "--questions",
+                "A07,B22",
+            ]
+        )
+        == 0
+    )
+    text = (tmp_path / "retrieval.md").read_text(encoding="utf-8")
+    assert "Settings sweep" in text and "**chosen**" in text
+
+
+def test_note_fixes_the_reply_language_from_the_question():
+    from jarvis.memory.context_engine import question_language
+
+    assert question_language("Thar kiski hai?") == "hinglish"
+    assert question_language("Did I buy a Thar?") == "en"
+    assert question_language("मेरी Creta किस रंग की है?") == "hi"
+    note = ContextEngine.render_note(
+        [], owner_name="Arjun", today="2026-12-20", question="Aur uski battery?"
+    )
+    assert note.endswith(
+        "answer in Roman-script Hinglish (Hindi words in English letters)."
+    )
+    every = [q for o in owners("dev") for q in o.questions]
+    assert all(question_language(q.text) == q.language for q in every)

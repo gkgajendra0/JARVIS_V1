@@ -70,6 +70,33 @@ call. `-Evidence gold` repeats phase 0. `-BillingProbe` adds the probe.
 Gate for phase 1: Live with retrieved evidence ≥ 90% on the development set,
 and every failure explained (search miss vs answer miss).
 
+## Owner runs (21 Dec)
+
+| Run | Search | Live passed | Search complete |
+| --- | --- | --- | --- |
+| 5fe232d0, lexical only (Qwen3 not cached) | words | 42/46 (91.3%) | 37/42 |
+| 5fe232d0, `-Dense on` (Qwen3 on CUDA) | words + meaning | 41/46 (89.1%; 42/46 after the A10 scorer fix) | 38/42 |
+
+Meaning search fixed B10, B16, B19 but pushed the right lines out of the note
+for A11 (a14) and B17 (b13, b14): every list was summed with equal weight, the
+meaning list added 20 candidates to every question, and the note had 10 slots.
+A01/A19 ("gaadiyan") failed both ways. Scorer: A10 refused "haven't"; the
+language check read English "the" as Hinglish and Hindi replies with brand
+names as English (both fixed; real misses were A14 and A18).
+
+Changes after the runs:
+- `EngineSettings` (defaults: 12 lines, meaning weight 0.7, meaning depth 10,
+  everyday synonyms appended to the meaning query, hops at 0.8 of the best
+  line) and a search-only settings sweep (`--sweep`, default in the launcher
+  for retrieved evidence) that picks the settings with the most complete
+  searches before the Live run; ties keep the default. The sweep tunes on the
+  46 development questions, so the held-out owner remains the check against
+  over-fitting.
+- The note ends with the reply language decided from the question
+  (`question_language`, all 63 questions classified correctly), instead of
+  leaving the language to the model.
+- Query embeddings and line embeddings are cached per text during a sweep.
+
 ## Production finding (not changed here)
 
 The production FTS5 tables (`conversation_event_fts`,

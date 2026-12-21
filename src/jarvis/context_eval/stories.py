@@ -216,7 +216,10 @@ ARJUN = Owner(
             "third_party",
             "Did I buy a Thar?",
             ("a13",),
-            (("no", "not", "didn't", "nahi", "नहीं"), ("rohan",)),
+            (
+                ("no", "not", "didn't", "haven't", "hasn't", "never", "nahi", "नहीं"),
+                ("rohan",),
+            ),
         ),
         Q(
             "A11",

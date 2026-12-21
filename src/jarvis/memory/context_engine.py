@@ -29,6 +29,7 @@ latest date. Fictional data in tests and evaluation only.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sqlite3
 import unicodedata
@@ -40,7 +41,42 @@ import numpy as np
 
 RRF_K = 60
 LIST_DEPTH = 20
-DEFAULT_MAX_HITS = 10
+
+
+@dataclass(frozen=True)
+class EngineSettings:
+    """Tunable parts of the search; the defaults are the measured choice.
+
+    ``max_hits``: lines in the note. ``dense_weight`` and ``dense_depth``: how
+    much and how far the meaning list counts in the fusion. ``dense_synonyms``:
+    add everyday synonyms of the question's words to the meaning query (the
+    small encoder links "vehicle car" to a Jimny line more easily than the
+    Hinglish "gaadiyan"). ``hop_weight``: share of a best line's score given to
+    lines of the same project or entity.
+    """
+
+    max_hits: int = 12
+    dense_weight: float = 0.7
+    dense_depth: int = 10
+    dense_synonyms: bool = True
+    hop_weight: float = 0.8
+
+    def __post_init__(self) -> None:
+        if self.max_hits < 1 or self.dense_depth < 1:
+            raise ValueError("max_hits and dense_depth must be positive")
+        if not (0 < self.dense_weight <= 2 and 0 < self.hop_weight <= 1):
+            raise ValueError("weights out of range")
+
+    def label(self) -> str:
+        return (
+            f"lines {self.max_hits}, meaning weight {self.dense_weight}, "
+            f"meaning depth {self.dense_depth}, "
+            f"synonyms in meaning query {'yes' if self.dense_synonyms else 'no'}, "
+            f"hop {self.hop_weight}"
+        )
+
+
+DEFAULT_MAX_HITS = EngineSettings().max_hits
 
 # Devanagari signs (candrabindu, anusvara, visarga, nukta, vowel signs, virama
 # and stress marks) must be token characters, or FTS5 breaks Hindi words apart.
@@ -161,6 +197,42 @@ def is_first_person(text: str) -> bool:
 _LEXICAL_VARIANTS = frozenset({"words", "stems", "synonyms"})
 
 
+_HINGLISH_WORDS = frozenset(
+    [
+        "hai", "hain", "tha", "thi", "aap", "aapne", "aapka", "aapki", "aapke",
+        "nahi", "mein", "ko", "ka", "ki", "ke", "kya", "kab", "kaun", "kaunsa",
+        "kaunsi", "kitna", "kitne", "mera", "meri", "mere", "maine", "mujhe",
+        "hoon", "raha", "rahe", "gaya", "gayi", "liya", "abhi", "aur", "kahan",
+        "kiski", "kiska", "uski", "uska", "mujhse", "kis", "karoge", "batao",
+    ]
+)  # fmt: skip
+
+
+def question_language(text: str) -> str:
+    """hi (mostly Devanagari words), hinglish (Roman Hindi) or en."""
+
+    words = re.findall(r"[a-z']+|[\u0900-\u097f]+", normalise(text))
+    devanagari = sum(1 for w in words if "\u0900" <= w[0] <= "\u097f")
+    latin = [w for w in words if w[0].isascii()]
+    if words and devanagari >= len(latin):
+        return "hi"
+    return "hinglish" if any(w in _HINGLISH_WORDS for w in latin) else "en"
+
+
+_REPLY_LANGUAGE = {
+    "hi": "Hindi in Devanagari script",
+    "hinglish": "Roman-script Hinglish (Hindi words in English letters)",
+    "en": "English",
+}
+
+
+def reply_language_line(question: str) -> str:
+    """Note line fixing the reply language from the question, not the memory."""
+
+    language = _REPLY_LANGUAGE[question_language(question)]
+    return f"Reply language: the owner asked in {language}; answer in {language}."
+
+
 class QueryEncoder(Protocol):
     """The part of a sentence-embedding encoder the engine needs."""
 
@@ -256,10 +328,15 @@ class ContextEngine:
         passages: Iterable[Passage],
         *,
         encoder: QueryEncoder | None = None,
-        max_hits: int = DEFAULT_MAX_HITS,
+        max_hits: int | None = None,
+        settings: EngineSettings | None = None,
     ) -> None:
-        if max_hits < 1:
-            raise ValueError("max_hits must be positive")
+        settings = settings or EngineSettings()
+        if max_hits is not None:
+            if max_hits < 1:
+                raise ValueError("max_hits must be positive")
+            settings = dataclasses.replace(settings, max_hits=max_hits)
+        self._settings = settings
         latest: dict[str, Passage] = {}
         for passage in passages:
             if passage.speaker != "owner" or not passage.text.strip():
@@ -271,7 +348,7 @@ class ContextEngine:
         self._passages = sorted(
             latest.values(), key=lambda p: (p.said_on, p.passage_id)
         )
-        self._max_hits = max_hits
+        self._max_hits = settings.max_hits
         self._db = sqlite3.connect(":memory:")
         self._db.execute(
             f'CREATE VIRTUAL TABLE passage_fts USING fts5(text, tokenize="{_TOKENIZER}")'
@@ -296,6 +373,10 @@ class ContextEngine:
     @property
     def passages(self) -> tuple[Passage, ...]:
         return tuple(self._passages)
+
+    @property
+    def settings(self) -> EngineSettings:
+        return self._settings
 
     @property
     def dense(self) -> bool:
@@ -323,7 +404,7 @@ class ContextEngine:
             return []
         query = np.asarray(self._encoder.encode_query(text), dtype=np.float32)
         scores = self._vectors @ query
-        order = np.argsort(-scores, kind="stable")[:LIST_DEPTH]
+        order = np.argsort(-scores, kind="stable")[: self._settings.dense_depth]
         return [int(i) for i in order]
 
     def _lists(
@@ -346,7 +427,13 @@ class ContextEngine:
             lists.append(("previous turn", 0.6, self._fts(_match_any(context))))
         if self._vectors is not None:
             dense_text = f"{previous}\n{question}" if previous else question
-            lists.append(("meaning", 1.0, self._dense(dense_text)))
+            if self._settings.dense_synonyms:
+                extra = [t for t in concept_terms(words) if t.isascii()]
+                if extra:
+                    dense_text = f"{dense_text}\n({' '.join(extra)})"
+            lists.append(
+                ("meaning", self._settings.dense_weight, self._dense(dense_text))
+            )
         return lists
 
     # -- search ---------------------------------------------------------------
@@ -395,7 +482,7 @@ class ContextEngine:
         reasons: dict[int, list[str]],
         question_words: set[str],
     ) -> None:
-        base = scores[seed] * 0.5
+        base = scores[seed] * self._settings.hop_weight
         passage = self._passages[seed]
         if passage.project != "personal":
             same = [
@@ -424,8 +511,15 @@ class ContextEngine:
 
     # -- note -----------------------------------------------------------------
     @staticmethod
-    def render_note(hits: Sequence[EvidenceHit], *, owner_name: str, today: str) -> str:
-        """The note handed to the voice model: verbatim lines, oldest first."""
+    def render_note(
+        hits: Sequence[EvidenceHit],
+        *,
+        owner_name: str,
+        today: str,
+        question: str | None = None,
+    ) -> str:
+        """The note handed to the voice model: verbatim lines, oldest first,
+        then the reply language decided from the question when one is given."""
 
         header = (
             f"Today is {today}. Memory: things {owner_name} told JARVIS earlier, "
@@ -439,6 +533,8 @@ class ContextEngine:
             lines.append(f"- said on {p.said_on} (project: {p.project}): {p.text}")
         if not hits:
             lines.append("- (nothing relevant found)")
+        if question is not None:
+            lines.append(reply_language_line(question))
         return "\n".join(lines)
 
 

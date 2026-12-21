@@ -5,7 +5,9 @@
 # measures the search alone with no Gemini call. Meaning search uses the local
 # Qwen3 embedding model only if it is already downloaded (-Dense on may
 # download it, about 1.2 GB once; -Dense off skips it). -BillingProbe adds the
-# four-turn Live billing probe. Uses the existing GOOGLE_API_KEY.
+# four-turn Live billing probe. With retrieved evidence a settings sweep runs
+# first (search only, no Gemini call) and the best settings are used; -NoSweep
+# keeps the defaults. Uses the existing GOOGLE_API_KEY.
 # Exact local commit only: no install, merge, activation or change to
 # E:\Jarvis\App's checkout, profile or memory. Fictional data only; the
 # held-out owner is not asked.
@@ -20,7 +22,8 @@ param(
     [ValidateSet("retrieved", "gold")][string]$Evidence = "retrieved",
     [ValidateSet("auto", "on", "off")][string]$Dense = "auto",
     [switch]$RetrievalOnly,
-    [switch]$BillingProbe
+    [switch]$BillingProbe,
+    [switch]$NoSweep
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -57,6 +60,7 @@ Write-Host "Fictional questions only; nothing is executed and no memory is read 
 $src = Join-Path $source "src"
 $argsList = @("--out", $out, "--models", $Models, "--interval", "$Interval", "--evidence", $Evidence, "--dense", $Dense)
 if ($BillingProbe) { $argsList += "--billing-probe" }
+if (($Evidence -eq "retrieved" -or $RetrievalOnly) -and -not $NoSweep) { $argsList += "--sweep" }
 if ($RetrievalOnly) { $argsList += "--retrieval-only" }
 if ($Questions) { $argsList += @("--questions", $Questions) }
 $runner = Join-Path $source "tools\windows\context_oracle.py"
