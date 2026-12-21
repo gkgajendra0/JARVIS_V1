@@ -27,7 +27,9 @@ BASELINE_TOOLS = frozenset({"enter_standby"})
 PROJECT_TOOLS = frozenset(
     {"prepare_project_turn", "search_project_history", "forget_saved_history"}
 )
-PROJECT_MEMORY_TOOLS = frozenset({"enter_standby"}) | PROJECT_TOOLS
+# recall (jarvis.voice.recall_tool) is the single memory read; it replaces
+# search_project_history and read_personal_context_for_question when on.
+PROJECT_MEMORY_TOOLS = frozenset({"enter_standby", "recall"}) | PROJECT_TOOLS
 # --personal-context only: the production read-only personal tools. Memory
 # writes (remember/correct/forget) stay withheld and automatic learning is not
 # started (automatic_learning=False) unless --personal-learning opts in; facts
