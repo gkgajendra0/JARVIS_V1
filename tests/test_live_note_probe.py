@@ -62,12 +62,20 @@ class _Session:
                         server_content=None,
                     )
                 )
+                # Like the service: the tool-call turn ends with an empty
+                # turn_complete before the answer turn starts.
+                await self._queue.put(_msg(turn_complete=True))
             else:
                 await self._answer()
 
     async def receive(self):
+        # Like the SDK: one call yields messages until a turn or tool call ends.
         while True:
-            yield await self._queue.get()
+            message = await self._queue.get()
+            yield message
+            content = message.server_content
+            if message.tool_call or (content and content.turn_complete):
+                return
 
 
 def _msg(*, input_text=None, output_text=None, audio=False, turn_complete=False):
@@ -150,6 +158,7 @@ def test_probe_modes_and_report(tmp_path, monkeypatch):
     text = probe.report(outcomes)
     assert "| jimny | during | PASS |" in text and "- during: 1/1" in text
     assert "recall called in 1/1 tool sessions" in text
+    assert tool.reply_after_tool_ms is not None and "after the recall call" in text
     assert probe.DEFAULT_MODES == ("none", "before", "tool")
 
 

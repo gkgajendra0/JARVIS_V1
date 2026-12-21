@@ -137,6 +137,7 @@ class Outcome:
     tool_called: bool | None = None
     tool_at_s: float | None = None
     tool_question: str = ""
+    reply_after_tool_ms: float | None = None
     interrupted: bool = False
     error: str | None = None
     events: list[str] = field(default_factory=list)
@@ -241,36 +242,42 @@ async def run_case(client, case: Case, mode: str, pcm: bytes, *, clock=time.mono
                 await session.send_tool_response(function_responses=responses)
 
     async def receive():
-        async for message in session.receive():
-            if message.tool_call:
-                await answer_tool(message.tool_call)
-                continue
-            content = message.server_content
-            if content is None:
-                continue
-            if content.input_transcription and content.input_transcription.text:
-                heard.append(content.input_transcription.text)
-                if not first_transcript.is_set():
-                    outcome.first_transcript_s = at()
-                    outcome.events.append(f"{at():.2f}s first transcript")
-                    first_transcript.set()
-            if content.output_transcription and content.output_transcription.text:
-                answer.append(content.output_transcription.text)
-            if (
-                content.model_turn
-                and content.model_turn.parts
-                and outcome.first_reply_audio_s is None
-                and any(p.inline_data for p in content.model_turn.parts)
-            ):
-                outcome.first_reply_audio_s = at()
-                outcome.events.append(f"{at():.2f}s first reply audio")
-            if content.interrupted:
-                outcome.interrupted = True
-                outcome.events.append(f"{at():.2f}s interrupted")
-            if content.turn_complete:
-                outcome.events.append(f"{at():.2f}s turn complete")
-                done.set()
-                return
+        # The SDK's receive() stops at the end of each model turn (a tool call
+        # ends one too), so listen again until the answer's turn is complete.
+        while not done.is_set():
+            async for message in session.receive():
+                if message.tool_call:
+                    await answer_tool(message.tool_call)
+                    continue
+                content = message.server_content
+                if content is None:
+                    continue
+                if content.input_transcription and content.input_transcription.text:
+                    heard.append(content.input_transcription.text)
+                    if not first_transcript.is_set():
+                        outcome.first_transcript_s = at()
+                        outcome.events.append(f"{at():.2f}s first transcript")
+                        first_transcript.set()
+                if content.output_transcription and content.output_transcription.text:
+                    answer.append(content.output_transcription.text)
+                if (
+                    content.model_turn
+                    and content.model_turn.parts
+                    and outcome.first_reply_audio_s is None
+                    and any(p.inline_data for p in content.model_turn.parts)
+                ):
+                    outcome.first_reply_audio_s = at()
+                    outcome.events.append(f"{at():.2f}s first reply audio")
+                if content.interrupted:
+                    outcome.interrupted = True
+                    outcome.events.append(f"{at():.2f}s interrupted")
+                if content.turn_complete:
+                    outcome.events.append(f"{at():.2f}s turn complete")
+                    spoke = bool(answer) or outcome.first_reply_audio_s is not None
+                    if mode == "tool" and not spoke:
+                        continue  # the tool-call turn; the answer comes next
+                    done.set()
+                    return
 
     if mode == "tool":
         outcome.tool_called = False
@@ -318,6 +325,10 @@ async def run_case(client, case: Case, mode: str, pcm: bytes, *, clock=time.mono
             receiver.cancel()
     outcome.answer = " ".join("".join(answer).split())
     outcome.heard = " ".join("".join(heard).split())
+    if outcome.first_reply_audio_s is not None and outcome.tool_at_s is not None:
+        outcome.reply_after_tool_ms = round(
+            (outcome.first_reply_audio_s - outcome.tool_at_s) * 1000
+        )
     if outcome.first_reply_audio_s is not None and speech_end is not None:
         outcome.reply_after_speech_end_ms = round(
             (outcome.first_reply_audio_s - speech_end) * 1000
@@ -385,6 +396,14 @@ def report(outcomes) -> str:
             called = sum(bool(o.tool_called) for o in rows)
             lines.append("")
             lines.append(f"- recall called in {called}/{len(rows)} tool sessions")
+            waits = sorted(
+                o.reply_after_tool_ms for o in rows if o.reply_after_tool_ms is not None
+            )
+            if waits:
+                lines.append(
+                    f"- reply audio after the recall call: median {waits[len(waits) // 2]} ms, "
+                    f"max {waits[-1]} ms"
+                )
         if rows:
             lines.append("")
             lines.append(f"- {mode}: {sum(o.passed for o in rows)}/{len(rows)}")
