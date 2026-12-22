@@ -103,6 +103,8 @@ PERSISTABLE_SETTINGS = frozenset(
         "JARVIS_POCKET3_RESEND_COOLDOWN_SECONDS",
         "JARVIS_OPA_PATH",
         "JARVIS_WINDOWS_HELLO_HELPER",
+        # hello (default) | spoken | session (no Windows Hello in daily use).
+        "JARVIS_OWNER_VERIFICATION",
     }
 )
 
