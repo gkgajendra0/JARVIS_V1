@@ -13,6 +13,7 @@ from .database import SqlCipherMemoryDatabaseFactory
 from .lifecycle import MemoryLifecycleService
 from .project_conversation_store import ProjectConversationStore
 from .query import CanonicalMemoryReader
+from .recall_gaps import RecallGapStore
 from .retrieval import SemanticRetrievalService
 from .service import MemoryService
 from .worker import SerialConnectionWorker
@@ -45,6 +46,7 @@ class MemoryRuntime:
         self.project_conversations = ProjectConversationStore(
             writer=writer, reader=reader
         )
+        self.recall_gaps = RecallGapStore(writer=writer, reader=reader)
         self._writer = writer
         self._reader = reader
         # None means fail closed; no voice callback may guess a generation.

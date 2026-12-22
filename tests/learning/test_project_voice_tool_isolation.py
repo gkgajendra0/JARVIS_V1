@@ -65,18 +65,23 @@ def fake_tools(names):
 @pytest.mark.parametrize("baseline", [True, False])
 def test_lab_modes_expose_only_their_exact_tools(baseline):
     allowlist = lab_tool_allowlist(baseline=baseline)
-    offered = fake_tools(PRODUCTION_ACTION_TOOLS | {"enter_standby"} | PROJECT_TOOLS)
+    offered = fake_tools(
+        PRODUCTION_ACTION_TOOLS | {"enter_standby", "recall"} | PROJECT_TOOLS
+    )
     offered.append(SimpleNamespace())  # a tool without a declared id
     kept = {tool.id for tool in restrict_tools(offered, allowlist)}
     assert kept == set(allowlist)
     assert not kept & PRODUCTION_ACTION_TOOLS
-    expected = {"enter_standby"} if baseline else {"enter_standby", *PROJECT_TOOLS}
+    expected = (
+        {"enter_standby"} if baseline else {"enter_standby", "recall", *PROJECT_TOOLS}
+    )
     assert kept == expected
 
 
 def test_allowlists_are_disjoint_from_every_action_tool():
     assert BASELINE_TOOLS == frozenset({"enter_standby"})
-    assert PROJECT_MEMORY_TOOLS == BASELINE_TOOLS | PROJECT_TOOLS
+    # recall is the single read-only memory tool (jarvis.voice.recall_tool).
+    assert PROJECT_MEMORY_TOOLS == BASELINE_TOOLS | PROJECT_TOOLS | {"recall"}
     assert PROJECT_TOOLS == {
         "prepare_project_turn",
         "search_project_history",

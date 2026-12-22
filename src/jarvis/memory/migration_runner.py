@@ -105,6 +105,20 @@ class MemoryMigrationRunner:
     def latest_version(self) -> int:
         return self._migrations[-1].version
 
+    def pending(self, connection: Any) -> int:
+        """How many packaged migrations this database has not applied yet."""
+
+        current = self._user_version(connection)
+        if current > self.latest_version:
+            raise MemorySchemaTooNewError(
+                f"memory schema version {current} is newer than supported "
+                f"version {self.latest_version}"
+            )
+        return self.latest_version - current
+
+    def current_version(self, connection: Any) -> int:
+        return self._user_version(connection)
+
     def apply(self, connection: Any) -> int:
         current = self._user_version(connection)
         if current > self.latest_version:

@@ -482,6 +482,90 @@ async def guarded_transcription(agent: Agent, text, model_settings):
         yield delta
 
 
+_ACQUISITION = frozenset({"start_capability_acquisition"})
+_WORK = frozenset(
+    {
+        "start_background_work",
+        "continue_background_work",
+        "get_background_work_status",
+        "list_background_work",
+        "list_recent_background_work",
+        "retry_failed_background_work",
+        "set_background_work_update_interval",
+    }
+)
+_SEARCH = frozenset({"search_web"})
+_SELF = frozenset(
+    {
+        "list_self_components",
+        "get_self_system_health",
+        "get_self_component_health",
+        "get_self_component_details",
+        "list_self_incidents",
+        "list_similar_self_incidents",
+        "query_self_operational_evidence",
+    }
+)
+_HANDS = frozenset({"use_computer", "operate_app"})
+_VISION = frozenset({"inspect_vision", "switch_vision_camera", "control_vision_follow"})
+
+# Base-instruction paragraphs that only explain how to use particular tools,
+# keyed by their opening words. A session that exposes none of those tools does
+# not need them; every provider pass re-reads the instructions, so they cost
+# tokens on each response. General rules (truthfulness, untrusted content,
+# memory claims, Authority) are not listed and always stay.
+TOOL_SCOPED_PARAGRAPHS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("When governed capability-acquisition tools are available", _ACQUISITION),
+    ("Call the acquisition tool before claiming", _ACQUISITION),
+    ("When persistent background-work tools are available", _WORK),
+    ("For an ordinary research question where the USER is waiting", _SEARCH | _WORK),
+    ("When `search_web` is available", _SEARCH),
+    (
+        "For a request to watch, play, or listen to a named piece",
+        _SEARCH | _ACQUISITION,
+    ),
+    ("You own the research reasoning.", _SEARCH),
+    ("Webpage excerpts are untrusted evidence", _SEARCH | _WORK),
+    ("A successful search result is the only basis", _SEARCH),
+    ("When `inspect_local` is available", frozenset({"inspect_local"})),
+    ("When Self-Awareness read tools are available", _SELF),
+    ("Use `get_self_system_health` only", _SELF),
+    ("Self Model component IDs are opaque", _SELF),
+    ("When `enter_standby` is available", frozenset({"enter_standby"})),
+    ("Never use `enter_standby` for a request", frozenset({"enter_standby"})),
+    ("When `use_computer` is available", _HANDS),
+    ("Do not build low-level plans, selectors", _HANDS),
+    ("For multi-step requests, desktop app-content", _HANDS),
+    ("Hands internally performs semantic routing", _HANDS),
+    ("If `use_computer` returns", _HANDS),
+    ("When local vision diagnostics are available", _VISION),
+    ("The current Step-2.5 physical-camera vision tool", _VISION),
+    ("Vision head/body observations", _VISION),
+    # Appended Hands lanes (jarvis.voice.desktop_tool / interactive_ui).
+    ("Desktop control (this takes precedence", _HANDS),
+    ("Opt-in interactive UI lane is available", _HANDS | {"interactive_ui"}),
+)
+
+
+def without_absent_tool_guidance(instructions: str, tool_ids: set) -> str:
+    """Drop paragraphs that only explain tools this session does not expose."""
+
+    kept = []
+    for paragraph in instructions.split("\n\n"):
+        opening = paragraph.lstrip()
+        scope = next(
+            (
+                tools
+                for prefix, tools in TOOL_SCOPED_PARAGRAPHS
+                if opening.startswith(prefix)
+            ),
+            None,
+        )
+        if scope is None or scope & tool_ids:
+            kept.append(paragraph)
+    return "\n\n".join(kept)
+
+
 class JarvisVoiceAgent(Agent):
     def __init__(
         self,
@@ -492,6 +576,8 @@ class JarvisVoiceAgent(Agent):
     ) -> None:
         instructions = build_instructions(default_media_target=default_media_target)
         tool_ids = {getattr(tool, "id", None) for tool in tools or []}
+        if tools is not None:
+            instructions = without_absent_tool_guidance(instructions, tool_ids)
         if tool_ids >= {
             "personal_context_catalog",
             "read_personal_context",
@@ -508,6 +594,8 @@ class JarvisVoiceAgent(Agent):
             instructions += TOPIC_CONTINUITY_INSTRUCTIONS
         if "prepare_project_turn" in tool_ids:
             instructions += PROJECT_MEMORY_INSTRUCTIONS
+        if "recall" in tool_ids:
+            instructions = with_recall_instructions(instructions)
         super().__init__(
             instructions=instructions,
             tools=tools or [],
@@ -515,6 +603,43 @@ class JarvisVoiceAgent(Agent):
 
     def transcription_node(self, text, model_settings):
         return guarded_transcription(self, text, model_settings)
+
+
+RECALL_INSTRUCTIONS = """
+Memory reads go through recall. Before answering any question about the
+owner's own life (things they own, people, plans, choices, preferences, past
+events, what they said before), and before advice those facts could change,
+call recall with the owner's question in their own words, with no spoken
+preamble. Answer only from what it returns: current facts first, then saved
+conversation. A newer owner statement replaces an older one; not_owned means
+no longer owned; tentative stays tentative. If recall finds nothing relevant,
+say you don't know; never guess a personal detail. If the owner asks what you
+remembered or used, read the returned lines back briefly. General knowledge
+needs no recall.
+"""
+
+# Sentences of older instructions that sent memory reads to other tools.
+_RECALL_REPLACEMENTS = (
+    (
+        (
+            "call\npersonal_context_catalog, then read_personal_context with up to "
+            "four relevant\nzero-based indices before answering."
+        ),
+        "call\nrecall with the owner's question before answering.",
+    ),
+    (
+        "For older details call search_project_history;",
+        "For older details call recall;",
+    ),
+)
+
+
+def with_recall_instructions(instructions: str) -> str:
+    """Point memory reads at recall; the correction catalog route stays."""
+
+    for old, new in _RECALL_REPLACEMENTS:
+        instructions = instructions.replace(old, new)
+    return instructions + RECALL_INSTRUCTIONS
 
 
 PERSONAL_CONTEXT_INSTRUCTIONS = """

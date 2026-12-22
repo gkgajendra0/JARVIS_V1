@@ -656,7 +656,22 @@ class PersonalContextSession:
     async def query_for_question(self, requests: object) -> dict[str, object]:
         return annotate_lookup(await self._query_for_question(requests), requests)
 
-    async def _query_for_question(self, requests: object) -> dict[str, object]:
+    async def recall_for_question(self, choose) -> dict[str, object]:
+        """The recall path: the application, not the model, picks the scopes.
+
+        ``choose(snapshot, question)`` returns candidate request lists in order
+        of preference (each one to four requests, validated exactly like a
+        model's request: a target_quote must be words of the current question).
+        The first candidate whose projection selects facts is released through
+        the same question-bound read, budget and staleness checks as
+        ``query_for_question``; nothing else is released.
+        """
+
+        return await self._query_for_question(None, choose=choose)
+
+    async def _query_for_question(
+        self, requests: object, *, choose=None
+    ) -> dict[str, object]:
         async with self._context_lock:
             if (
                 not self._closed
@@ -703,12 +718,16 @@ class PersonalContextSession:
                     if self._query_attempts >= 3:
                         return {"status": "invalid_selection"}
                     self._query_attempts += 1
-                try:
-                    parsed = parse_context_requests(
-                        requests, question=self._latest_turn().text
-                    )
-                except ValueError:
-                    return {"status": "invalid_selection"}
+                question = self._latest_turn().text
+                if choose is None:
+                    try:
+                        parsed = parse_context_requests(requests, question=question)
+                    except ValueError:
+                        return {"status": "invalid_selection"}
+                elif self._release_path == "query":
+                    parsed = self._query_requests  # already released this turn
+                else:
+                    parsed = None  # chosen below, from the authorized snapshot
                 if self._release_path == "query":
                     if parsed != self._query_requests:
                         return {"status": "invalid_selection"}
@@ -721,7 +740,14 @@ class PersonalContextSession:
                     if not await current_read():
                         self.close()
                         return {"status": "denied"}
-                    projection = project_personal_context(snapshot, parsed)
+                    if parsed is None:
+                        parsed, projection = _first_selected(
+                            snapshot, choose(snapshot, question), question
+                        )
+                        if parsed is None:
+                            return {"status": "no_match", "facts": []}
+                    else:
+                        projection = project_personal_context(snapshot, parsed)
                     if projection.status != "selected":
                         result = {"status": projection.status, "facts": []}
                         if projection.reason is not None:
@@ -1277,6 +1303,23 @@ _TOPIC_CONTEXT_SCHEMA = {
         },
     },
 }
+
+
+def _first_selected(snapshot, candidates, question):
+    """The first application-chosen request list whose projection selects
+    facts, validated like a model request; (None, None) when none does."""
+
+    for candidate in candidates or ():
+        try:
+            parsed = parse_context_requests(
+                [r.model_dump(exclude_unset=True) for r in candidate], question=question
+            )
+        except (ValueError, TypeError):
+            continue
+        projection = project_personal_context(snapshot, parsed)
+        if projection.status == "selected":
+            return parsed, projection
+    return None, None
 
 
 class PersonalContextAgentTools:

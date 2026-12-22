@@ -184,3 +184,69 @@ async def test_latest_matching_correction_survives_many_more_specific_old_source
     finally:
         await reader.close()
         await writer.close()
+
+
+@pytest.mark.asyncio
+async def test_relevance_candidates_reach_an_old_answer_behind_many_new_matches(
+    tmp_path, authority_parts
+):
+    """recall reads matches in BM25 order, then re-ranks them itself; the
+    default newest-evidence order would fill every slot with recent chatter."""
+    from jarvis.voice.project_voice import RECALL_CANDIDATES, _best_sources
+
+    _, store, selection, permit, writer, reader, issuer, grant = await setup_store(
+        tmp_path, authority_parts
+    )
+    access = ProjectArchiveAccess(store, authority=issuer, grant=grant)
+    values = [
+        event("options", text="Bathroom ki tiles: Italian marble ya ceramic."),
+        event("decision", text="Bathroom tiles mein marble mehenga hai, nahi lenge."),
+        *[
+            event(f"chatter-{i}", text=f"Aaj kitchen mein {i} cheezein dekhi.")
+            for i in range(30)
+        ],
+        event("assistant-echo", text="Ceramic tiles noted.", role="assistant"),
+    ]
+    try:
+        for revision, value in enumerate(values):
+            value = replace(
+                value,
+                accepted_at=value.accepted_at + timedelta(seconds=revision),
+                request_id=value.event_id,
+            )
+            await store.append_event(
+                selection,
+                value,
+                permit=permit(
+                    "admit", store.append_material(selection, value, revision), value
+                ),
+                expected_revision=revision,
+            )
+            issuer.release_source(grant, value.event_id)
+        query = "kitchen bathroom tiles"
+        newest = await access.snapshot(
+            selection, query=query, limit=8, project_wide=True
+        )
+        # The default order keeps the newest and the single best match per
+        # role, then fills by recency: one of the two needed rows is lost.
+        newest_ids = {s.event.event_id for s in newest.sources}
+        assert not {"options", "decision"} <= newest_ids
+        relevant = await access.snapshot(
+            selection,
+            query=query,
+            limit=RECALL_CANDIDATES,
+            project_wide=True,
+            relevance=True,
+        )
+        relevant_ids = {s.event.event_id for s in relevant.sources}
+        assert {"options", "decision"} <= relevant_ids
+        best = _best_sources(
+            relevant.sources, "Bathroom mein kaunsi tiles lagengi?", None
+        )
+        assert {s.event.event_id for s in best[:2]} == {"options", "decision"}
+        assert all(s.event.role == "user" for s in best)
+        with pytest.raises(ValueError):
+            await access.snapshot(selection, project_wide=True, relevance=True)
+    finally:
+        await writer.close()
+        await reader.close()

@@ -180,6 +180,9 @@ def verify_memory_database(
 class _NoMigrationForTests:
     """Opens a database at its current version (tests and diagnostics only)."""
 
+    def pending(self, connection: Any) -> int:
+        return 0  # nothing is applied, so nothing needs a backup first
+
     def apply(self, connection: Any) -> int:
         return int(connection.execute("PRAGMA user_version").fetchone()[0])
 

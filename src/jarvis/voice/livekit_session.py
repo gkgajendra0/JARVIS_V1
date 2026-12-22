@@ -15,6 +15,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as google_types
 from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
     AgentSession,
     CloseEvent,
     CloseReason,
@@ -136,7 +137,10 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             voice=config.gemini_realtime_voice,
             state=transport_state,
             admission=admission,
-            client_factory=lambda: genai.Client(api_key=resolve_target_api_key(target)),
+            client_factory=lambda: genai.Client(
+                api_key=resolve_target_api_key(target),
+                http_options=gemini_http_options(),
+            ),
         )
         return GuardedGeminiRealtimeModel(model, transport_state)
     if target is not None and target.provider_id != config.ai_provider:
@@ -168,6 +172,9 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
                     sliding_window=google_types.SlidingWindow()
                 )
             )
+        options["http_options"] = gemini_http_options(
+            options.get("conn_options", DEFAULT_API_CONNECT_OPTIONS).timeout
+        )
         # Model-initiated generations must not cancel executing tools
         # (livekit/agents#8003); see JarvisGeminiRealtimeSession below.
         model = realtime_model_class(google.realtime.RealtimeModel)(
@@ -1037,6 +1044,23 @@ class JarvisGeminiRealtimeSession(google_realtime_api.RealtimeSession):
 
 def _no_barge_in() -> None:
     return None
+
+
+def gemini_http_options(timeout_s: float = DEFAULT_API_CONNECT_OPTIONS.timeout):
+    """HTTP options carrying the shared TLS context (jarvis.voice.gemini_tls),
+    with the plugin's own default timeout.
+
+    google-genai builds up to three contexts per client: httpx reads
+    ``verify``; aiohttp and the Live websocket read ``ssl`` from the async
+    arguments. Each library keeps only the keys it accepts."""
+    from jarvis.voice.gemini_tls import shared_ssl_context
+
+    context = shared_ssl_context()
+    return google_types.HttpOptions(
+        timeout=int(timeout_s * 1000),
+        client_args={"verify": context},
+        async_client_args={"verify": context, "ssl": context},
+    )
 
 
 class JarvisGeminiRealtimeModel(google.realtime.RealtimeModel):
