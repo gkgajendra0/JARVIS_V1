@@ -38,8 +38,22 @@ CONFIRMATION_REQUIRED = "spoken_confirmation_required"
 CONFIRM_WINDOW_SECONDS = 60.0
 
 
+# "session": no Windows Hello at all in daily use (owner decision 22 Dec 2026).
+# Spoken-mode trust plus: fresh owner consent is the active, unlocked Windows
+# session itself (SessionOwnerVerifier), except consequential Hands steps,
+# which still take a spoken yes.
+SESSION_MODE = "session"
+
+
+def owner_verification_mode() -> str:
+    mode = os.environ.get(OWNER_VERIFICATION_ENV, "").strip().lower()
+    return mode if mode in {"spoken", SESSION_MODE} else "hello"
+
+
 def spoken_owner_verification() -> bool:
-    return os.environ.get(OWNER_VERIFICATION_ENV, "").strip().lower() == "spoken"
+    """True in both Hello-free modes: the unlocked session stands in for Hello's
+    once-per-session trust."""
+    return owner_verification_mode() in {"spoken", SESSION_MODE}
 
 
 def request_key(proposal: ActionProposal) -> str:
@@ -268,3 +282,62 @@ def is_spoken_yes(text: str) -> bool:
     return all(word in _YES for word in words) and any(
         word in _AFFIRM_CORE for word in words
     )
+
+
+class SessionOwnerVerifier:
+    """StrongVerifier for ``JARVIS_OWNER_VERIFICATION=session``: no prompt.
+
+    The Authority bridge checks that the owner's Windows session is active and
+    unlocked before and after every action; that session is the consent. OPA
+    policy, permits, audit and the session checks are unchanged. Still not
+    granted here:
+
+    * consequential Hands steps (``owner_confirmation`` targets: save, send,
+      delete, Enter) and any other CRITICAL action outside the owner's own
+      memory: a spoken yes, exactly as in spoken mode;
+    * development-only actions (self-modification, policy or audit changes).
+    """
+
+    verifier_id = "unlocked-windows-session-v1"
+
+    def __init__(self, spoken: SpokenConfirmationVerifier | None = None) -> None:
+        self._spoken = spoken or SpokenConfirmationVerifier()
+
+    def verify(
+        self, *, proposal: ActionProposal, session_id: str
+    ) -> StrongVerificationResult:
+        from .risk import RiskClassifier
+        from .types import RiskClass
+
+        def result(status, reason=""):
+            return StrongVerificationResult(
+                status=status,
+                verifier_id=self.verifier_id,
+                verification_id=(
+                    str(uuid.uuid4())
+                    if status is StrongVerificationStatus.VERIFIED
+                    else None
+                ),
+                proposal_fingerprint=proposal.fingerprint,
+                session_id=session_id,
+                reason_codes=(reason,) if reason else (),
+            )
+
+        if proposal.session_id != session_id:
+            return result(StrongVerificationStatus.ERROR, "session_mismatch")
+        if not proposal.has_valid_fingerprint():
+            return result(StrongVerificationStatus.ERROR, "proposal_integrity_invalid")
+        risk = RiskClassifier().classify(proposal.attributes).risk_class
+        if risk >= RiskClass.RESTRICTED_DEV_ONLY:
+            return result(StrongVerificationStatus.FAILED, "development_only")
+        try:
+            target = json.loads(proposal.target_json)
+        except ValueError:
+            target = None
+        consequential = isinstance(target, dict) and bool(
+            target.get("owner_confirmation")
+        )
+        own_memory = proposal.capability.startswith("memory:")
+        if consequential or (risk >= RiskClass.CRITICAL and not own_memory):
+            return self._spoken.verify(proposal=proposal, session_id=session_id)
+        return result(StrongVerificationStatus.VERIFIED)

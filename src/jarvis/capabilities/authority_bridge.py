@@ -23,8 +23,10 @@ from jarvis.authority.session import (
     WindowsWtsSessionProvider,
 )
 from jarvis.authority.spoken_confirmation import (
+    SESSION_MODE,
+    SessionOwnerVerifier,
     SpokenConfirmationVerifier,
-    spoken_owner_verification,
+    owner_verification_mode,
 )
 from jarvis.authority.strong_approval import StrongApprovalService
 from jarvis.authority.types import (
@@ -120,7 +122,10 @@ class CapabilityAuthorityBroker:
         # Owner decision 19 Dec 2026: hands-free mode replaces Windows Hello
         # with the unlocked Windows session plus a spoken yes for consequential
         # requests (jarvis.authority.spoken_confirmation).
-        self._spoken_owner = spoken_owner_verification()
+        # Owner decision 22 Dec 2026: JARVIS_OWNER_VERIFICATION=session also
+        # replaces Hello's fresh-consent prompts (SessionOwnerVerifier).
+        self._owner_mode = owner_verification_mode()
+        self._spoken_owner = self._owner_mode in {"spoken", SESSION_MODE}
         # (windows_session_id, user_sid_hash, generation) -> expiry
         self._runtime_trust: tuple[tuple[object, ...], float] | None = None
         self._owns_session_provider = session_provider is None
@@ -194,7 +199,9 @@ class CapabilityAuthorityBroker:
             self._strong = StrongApprovalService(
                 approvals=approvals,
                 verifier=(
-                    SpokenConfirmationVerifier()
+                    SessionOwnerVerifier()
+                    if self._owner_mode == SESSION_MODE
+                    else SpokenConfirmationVerifier()
                     if self._spoken_owner
                     else WindowsHelloVerifier()
                 ),
