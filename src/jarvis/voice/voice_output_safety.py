@@ -277,6 +277,8 @@ def non_user_facing_reason(text: str) -> str | None:
     stripped = (text or "").strip()
     if not stripped:
         return "empty"
+    if strip_markup_artifacts(stripped) != stripped:
+        return "transcription_markup"
     folded = stripped.casefold()
     for marker in _INTERNAL_MARKERS:
         if marker in folded:
@@ -310,7 +312,13 @@ def is_user_facing(text: str) -> bool:
 
 # Content that is internal by what it SAYS (not merely long or empty).
 _INTERNAL_REASONS = frozenset(
-    {"internal_marker", "reasoning_trace", "meta_narration", "instruction_echo"}
+    {
+        "internal_marker",
+        "reasoning_trace",
+        "meta_narration",
+        "instruction_echo",
+        "transcription_markup",
+    }
 )
 
 
@@ -322,6 +330,32 @@ def internal_text_reason(text: str) -> str | None:
     return reason if reason in _INTERNAL_REASONS else None
 
 
+# Markup that Gemini's output transcription occasionally carries in front of
+# what was actually spoken, e.g. '00:20.940" src="file:///tmp/…/output_change.wav"/>'
+# + newline + 'Yes?' (owner PC, 22 Dec 2026; 0.72 s of audio, only "Yes?" heard).
+# A spoken reply never contains attribute markup, a closing '/>' or a file URL.
+_MARKUP_LINE = re.compile(
+    r"""(?mx)^[^\n]*(?:
+        \b[a-z][\w-]*\s*=\s*["'][^"'\n]*["']\s*/?>   # attr="…"> or attr="…"/>
+      | ["']\s*/>                                     # cut-off attribute, then />
+      | \bfile:/{2,3}\S+                               # local file URL
+    )[^\n]*$"""
+)
+_TAG = re.compile(r"</?[a-z][\w:-]*(?:\s[^<>\n]{0,300})?/?>", re.IGNORECASE)
+
+
+def strip_markup_artifacts(text: str) -> str:
+    """``text`` without lines of transcription markup (tags, attributes, file
+    URLs) and without stray tags. Ordinary speech is returned unchanged."""
+
+    original = text or ""
+    cleaned = _TAG.sub(" ", original)  # whole tags first: speech may follow
+    cleaned = _MARKUP_LINE.sub(" ", cleaned)
+    if cleaned == original:
+        return original
+    return _tidy(cleaned)
+
+
 def sanitize_assistant_transcript(text: str) -> tuple[str, str | None]:
     """(user-facing text, why something was removed or rejected).
 
@@ -329,10 +363,13 @@ def sanitize_assistant_transcript(text: str) -> tuple[str, str | None]:
     whole transcript is rejected (returns ""), since it is not what Jarvis
     should have said to the owner.
     """
-    unechoed = _strip_instruction_echoes(text)
+    unmarked = strip_markup_artifacts(text)
+    unechoed = _strip_instruction_echoes(unmarked)
     spoken = strip_self_narration(unechoed)
     labels = []
-    if _normalized(unechoed) != _normalized(text):
+    if unmarked != (text or ""):
+        labels.append("markup_removed")
+    if _normalized(unechoed) != _normalized(unmarked):
         labels.append("instruction_echo_removed")
     if _normalized(spoken) != _normalized(unechoed):
         labels.append("self_narration_removed")
