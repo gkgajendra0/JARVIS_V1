@@ -25,8 +25,11 @@ async def test_actual_factory_accepts_only_typed_current_admission_and_resolves_
     monkeypatch.setenv("GOOGLE_API_KEY", "synthetic-free")
     monkeypatch.setenv("JARVIS_GEMINI_PAID_API_KEY", "synthetic-paid")
 
-    def client(*, api_key):
+    options = []
+
+    def client(*, api_key, http_options=None):
         keys.append(api_key)
+        options.append(http_options)
         return endpoint.client()
 
     monkeypatch.setattr("jarvis.voice.livekit_session.genai.Client", client)
@@ -42,6 +45,7 @@ async def test_actual_factory_accepts_only_typed_current_admission_and_resolves_
         future = session.generate_reply()
         await until(lambda: endpoint.wires)
         assert keys == ["synthetic-paid"]
+        assert options[0].async_client_args["ssl"] is options[0].client_args["verify"]
         future.cancel()
     finally:
         await model.aclose()

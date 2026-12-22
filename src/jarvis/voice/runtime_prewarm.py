@@ -111,7 +111,11 @@ def warm_planner_sdk() -> str:
 def default_tasks(
     capability_runtime: object | None,
 ) -> list[tuple[str, Callable[[], str]]]:
-    tasks: list[tuple[str, Callable[[], str]]] = [("romanizer", warm_romanizer)]
+    from jarvis.voice.gemini_tls import warm_gemini_tls
+
+    tasks: list[tuple[str, Callable[[], str]]] = [
+        ("romanizer", warm_romanizer),
+    ]
     prewarm_authority = getattr(capability_runtime, "prewarm_authority", None)
     if callable(prewarm_authority):
 
@@ -121,6 +125,7 @@ def default_tasks(
 
         tasks.append(("authority", warm_authority))
     tasks += [
+        ("gemini_tls", warm_gemini_tls),
         ("planner_sdk", warm_planner_sdk),
         ("app_catalogue", warm_app_catalogue),
         ("winapp_cli", warm_winapp_cli),
