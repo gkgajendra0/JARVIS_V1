@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import threading
 import time
@@ -46,7 +45,15 @@ SESSION_MODE = "session"
 
 
 def owner_verification_mode() -> str:
-    mode = os.environ.get(OWNER_VERIFICATION_ENV, "").strip().lower()
+    """The persisted machine setting (machine.json) first, then the
+    environment, like every other JARVIS setting; anything else is Hello."""
+    from jarvis.machine_config import configured_text, load_machine_settings
+
+    try:
+        machine = load_machine_settings()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        machine = {}
+    mode = (configured_text(OWNER_VERIFICATION_ENV, machine, "") or "").strip().lower()
     return mode if mode in {"spoken", SESSION_MODE} else "hello"
 
 

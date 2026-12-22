@@ -40,9 +40,22 @@ def _proposal(capability, attributes, target=None, session_id="s1"):
     ("value", "mode"),
     [("", "hello"), ("spoken", "spoken"), ("SESSION", "session"), ("off", "hello")],
 )
-def test_mode_setting(monkeypatch, value, mode):
+def test_mode_setting(monkeypatch, tmp_path, value, mode):
+    monkeypatch.setenv("JARVIS_MACHINE_CONFIG", str(tmp_path / "none.json"))
     monkeypatch.setenv("JARVIS_OWNER_VERIFICATION", value)
     assert owner_verification_mode() == mode
+
+
+def test_machine_json_setting_is_accepted_and_wins(monkeypatch, tmp_path):
+    from jarvis.machine_config import save_machine_settings
+
+    path = tmp_path / "machine.json"
+    save_machine_settings({"JARVIS_OWNER_VERIFICATION": "session"}, path)
+    monkeypatch.setenv("JARVIS_MACHINE_CONFIG", str(path))
+    monkeypatch.delenv("JARVIS_OWNER_VERIFICATION", raising=False)
+    assert owner_verification_mode() == "session"
+    monkeypatch.setenv("JARVIS_OWNER_VERIFICATION", "")
+    assert owner_verification_mode() == "session"
 
 
 @pytest.mark.parametrize(
