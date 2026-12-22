@@ -1096,6 +1096,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Opt-in single-queue native PCM comparison; not qualified for daily use",
     )
     args = parser.parse_args(argv)
+    from jarvis.voice.daily_defaults import apply_daily_defaults
+
+    apply_daily_defaults()
     if args.daily_driver_direct_audio and (
         args.personal_context != "off"
         or args.personal_learning != "off"
