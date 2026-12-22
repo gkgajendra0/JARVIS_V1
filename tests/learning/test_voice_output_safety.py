@@ -394,3 +394,28 @@ def test_markup_is_never_saved_as_a_reply():
     from jarvis.voice.voice_output_safety import non_user_facing_reason
 
     assert non_user_facing_reason(_LIVE_MARKUP) == "transcription_markup"
+
+
+def test_reworded_persona_echo_is_removed_and_the_speech_kept():
+    import jarvis.voice.agent  # noqa: F401 - registers the persona text
+    from jarvis.voice.voice_output_safety import sanitize_assistant_transcript
+
+    # Owner PC, 22 Dec 2026: wake acknowledgement, 0.68 s of audio ("Yes?").
+    live = (
+        "Maintain the persona of GK's discreet personal intelligence speaking in "
+        "a refined, understated British delivery.Yes?"
+    )
+    assert sanitize_assistant_transcript(live) == ("Yes?", "instruction_echo_removed")
+
+
+def test_replies_that_repeat_operational_wording_are_kept():
+    import jarvis.voice.agent  # noqa: F401
+    from jarvis.voice.voice_output_safety import sanitize_assistant_transcript
+
+    for reply in (
+        "Nothing was changed, and the action was not started. You can ask again.",
+        "Good afternoon, sir. All systems are operational.",
+        "Version 3.5 is installed. Done.",
+        "WhatsApp open ho gaya hai.",
+    ):
+        assert sanitize_assistant_transcript(reply) == (reply, None)
