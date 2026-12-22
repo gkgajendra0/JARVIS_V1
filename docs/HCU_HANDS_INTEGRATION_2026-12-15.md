@@ -359,3 +359,18 @@ allowed (identity fix) but rough edges remained. Fixed before merge:
 Defaults unchanged: the HCU engine is used only with
 `JARVIS_HANDS_DESKTOP_ENGINE=hcu`, and spoken owner verification only with
 `JARVIS_OWNER_VERIFICATION=spoken`; Windows Hello remains the default.
+
+## Update 22 Dec 2026: no Windows Hello in daily use
+
+The owner asked to remove the Windows Hello prompts. `JARVIS_OWNER_VERIFICATION=session`
+(`jarvis.authority.spoken_confirmation.SessionOwnerVerifier`) keeps everything
+in spoken mode and also replaces Hello's fresh-consent prompts: the memory
+session at startup and after unlock, personal context, and memory
+correct/forget are granted by the active, unlocked Windows session. OPA policy,
+permits, audit and the per-action Windows session checks are unchanged; a
+locked session still stops everything. Consequential Hands steps
+(save/send/delete/Enter) and other critical actions outside the owner's own
+memory still need a spoken yes; development-only actions are never granted.
+Setup flows with their own verifier (speaker/owner enrollment, promotion,
+engineering change, capability installation) still use Windows Hello.
+Rollback: remove the setting (Hello returns).

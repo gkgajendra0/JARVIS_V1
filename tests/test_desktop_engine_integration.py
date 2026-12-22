@@ -663,9 +663,12 @@ async def test_an_unrelated_app_still_needs_the_owner_to_name_it(world):
     assert world.daemon.inputs == []
 
 
-@pytest.fixture
-def spoken(monkeypatch, tmp_path):
-    """Real Authority + OPA in hands-free mode: no Windows Hello at all."""
+@pytest.fixture(params=["spoken", "session"])
+def spoken(request, monkeypatch, tmp_path):
+    """Real Authority + OPA in hands-free mode: no Windows Hello at all.
+
+    "session" (owner decision 22 Dec 2026) must keep every Hands behaviour of
+    "spoken": consequential steps still need a spoken yes."""
 
     opa = os.environ.get("JARVIS_TEST_OPA_BINARY") or "/home/claude/opa"
     if not Path(opa).is_file():
@@ -678,7 +681,7 @@ def spoken(monkeypatch, tmp_path):
     def no_hello(*_args, **_kwargs):
         raise AssertionError("Windows Hello must not be used in spoken mode")
 
-    monkeypatch.setenv("JARVIS_OWNER_VERIFICATION", "spoken")
+    monkeypatch.setenv("JARVIS_OWNER_VERIFICATION", request.param)
     monkeypatch.setenv("JARVIS_OPA_PATH", opa)
     monkeypatch.setenv("JARVIS_AUTHORITY_AUDIT_DB", str(tmp_path / "audit.sqlite3"))
     monkeypatch.setattr(verifier_module.WindowsHelloVerifier, "verify", no_hello)
