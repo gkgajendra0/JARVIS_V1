@@ -353,3 +353,44 @@ async def test_an_instruction_echo_then_a_real_acknowledgement_plays():
 async def test_ordinary_replies_stream_untouched(text):
     interrupts, forwarded = await _transcribe(_chunked(text))
     assert interrupts == 0 and forwarded.strip() == text.strip()
+
+
+# Owner PC, 22 Dec 2026: the wake acknowledgement's transcript carried media
+# markup in front of the spoken "Yes?" (0.72 s of audio).
+_LIVE_MARKUP = (
+    '00:20.940" src="file:///tmp/voice-activity-mode/b4d75d31/6406e254/'
+    'c9003502/26359573/output_change.wav"/>\nYes?'
+)
+
+
+def test_transcription_markup_is_removed_and_the_speech_kept():
+    from jarvis.voice.voice_output_safety import sanitize_assistant_transcript
+
+    assert sanitize_assistant_transcript(_LIVE_MARKUP) == ("Yes?", "markup_removed")
+    assert sanitize_assistant_transcript('<audio src="x.wav"/>Standing by.') == (
+        "Standing by.",
+        "markup_removed",
+    )
+    assert sanitize_assistant_transcript('src="file:///tmp/a.wav"/>')[0] == ""
+
+
+def test_ordinary_speech_with_symbols_is_unchanged():
+    from jarvis.voice.voice_output_safety import (
+        non_user_facing_reason,
+        sanitize_assistant_transcript,
+    )
+
+    for reply in (
+        "2 < 3 and 5 > 4, sir.",
+        "The ratio is a/b = 3, sir.",
+        "Aapke paas BMW 310 GS, Classic 350, Jimny, aur Tata Tigor hain.",
+        "मेरे पास फ़ाइल: notes.txt है।",
+    ):
+        assert sanitize_assistant_transcript(reply) == (reply, None)
+        assert non_user_facing_reason(reply) is None
+
+
+def test_markup_is_never_saved_as_a_reply():
+    from jarvis.voice.voice_output_safety import non_user_facing_reason
+
+    assert non_user_facing_reason(_LIVE_MARKUP) == "transcription_markup"
