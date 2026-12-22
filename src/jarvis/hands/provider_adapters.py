@@ -176,7 +176,12 @@ def build_gemini_http_client() -> Any:
         _CONNECTION_STATE.set(state)
         request.extensions["trace"] = trace
 
+    from jarvis.voice.gemini_tls import shared_ssl_context
+
     return httpx.AsyncClient(
+        # One prewarmed TLS context: building a new one blocked the voice event
+        # loop for ~1 s on the owner PC (22 Dec 2026, mic lag 1,046 ms).
+        verify=shared_ssl_context(),
         follow_redirects=True,
         # httpx defaults to a 5 s timeout, unlike google-genai's own client
         # (timeout=None). On 12 Dec 2026 that cut two planner calls at 5.0 s
@@ -1108,7 +1113,14 @@ def build_structured_output_client(
         # the long-lived voice event loop; other callers keep the SDK's own client,
         # because a pooled connection must not be reused across event loops.
         http_client = build_gemini_http_client() if pooled_connection else None
-        http_options: dict[str, Any] = {}
+        from jarvis.voice.gemini_tls import shared_ssl_context
+
+        context = shared_ssl_context()
+        # google-genai otherwise builds up to three TLS contexts per client.
+        http_options: dict[str, Any] = {
+            "client_args": {"verify": context},
+            "async_client_args": {"verify": context, "ssl": context},
+        }
         if http_client is not None:
             http_options["httpx_async_client"] = http_client
         if not provider_retries:

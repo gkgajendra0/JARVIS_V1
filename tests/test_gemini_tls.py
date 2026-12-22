@@ -81,3 +81,19 @@ def test_startup_prewarm_builds_it():
 
     names = [name for name, _ in default_tasks(None)]
     assert "gemini_tls" in names
+
+
+def test_hands_clients_reuse_the_shared_context(monkeypatch):
+    import ssl
+
+    from jarvis.hands import provider_adapters
+
+    context = gemini_tls.shared_ssl_context()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("a new TLS context was built")
+
+    monkeypatch.setattr(ssl, "create_default_context", forbidden)
+    client = provider_adapters.build_gemini_http_client()
+    assert client is not None
+    assert context is gemini_tls.shared_ssl_context()
