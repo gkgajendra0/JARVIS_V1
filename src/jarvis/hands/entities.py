@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from jarvis.hands.app_catalog import AppCatalog, AppCatalogError, InstalledApp
 from jarvis.hands.grounding import DEFAULT_GROUNDING, GroundingMode
-from jarvis.hands.multilingual import has_contextual_reference
+from jarvis.hands.multilingual import has_contextual_reference, romanize
 
 LOGGER = logging.getLogger(__name__)
 
@@ -107,9 +107,37 @@ def _mention_score(app: InstalledApp, text: str) -> int:
         mode=GroundingMode.ENTITY,
         threshold=_ENTITY_THRESHOLD,
     )
-    if proof.matched:
+    if proof.matched and (
+        len(name_tokens) != 1
+        or proof.method in {"literal", "romanized_literal"}
+        or _spelled_out(app.display_name, text)
+    ):
         return 800 + int(proof.score * 100)
     return -1
+
+
+def _spelled_out(display_name: str, text: str) -> bool:
+    """A one-word app name is mentioned only when one to three consecutive
+    spoken words say (nearly) all of it: "whats app", "whatsap", "chat gpt",
+    "व्हाट्सएप". The phonetic proof over the whole utterance also accepts a
+    prefix, so the ordinary word "chat" in "chat mein type karo" named ChatGPT
+    (owner PC, 22 Dec 2026). A window must prove the name, be proved BY the
+    name (no extra words), and be at least three quarters as long."""
+    name_length = len(_compact(romanize(display_name))) or 1
+    # Split on whitespace and strip punctuation per word: _normalized() would
+    # cut Devanagari words at their vowel signs.
+    words = [w.strip(".,!?;:'\"()[]{}\u0964") for w in str(text).split()]
+    words = [w for w in words if w]
+    for size in (1, 2, 3):
+        for start in range(len(words) - size + 1):
+            window = " ".join(words[start : start + size])
+            if len(_compact(romanize(window))) < 0.75 * name_length:
+                continue
+            if _literal_grounded(display_name, window) and _literal_grounded(
+                window, display_name
+            ):
+                return True
+    return False
 
 
 class AppEntityResolver:

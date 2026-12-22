@@ -108,6 +108,33 @@ PERSISTABLE_SETTINGS = frozenset(
     }
 )
 
+# Settings that modules read from the process environment. A value saved in
+# machine.json is exported at startup (export_process_settings) so that the
+# owner's normal launcher gets the same configuration as the Hands lab
+# (22 Dec 2026: the desktop engine was on only inside the lab).
+PROCESS_SETTINGS = (
+    "JARVIS_HANDS_DESKTOP_ENGINE",
+    "JARVIS_HCU_BIN",
+    "JARVIS_HCU_SOCKET",
+    "JARVIS_HANDS_SILENT_INTERACTIVE",
+    "JARVIS_HANDS_INTERACTIVE_UI",
+)
+PERSISTABLE_SETTINGS = PERSISTABLE_SETTINGS | frozenset(PROCESS_SETTINGS)
+
+
+def export_process_settings(machine_settings: Mapping[str, str]) -> list[str]:
+    """Put saved PROCESS_SETTINGS into os.environ with the usual precedence
+    (machine.json first unless JARVIS_RUNTIME_ENV_OVERRIDES). Returns the
+    names exported."""
+
+    exported = []
+    for name in PROCESS_SETTINGS:
+        value = configured_text(name, machine_settings)
+        if value is not None and os.environ.get(name) != value:
+            os.environ[name] = value
+            exported.append(name)
+    return exported
+
 
 def default_machine_config_path() -> Path:
     override = os.getenv(MACHINE_CONFIG_PATH_ENV)

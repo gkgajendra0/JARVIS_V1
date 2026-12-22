@@ -433,6 +433,9 @@ class JarvisConfig:
         """
 
         machine = load_machine_settings()
+        from jarvis.machine_config import export_process_settings
+
+        export_process_settings(machine)
         return cls(
             log_level=_configured_required_text("JARVIS_LOG_LEVEL", "INFO", machine),
             ai_provider=configured_ai_provider(machine),
