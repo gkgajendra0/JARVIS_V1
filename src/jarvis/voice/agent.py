@@ -5,7 +5,11 @@ import logging
 
 from livekit.agents import Agent
 
-from jarvis.voice.voice_output_safety import SpokenTextGuard, register_internal_text
+from jarvis.voice.voice_output_safety import (
+    SpokenTextGuard,
+    register_internal_text,
+    register_persona_text,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -727,6 +731,10 @@ Combine only relevant returned facts. recorded_at is recording time, never event
 """
 )
 
+
+# Identity and speaking style (the opening paragraphs, up to the line about
+# dry wit): never reply content, so reworded echoes of it are removed too.
+register_persona_text(INSTRUCTIONS.split("Use subtle dry wit")[0])
 
 # Jarvis's own prompt text must never be spoken back or saved as a reply
 # (Gemini paraphrased it as a "reply" in live qualification at 8155df0d).
