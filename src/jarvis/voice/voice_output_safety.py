@@ -251,7 +251,53 @@ def _strip_instruction_echoes(text: str) -> str:
         if cut is None:
             break
         original = original[: cut[0]] + " " + original[cut[1] :]
-    return _tidy(original)
+    return _strip_paraphrased_sentences(_tidy(original))
+
+
+# A sentence that restates Jarvis's own instructions in other words, e.g. the
+# wake acknowledgement transcribed on the owner PC (22 Dec 2026) as "Maintain the
+# persona of GK's discreet personal intelligence speaking in a refined,
+# understated British delivery.Yes?" (0.68 s of audio: only "Yes?" was spoken).
+_PARAPHRASE_GRAM = 4
+_PARAPHRASE_MIN_SHARED = 2
+_PARAPHRASE_MIN_WORDS = 6
+_SENTENCE_END = re.compile(r"(?<=[.!?\u0964])(?=\s|[A-Z\u0900-\u097F]|$)")
+
+
+def _grams(words: list[str]) -> frozenset[tuple[str, ...]]:
+    n = _PARAPHRASE_GRAM
+    return frozenset(tuple(words[i : i + n]) for i in range(len(words) - n + 1))
+
+
+_persona: list[frozenset[tuple[str, ...]]] = []
+
+
+def register_persona_text(*texts: str) -> None:
+    """How Jarvis is told to speak (identity, delivery, style): text that is
+    never itself the content of a reply, so a reworded restatement of it is
+    removed, not only a verbatim one. Operational instructions are NOT
+    registered here: replies legitimately repeat their wording ("Nothing was
+    changed, and the action was not started")."""
+    with _lock:
+        _persona.extend(_grams(_words(t)) for t in texts if t)
+
+
+def _strip_paraphrased_sentences(text: str) -> str:
+    """``text`` without whole sentences that share two or more four-word runs
+    with the persona text (a reworded echo); other sentences kept."""
+    with _lock:
+        sources = list(_persona)
+    if not sources:
+        return text
+    kept, removed = [], False
+    for sentence in _SENTENCE_END.split(text):
+        words = _words(sentence)
+        grams = _grams(words) if len(words) >= _PARAPHRASE_MIN_WORDS else frozenset()
+        if grams and any(len(grams & g) >= _PARAPHRASE_MIN_SHARED for g in sources):
+            removed = True
+            continue
+        kept.append(sentence)
+    return _tidy(" ".join(kept)) if removed else text
 
 
 def _tidy(text: str) -> str:
