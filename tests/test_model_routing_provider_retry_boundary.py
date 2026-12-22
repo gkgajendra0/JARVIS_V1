@@ -84,11 +84,13 @@ def test_structured_client_can_disable_gemini_interactions_retries(
 
     assert client.provider_name == "gemini"
     assert captured["api_key"] == "test-google-key"
-    assert captured["http_options"] == {
-        "retry_options": {
-            "attempts": 0,
-        }
-    }
+    assert captured["http_options"]["retry_options"] == {"attempts": 0}
+    # One shared TLS context (jarvis.voice.gemini_tls), never a new one per client.
+    from jarvis.voice.gemini_tls import shared_ssl_context
+
+    tls = shared_ssl_context()
+    assert captured["http_options"]["client_args"] == {"verify": tls}
+    assert captured["http_options"]["async_client_args"] == {"verify": tls, "ssl": tls}
     # Only the voice planner opts in to the pooled client (long keep-alive).
     build_structured_output_client(
         provider="gemini",
