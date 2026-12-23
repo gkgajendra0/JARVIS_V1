@@ -1605,6 +1605,17 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
 
     control = VoiceControlServer()
     repair, repair_store = _build_supervisor_repair_controller(config)
+    if repair is not None:
+        try:
+            interrupted = repair.close_interrupted_attempts(now_epoch=time.time())
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            print(f"Self-Repair could not close interrupted attempts: {exc}")
+        else:
+            if interrupted:
+                print(
+                    f"Self-Repair closed {len(interrupted)} repair attempt(s) "
+                    "interrupted by a supervisor stop (inconclusive)."
+                )
     process: subprocess.Popen[bytes] | None = None
     if not config.git_updates_enabled:
         process, recovered_identity, deployment_error = (

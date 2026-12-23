@@ -221,6 +221,9 @@ class IncidentService:
         self._store.upsert_repair_attempt(attempt)
         return attempt
 
+    def list_unfinished_repair_attempts(self) -> tuple[RepairAttempt, ...]:
+        return self._store.list_unfinished_repair_attempts()
+
     def get_repair_attempt(self, attempt_id: str) -> RepairAttempt | None:
         return self._store.get_repair_attempt(attempt_id)
 
