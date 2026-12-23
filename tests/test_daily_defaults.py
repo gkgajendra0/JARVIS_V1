@@ -48,3 +48,13 @@ def test_saved_binary_path_is_used(tmp_path):
     apply_daily_defaults(env, machine={"JARVIS_HCU_BIN": str(exe)}, home=tmp_path)
     assert env["JARVIS_HANDS_DESKTOP_ENGINE"] == "hcu"
     assert env["JARVIS_HCU_BIN"] == str(exe)
+
+
+def test_home_is_the_folder_that_holds_the_app_checkout():
+    import jarvis.voice.daily_defaults as module
+    from jarvis.voice.daily_defaults import jarvis_home
+
+    here = Path(module.__file__).resolve()
+    checkout = here.parents[3]
+    assert checkout.parent == jarvis_home()
+    assert (jarvis_home() / checkout.name / "src" / "jarvis" / "voice").is_dir()
