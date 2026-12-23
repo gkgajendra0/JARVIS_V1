@@ -370,6 +370,28 @@ class SqliteIncidentStore:
         )
         return tuple(reversed(attempts))
 
+    def list_unfinished_repair_attempts(
+        self, *, limit: int = 100
+    ) -> tuple[RepairAttempt, ...]:
+        """Attempts that started and never recorded an outcome."""
+
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                SELECT * FROM engineering_repair_attempt
+                WHERE finished_at_epoch IS NULL
+                ORDER BY started_at_epoch, attempt_id
+                LIMIT ?
+                """,
+                (max(0, int(limit)),),
+            )
+            columns = [item[0] for item in cursor.description or ()]
+            rows = cursor.fetchall()
+        return tuple(
+            self._repair_attempt_from_payload(dict(zip(columns, row, strict=True)))
+            for row in rows
+        )
+
     def list_terminal_repair_attempts(
         self,
         *,

@@ -296,6 +296,35 @@ class SupervisorRepairController:
             candidate.rolling_window_seconds for candidate in restart_policies
         )
 
+    def close_interrupted_attempts(
+        self, *, now_epoch: float
+    ) -> tuple[RepairAttempt, ...]:
+        """Attempts left without an outcome because the supervisor itself
+        stopped mid-repair (owner PC, 22 Dec 2026: two restarts with no
+        result) are closed as inconclusive, never as recovered."""
+
+        closed = []
+        for attempt in self._incidents.list_unfinished_repair_attempts():
+            snapshot = attempt.policy_snapshot
+            if snapshot is None:
+                continue
+            verification = RepairVerificationResult.create(
+                verifier_id="external_runtime_supervisor",
+                verifier_version=1,
+                contract_id=snapshot.verification_contract,
+                status=RepairVerificationStatus.INCONCLUSIVE,
+                summary="supervisor_stopped_before_verification",
+                evidence_references=(),
+                observed_at_epoch=now_epoch,
+            )
+            completed = attempt.complete(
+                execution_result="supervisor stopped during repair",
+                verification=verification,
+                now_epoch=now_epoch,
+            )
+            closed.append(self._incidents.record_repair_attempt(completed))
+        return tuple(closed)
+
     def plan_unexpected_exit(
         self,
         *,
