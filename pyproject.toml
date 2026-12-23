@@ -131,7 +131,7 @@ browser-hands = ["playwright==1.62.0"]
 device-hands = [
     "screen-brightness-control==0.27.2; platform_system == 'Windows'",
     "winrt-Windows.Foundation.Collections==3.2.1; platform_system == 'Windows'",
-    "winrt-Windows.Devices.Enumeration==3.2.1; platform_system == 'Windows'",
+    "winrt-Windows.Devices.Enumeration==4!10.0.28000.3231; platform_system == 'Windows'",
     "winrt-Windows.Devices.Bluetooth==3.2.1; platform_system == 'Windows'",
 ]
 development-hands = ["dulwich==1.2.12"]
@@ -150,7 +150,7 @@ hands = [
     "python-pptx==1.0.2",
     "playwright==1.62.0",
     "screen-brightness-control==0.27.2; platform_system == 'Windows'",
-    "winrt-Windows.Devices.Enumeration==3.2.1; platform_system == 'Windows'",
+    "winrt-Windows.Devices.Enumeration==4!10.0.28000.3231; platform_system == 'Windows'",
     "winrt-Windows.Devices.Bluetooth==3.2.1; platform_system == 'Windows'",
     "dulwich==1.2.12",
     "uroman==1.3.1.1",
