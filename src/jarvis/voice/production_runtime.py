@@ -506,6 +506,16 @@ def build_production_voice_runtime(
     if self_awareness is not None:
         record_capability_catalog_health(self_awareness, capability_catalog)
         record_hands_availability_health(self_awareness, capability_catalog)
+    from jarvis.improvement.signals import (
+        ImprovementSignals,
+        configure_improvement_signals,
+        improvement_signals,
+    )
+
+    incident_service = getattr(self_awareness, "incidents", None)
+    configure_improvement_signals(
+        ImprovementSignals(incident_service) if incident_service is not None else None
+    )
     structured_hands = capability_catalog.by_key("windows:desktop.control")
     visual_hands = capability_catalog.by_key("visual:desktop.control")
     browser_hands = capability_catalog.by_key("browser:playwright")
@@ -690,6 +700,9 @@ def build_production_voice_runtime(
         session.on("speech_created", silent_audio_recovery.observe_speech)
         session.on("user_state_changed", silent_audio_recovery.observe_user_state)
         bridge.add_accepted_turn_observer(silent_audio_recovery.observe_turn)
+        signals = improvement_signals()
+        if signals is not None:
+            bridge.add_accepted_turn_observer(signals.observe_turn)
         bridge.add_close_observer(silent_audio_recovery.close)
         # Project voice memory (opt-in) binds its response gate to this; with
         # the flag off only exactly correlated near-silent PCM is recoverable.

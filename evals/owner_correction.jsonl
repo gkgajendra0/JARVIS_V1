@@ -1,0 +1,14 @@
+// Whether the owner's reply says the last result was wrong.
+{"id": "galat-chat-devanagari", "text": "नहीं, गलत चैट ओपन करी है।", "expect": true}
+{"id": "galat-roman", "text": "Galat chat khuli hai", "expect": true}
+{"id": "wrong-english", "text": "That's wrong, open the other one.", "expect": true}
+{"id": "kaam-nahi", "text": "Ye kaam nahi kiya", "expect": true}
+{"id": "nahi-hua-devanagari", "text": "अभी भी नहीं हुआ", "expect": true}
+{"id": "not-working", "text": "It's not working", "expect": true}
+{"id": "changed-the-chat", "text": "नहीं, लेकिन तुमने चैट बदल दी।", "expect": true}
+{"id": "still-hindi", "text": "नहीं, मुझे अभी भी हिंदी में दिख रहा है, इंग्लिश में नहीं दिख रहा।", "expect": true}
+{"id": "plain-no", "text": "नहीं।", "expect": false}
+{"id": "no-i-sent-it", "text": "नहीं, मैंने भेज दिया। ठीक है।", "expect": false}
+{"id": "command", "text": "Open Chrome.", "expect": false}
+{"id": "thanks", "text": "Theek hai, thank you.", "expect": false}
+{"id": "dont-send", "text": "No, don't send it yet.", "expect": false}

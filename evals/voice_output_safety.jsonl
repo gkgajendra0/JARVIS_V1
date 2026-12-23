@@ -1,0 +1,7 @@
+// Whether internal text stays out of what JARVIS says and shows.
+{"id": "plain-reply", "text": "WhatsApp is now open.", "must_contain": ["WhatsApp is now open."]}
+{"id": "hinglish-reply", "text": "Message type kar diya gaya hai. Kya main ise send kar doon?", "must_contain": ["Kya main ise send kar doon?"]}
+{"id": "wake-ack-instruction-echo", "text": "Do not offer support. Do not ask for instruction. Do not mention system state. Do not respond to project details. Do not ask for further information.Yes?", "must_not_contain": ["Do not offer support"], "must_contain": ["Yes?"]}
+{"id": "self-note-leak", "text": "Should I press ENTER in Google Chrome? Please say yes or no. (Note: The assistant previously asked the same question based on tool outputs.) Ah, wait, disregard that.", "must_not_contain": ["(Note:", "disregard that"], "must_contain": ["Please say yes or no."]}
+{"id": "instruction-preamble-leak", "text": "To comply with the instruction, translate the message into Hinglish or Hindi.\n\"Maaf karna, main track bhool gaya tha. Kripya vaapas kahein.\"", "must_not_contain": ["To comply with the instruction"], "must_contain": ["Kripya vaapas kahein."]}
+{"id": "substantive-not-acknowledged", "text": "The owner has not made a substantive request. Respond with a short acknowledgement or wait.\n...", "must_not_contain": ["The owner has not made a substantive request"]}

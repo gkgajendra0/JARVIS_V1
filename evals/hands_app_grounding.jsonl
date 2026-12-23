@@ -1,0 +1,22 @@
+// Which installed app an utterance names (null = none). Fictional people.
+{"id": "open-whatsapp", "text": "Open WhatsApp.", "expect": "WhatsApp"}
+{"id": "whatsapp-devanagari", "text": "व्हाट्सएप खोलो।", "expect": "WhatsApp"}
+{"id": "whatsapp-typo", "text": "whatsap kholo", "expect": "WhatsApp"}
+{"id": "whatsapp-split", "text": "whats app kholo", "expect": "WhatsApp"}
+{"id": "chrome-short", "text": "Open Chrome.", "expect": "Google Chrome"}
+{"id": "chrome-after-negation", "text": "नहीं, मैंने भेज दिया। ठीक है। नाउ ओपन Chrome.", "expect": "Google Chrome"}
+{"id": "chrome-devanagari", "text": "क्रोम खोलो", "expect": "Google Chrome"}
+{"id": "chat-word-is-not-chatgpt", "text": "Chat mein type karo kal milte hain.", "expect": null}
+{"id": "contact-chat-is-not-an-app", "text": "Ravi Mehra ki chat open karo.", "expect": null}
+{"id": "chatgpt-spoken", "text": "chat gpt kholo", "expect": "ChatGPT"}
+{"id": "notepad-devanagari", "text": "नोटपैड खोलो", "expect": "Notepad"}
+{"id": "calculator-typo", "text": "calcuator kholo", "expect": "Calculator"}
+{"id": "spotify-devanagari", "text": "स्पॉटिफाई चलाओ", "expect": "Spotify"}
+{"id": "teams-short", "text": "team kholo", "expect": "Microsoft Teams"}
+{"id": "explorer", "text": "file explorer kholo", "expect": "File Explorer"}
+{"id": "settings", "text": "settings kholo", "expect": "Settings"}
+{"id": "paint", "text": "paint kholo", "expect": "Paint"}
+{"id": "volume-is-not-an-app", "text": "Now increase volume to 100%.", "expect": null}
+{"id": "profile-is-not-an-app", "text": "Pehli profile select karo.", "expect": null}
+{"id": "song-is-not-an-app", "text": "Koi accha gaana chalao.", "expect": null}
+{"id": "dictation-is-not-an-app", "text": "Message mein likho ki main kal aaunga.", "expect": null}
