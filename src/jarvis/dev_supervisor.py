@@ -1068,6 +1068,18 @@ def _stop_jarvis(
         control.child_stopped()
 
 
+def _refresh_improvement_briefs(store: SqliteIncidentStore) -> None:
+    """Self-improvement stage 1: the report and fix briefs, refreshed at each
+    start. A failure here never affects JARVIS itself."""
+
+    try:
+        from jarvis.improvement.briefs import refresh_on_startup
+
+        print(refresh_on_startup(store, default_incident_store_path()))
+    except Exception as exc:  # noqa: BLE001 - advisory output only
+        print(f"Improvement report unavailable: {type(exc).__name__}: {exc}")
+
+
 def _build_supervisor_repair_controller(
     config: DevSupervisorConfig,
 ) -> tuple[SupervisorRepairController | None, SqliteIncidentStore | None]:
@@ -1634,6 +1646,8 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
         if update_poller is not None:
             update_poller.start()
             update_poller_started = True
+        if repair_store is not None:
+            _refresh_improvement_briefs(repair_store)
 
         while True:
             if process.poll() is not None:
