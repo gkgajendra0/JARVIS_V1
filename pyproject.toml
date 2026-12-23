@@ -117,7 +117,7 @@ computer-use = [
 windows-hands = [
     "pywin32==312; platform_system == 'Windows'",
     "pycaw==20251023; platform_system == 'Windows'",
-    "winrt-runtime==3.2.1; platform_system == 'Windows'",
+    "winrt-runtime==4.2.1; platform_system == 'Windows'",
     "winrt-Windows.Foundation==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Media.Control==3.2.1; platform_system == 'Windows'",
 ]
@@ -138,7 +138,7 @@ development-hands = ["dulwich==1.2.12"]
 hands = [
     "pywin32==312; platform_system == 'Windows'",
     "pycaw==20251023; platform_system == 'Windows'",
-    "winrt-runtime==3.2.1; platform_system == 'Windows'",
+    "winrt-runtime==4.2.1; platform_system == 'Windows'",
     "winrt-Windows.Foundation==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Foundation.Collections==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Media.Control==3.2.1; platform_system == 'Windows'",
