@@ -7,7 +7,7 @@ may not take the foreground) and the action was reported as unknown.
 
 from types import SimpleNamespace
 
-from jarvis.capabilities.windows_focus import request_foreground
+from jarvis.capabilities.windows_focus import request_foreground  # re-export
 
 
 class Win32:

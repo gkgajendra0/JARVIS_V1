@@ -102,3 +102,49 @@ def test_open_shows_a_running_app_that_has_no_window(running, windows, launch):
     result = backend.open(APP)
     assert result["launched"] is launch
     assert bool(catalog.launched) is launch
+
+
+class _Windows:
+    """Window appears on the second look, then comes to the front."""
+
+    def __init__(self, appear_after: int = 1, comes_forward: bool = True):
+        self.calls = 0
+        self.appear_after = appear_after
+        self.comes_forward = comes_forward
+
+    def focus(self, app):
+        from jarvis.capabilities.windows_native import NativeWindowsError
+
+        self.calls += 1
+        if self.calls <= self.appear_after:
+            raise NativeWindowsError(f"no visible window matched application: {app}")
+        return type("Snap", (), {"foreground": self.comes_forward})()
+
+
+@pytest.mark.parametrize(
+    ("running", "windows"),
+    [(False, []), (True, [{"hwnd": 1, "title": "WhatsApp"}])],
+)
+def test_opened_app_is_brought_in_front_of_the_current_window(running, windows):
+    # Owner PC, 23 Dec 2026: WhatsApp opened behind the Claude window.
+    seen = _Windows()
+    backend = CatalogAppLifecycleBackend(
+        _Catalog(),
+        ui_factory=lambda: _UI(running=running, windows=windows),
+        window_backend_factory=lambda: seen,
+    )
+    result = backend.open(APP)
+    assert result["foreground"] is True
+    assert seen.calls == 2
+
+
+def test_open_still_succeeds_when_windows_keeps_it_behind():
+    seen = _Windows(appear_after=0, comes_forward=False)
+    backend = CatalogAppLifecycleBackend(
+        _Catalog(),
+        ui_factory=lambda: _UI(running=False, windows=[]),
+        window_backend_factory=lambda: seen,
+    )
+    result = backend.open(APP)
+    assert result["launched"] is True
+    assert result["foreground"] is False
