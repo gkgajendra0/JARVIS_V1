@@ -1,0 +1,34 @@
+# Self-improvement stage 4, dependency scout (docs/SELF_IMPROVEMENT_LOOP.md).
+# Dependabot opens update pull requests; CI (tests + scoreboard gate) checks
+# them; the owner decides what merges. Nothing merges by itself.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "saturday"
+      time: "06:00"
+      timezone: "Asia/Kolkata"
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "self-improvement"]
+    groups:
+      patch-and-minor:
+        update-types: ["patch", "minor"]
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "saturday"
+      time: "06:00"
+      timezone: "Asia/Kolkata"
+    open-pull-requests-limit: 3
+    labels: ["dependencies", "self-improvement"]
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
