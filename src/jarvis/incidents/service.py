@@ -100,6 +100,43 @@ class IncidentService:
         self._store.upsert(incident)
         return incident
 
+    def record_signal(
+        self,
+        *,
+        title: str,
+        symptom: str,
+        component_id: str,
+        evidence_kind: str,
+        evidence_summary: str,
+        severity: IncidentSeverity = IncidentSeverity.WARNING,
+        now_epoch: float | None = None,
+    ) -> IncidentRecord:
+        """One observed failure of a kind: the active incident with this title
+        gains evidence (and reopens if it was mitigated), else a new one starts.
+        Repeats of the same problem therefore count up on one incident."""
+
+        now = time.time() if now_epoch is None else float(now_epoch)
+        existing = self._same_problem(component_id, title)
+        if existing is not None and existing.status is IncidentStatus.MITIGATED:
+            existing = replace(existing, status=IncidentStatus.OPEN)
+        incident = existing or IncidentRecord.create(
+            title=title,
+            symptom=symptom,
+            affected_components=(component_id,),
+            severity=severity,
+            now_epoch=now,
+        )
+        evidence = EvidenceReference.create(
+            kind=evidence_kind,
+            reference=f"signal:{evidence_kind}:{component_id}:{now:.3f}",
+            summary=evidence_summary,
+            component_id=component_id,
+            occurred_at_epoch=now,
+        )
+        incident = _bounded(incident.add_evidence(evidence, now_epoch=now))
+        self._store.upsert(incident)
+        return incident
+
     def record_recovery(
         self,
         previous: HealthSnapshot,

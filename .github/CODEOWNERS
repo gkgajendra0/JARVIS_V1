@@ -1,0 +1,4 @@
+# The self-improvement loop's scoreboard: suites, baseline and scoring code.
+# Changes here need the owner's review (see evals/README.md).
+/evals/ @gkgajendra0
+/src/jarvis/improvement/scoreboard.py @gkgajendra0

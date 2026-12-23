@@ -1492,6 +1492,11 @@ class HandsGoalAgentTools:
                     execution_outcome=str(result.get("execution_outcome") or "-"),
                 )
             timer.emit(outcome)
+            from jarvis.improvement.signals import improvement_signals
+
+            signals = improvement_signals()
+            if signals is not None:
+                signals.observe_hands_result(result)
 
     async def _execute_goal(
         self,
