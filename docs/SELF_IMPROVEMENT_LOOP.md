@@ -25,8 +25,13 @@ rollback.
 | Scoreboard | `python -m jarvis.improvement.scoreboard [--check]` | Locked, deterministic suites per part with a baseline; `--check` fails on any drop or newly failing case. Runs in CI via `tests/test_scoreboard_gate.py`. |
 
 First baseline (23 Dec 2026): hands_app_grounding 81%, hands_completion 100%,
-owner_correction 85%, voice_output_safety 33%. The failing cases are the
-known gaps for the next stages.
+owner_correction 85%, voice_output_safety 33%.
+
+First loop through the gaps (23 Dec 2026, same day): all four suites at 100%
+after fixes, and the suites grew (voice 6 to 10 cases, grounding 21 to 22,
+corrections 13 to 15). Closing the grounding gap found a real fault: the
+Devanagari word "ओपन" (open) grounded to the app Paint. Fixed: a spoken name
+must start with the name's first sound.
 
 ## Next stages
 

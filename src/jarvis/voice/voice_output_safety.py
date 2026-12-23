@@ -187,8 +187,31 @@ _DIRECTIVE_SENTENCE = re.compile(
     r"(?:\bphrasing\b|\bwording\b|\bpreamble\b|\bproject memory\b|"
     r"\bbackground process\b|\btool calls?\b|"
     r"\b(?:one|two|three|a few|short|full|complete)(?: or (?:one|two|three))?"
-    r" sentences?\b|\bthe (?:user|owner)\b)"
+    r" sentences?\b|\bthe (?:user|owner)\b|"
+    # Owner PC 23 Dec 2026, wake acknowledgement transcript (0.72 s of audio,
+    # only "Yes?" spoken): "Do not offer support. Do not ask for instruction.
+    # Do not mention system state. Do not respond to project details. ..."
+    r"\bsystem state\b|\bproject details\b|\boffer (?:support|help|assistance)\b|"
+    r"\bask for (?:further |more |any )?(?:instructions?|information|details)\b|"
+    r"\backnowledge?ment\b)"
     r"[^.!?]*[.!?]+"
+)
+
+# Notes the model writes to itself, and instruction preambles, that are never
+# speech to the owner (owner PC 23 Dec 2026):
+# "Please say yes or no. (Note: The assistant previously asked ...) Ah, wait,
+# disregard that." / "To comply with the instruction, translate the message
+# into Hinglish or Hindi." / "The owner has not made a substantive request."
+_SELF_NOTE = re.compile(
+    r"(?is)\(\s*note\s*:[^)]{0,400}?\b(?:the assistant|the user|the owner|"
+    r"instructions?|tool outputs?|previously asked)\b[^)]{0,400}\)"
+    r"|(?:^|(?<=[.!?]))[ \t]*(?:note\s*:[ \t]*)?the assistant\b[^.!?]*[.!?]+"
+    r"|(?:^|(?<=[.!?]))[ \t]*(?:ah|oh|hmm)?[, \t]*wait[, \t]+disregard"
+    r" (?:that|this|the above)[^.!?]*[.!?]+"
+    r"|(?:^|(?<=[.!?\n]))[ \t]*to (?:comply|adhere|stay consistent) with the"
+    r" (?:instructions?|rules?|prompt)\b[^.!?\n]*[.!?]+"
+    r"|(?:^|(?<=[.!?]))[ \t]*the (?:owner|user) (?:has|hasn't|has not|is|isn't|"
+    r"did|didn't|does|doesn't|just|only|wants|asked|said)\b[^.!?]*[.!?]+"
 )
 
 
@@ -198,6 +221,11 @@ def strip_self_narration(text: str) -> str:
     original = text or ""
     cleaned = _NARRATION_SENTENCE.sub(" ", original)
     cleaned = _DIRECTIVE_SENTENCE.sub(" ", cleaned)
+    for _ in range(3):  # a removed note can expose the next sentence's start
+        shorter = _SELF_NOTE.sub(" ", cleaned)
+        if shorter == cleaned:
+            break
+        cleaned = re.sub(r"[ \t]{2,}", " ", shorter)
     if cleaned == original:
         return original
     return _tidy(cleaned)
@@ -411,6 +439,11 @@ def sanitize_assistant_transcript(text: str) -> tuple[str, str | None]:
     """
     unmarked = strip_markup_artifacts(text)
     unechoed = _strip_instruction_echoes(unmarked)
+    # Reasoning about the conversation is rejected whole, before single
+    # sentences are removed: what is left of a reasoning trace is not a reply.
+    early = internal_text_reason(unechoed) if unechoed else None
+    if early in {"meta_narration", "reasoning_trace"}:
+        return "", early
     spoken = strip_self_narration(unechoed)
     labels = []
     if unmarked != (text or ""):

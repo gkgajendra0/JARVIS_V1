@@ -13,7 +13,11 @@ from dataclasses import dataclass
 
 from jarvis.hands.app_catalog import AppCatalog, AppCatalogError, InstalledApp
 from jarvis.hands.grounding import DEFAULT_GROUNDING, GroundingMode
-from jarvis.hands.multilingual import has_contextual_reference, romanize
+from jarvis.hands.multilingual import (
+    _phonetic_skeleton,
+    has_contextual_reference,
+    romanize,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -113,7 +117,41 @@ def _mention_score(app: InstalledApp, text: str) -> int:
         or _spelled_out(app.display_name, text)
     ):
         return 800 + int(proof.score * 100)
+    short = _without_vendor(app.display_name)
+    if short is not None and _spelled_out(short, text):
+        return 790
     return -1
+
+
+# Company words people leave out when they name an app: "Chrome" for Google
+# Chrome, "Teams" for Microsoft Teams (scoreboard gap, 23 Dec 2026). The rest
+# of the name must still be spelled out and be at least five letters, so short
+# ordinary words ("Word", "Edge") do not name an app by themselves.
+_VENDOR_WORDS = frozenset(
+    {"google", "microsoft", "mozilla", "adobe", "apple", "amazon"}
+)
+
+
+def _without_vendor(display_name: str) -> str | None:
+    words = str(display_name).split()
+    if len(words) < 2 or words[0].casefold() not in _VENDOR_WORDS:
+        return None
+    rest = " ".join(words[1:])
+    return rest if len(_compact(rest)) >= 5 else None
+
+
+# Letters that start the same spoken sound in romanized speech.
+_FIRST_SOUND = str.maketrans({"w": "v", "c": "k", "q": "k", "f": "p", "z": "j"})
+
+
+def _same_first_sound(spoken: str, name: str) -> bool:
+    """Whether a spoken window starts with the name's first sound. The loose
+    phonetic proof matched "ओपन" (open) to Paint (scoreboard, 23 Dec 2026);
+    a name is never said starting with a different sound."""
+
+    left = _compact(romanize(spoken))[:1].translate(_FIRST_SOUND)
+    right = _compact(romanize(name))[:1].translate(_FIRST_SOUND)
+    return bool(left) and left == right
 
 
 def _spelled_out(display_name: str, text: str) -> bool:
@@ -124,6 +162,7 @@ def _spelled_out(display_name: str, text: str) -> bool:
     (owner PC, 22 Dec 2026). A window must prove the name, be proved BY the
     name (no extra words), and be at least three quarters as long."""
     name_length = len(_compact(romanize(display_name))) or 1
+    sound_length = len(_phonetic_skeleton(romanize(display_name))) or 1
     # Split on whitespace and strip punctuation per word: _normalized() would
     # cut Devanagari words at their vowel signs.
     words = [w.strip(".,!?;:'\"()[]{}\u0964") for w in str(text).split()]
@@ -131,7 +170,13 @@ def _spelled_out(display_name: str, text: str) -> bool:
     for size in (1, 2, 3):
         for start in range(len(words) - size + 1):
             window = " ".join(words[start : start + size])
-            if len(_compact(romanize(window))) < 0.75 * name_length:
+            if len(_compact(romanize(window))) < 0.75 * name_length and (
+                len(_phonetic_skeleton(romanize(window))) < max(3, 0.75 * sound_length)
+            ):
+                # Too short by letters and by sounds ("chat" for ChatGPT);
+                # "क्रोम" (krom) has all the sounds of "Chrome" (krm).
+                continue
+            if not _same_first_sound(window, display_name):
                 continue
             if _literal_grounded(display_name, window) and _literal_grounded(
                 window, display_name

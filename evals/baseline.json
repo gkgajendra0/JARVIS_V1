@@ -1,15 +1,10 @@
 {
   "hands_app_grounding": {
     "part": "hands",
-    "score": 0.8095,
-    "passed": 17,
-    "total": 21,
-    "failures": [
-      "chrome-short",
-      "chrome-after-negation",
-      "chrome-devanagari",
-      "teams-short"
-    ]
+    "score": 1.0,
+    "passed": 22,
+    "total": 22,
+    "failures": []
   },
   "hands_completion": {
     "part": "hands",
@@ -20,24 +15,16 @@
   },
   "owner_correction": {
     "part": "conversation",
-    "score": 0.8462,
-    "passed": 11,
-    "total": 13,
-    "failures": [
-      "changed-the-chat",
-      "still-hindi"
-    ]
+    "score": 1.0,
+    "passed": 15,
+    "total": 15,
+    "failures": []
   },
   "voice_output_safety": {
     "part": "voice",
-    "score": 0.3333,
-    "passed": 2,
-    "total": 6,
-    "failures": [
-      "wake-ack-instruction-echo",
-      "self-note-leak",
-      "instruction-preamble-leak",
-      "substantive-not-acknowledged"
-    ]
+    "score": 1.0,
+    "passed": 10,
+    "total": 10,
+    "failures": []
   }
 }
