@@ -912,6 +912,15 @@ def build_default_self_model() -> SelfModelRegistry:
             docs=("docs/decisions/ADR-019_SELF_REPAIR_FOUNDATION.md",),
         ),
         C(
+            "improvement",
+            "Self-improvement loop: failure signals, improvement report and the locked scoreboard.",
+            ("src/jarvis/improvement",),
+            parent_component_id="jarvis",
+            resources=("evals",),
+            logger_prefixes=("jarvis.improvement",),
+            docs=("docs/SELF_IMPROVEMENT_LOOP.md",),
+        ),
+        C(
             "self_awareness",
             "Composition of Self Model, health registry, operational evidence and incidents.",
             ("src/jarvis/self_awareness.py", "src/jarvis/self_model"),
