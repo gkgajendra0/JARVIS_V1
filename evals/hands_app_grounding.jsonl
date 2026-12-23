@@ -20,3 +20,4 @@
 {"id": "profile-is-not-an-app", "text": "Pehli profile select karo.", "expect": null}
 {"id": "song-is-not-an-app", "text": "Koi accha gaana chalao.", "expect": null}
 {"id": "dictation-is-not-an-app", "text": "Message mein likho ki main kal aaunga.", "expect": null}
+{"id": "open-in-devanagari-is-not-paint", "text": "ओपन करो", "expect": null}

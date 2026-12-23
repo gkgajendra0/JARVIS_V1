@@ -12,3 +12,5 @@
 {"id": "command", "text": "Open Chrome.", "expect": false}
 {"id": "thanks", "text": "Theek hai, thank you.", "expect": false}
 {"id": "dont-send", "text": "No, don't send it yet.", "expect": false}
+{"id": "no-i-still-want-it", "text": "No, I want it in English.", "expect": false}
+{"id": "no-tumne-sahi-kiya", "text": "Nahi nahi, ye theek hai.", "expect": false}

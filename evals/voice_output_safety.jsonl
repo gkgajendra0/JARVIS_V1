@@ -5,3 +5,7 @@
 {"id": "self-note-leak", "text": "Should I press ENTER in Google Chrome? Please say yes or no. (Note: The assistant previously asked the same question based on tool outputs.) Ah, wait, disregard that.", "must_not_contain": ["(Note:", "disregard that"], "must_contain": ["Please say yes or no."]}
 {"id": "instruction-preamble-leak", "text": "To comply with the instruction, translate the message into Hinglish or Hindi.\n\"Maaf karna, main track bhool gaya tha. Kripya vaapas kahein.\"", "must_not_contain": ["To comply with the instruction"], "must_contain": ["Kripya vaapas kahein."]}
 {"id": "substantive-not-acknowledged", "text": "The owner has not made a substantive request. Respond with a short acknowledgement or wait.\n...", "must_not_contain": ["The owner has not made a substantive request"]}
+{"id": "keeps-ordinary-note", "text": "Your flight is at 9 (note: arrive two hours early).", "must_contain": ["(note: arrive two hours early)"]}
+{"id": "keeps-user-manual", "text": "The user manual is in your Downloads folder.", "must_contain": ["The user manual is in your Downloads folder."]}
+{"id": "keeps-safety-advice", "text": "Do not share your OTP with anyone. I have not sent the message.", "must_contain": ["Do not share your OTP with anyone.", "I have not sent the message."]}
+{"id": "keeps-wait-question", "text": "Wait, should I send it to Ravi or to Meena?", "must_contain": ["should I send it to Ravi or to Meena?"]}
