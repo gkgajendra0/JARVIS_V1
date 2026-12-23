@@ -27,8 +27,10 @@ HCU_EXECUTABLE = "computer-use.exe"
 
 
 def jarvis_home() -> Path:
-    """The installation root (``E:\\Jarvis`` for ``E:\\Jarvis\\App\\src\\jarvis``)."""
-    return Path(__file__).resolve().parents[3]
+    """The installation root: ``E:\\Jarvis`` for this file at
+    ``E:\\Jarvis\\App\\src\\jarvis\\voice\\daily_defaults.py``.
+    (23 Dec 2026: parents[3] gave ``App``, so the engine stayed off.)"""
+    return Path(__file__).resolve().parents[4]
 
 
 def hcu_candidates(home: Path) -> tuple[Path, ...]:

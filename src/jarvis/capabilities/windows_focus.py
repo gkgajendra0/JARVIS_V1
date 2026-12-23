@@ -15,6 +15,7 @@ from jarvis.capabilities.windows_native import (
     PyWin32WindowBackend,
     WindowManagementExecutor,
     WindowSnapshot,
+    request_foreground,
 )
 
 
@@ -43,11 +44,17 @@ class PollingForegroundWindowBackend(PyWin32WindowBackend):
         self._monotonic = monotonic
 
     def focus(self, app: str) -> WindowSnapshot:
-        _, _, win32con, win32gui, _ = self._modules()
+        _, win32api, win32con, win32gui, win32process = self._modules()
         current = self.snapshot(app)
         if current.iconic:
             win32gui.ShowWindow(current.hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(current.hwnd)
+        request_foreground(
+            current.hwnd,
+            win32api=win32api,
+            win32con=win32con,
+            win32gui=win32gui,
+            win32process=win32process,
+        )
 
         deadline = self._monotonic() + self._verification_timeout_seconds
         latest = self.snapshot(app)

@@ -712,7 +712,14 @@ class PyWin32WindowBackend:
         current = self.snapshot(app)
         if current.iconic:
             win32gui.ShowWindow(current.hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(current.hwnd)
+        _, win32api, _, _, win32process = self._modules()
+        request_foreground(
+            current.hwnd,
+            win32api=win32api,
+            win32con=win32con,
+            win32gui=win32gui,
+            win32process=win32process,
+        )
         return self.snapshot(app)
 
     def show(self, app: str, state: str) -> WindowSnapshot:
@@ -917,6 +924,55 @@ class _InjectedBackendCatalog:
         )
 
 
+def request_foreground(hwnd, *, win32api, win32con, win32gui, win32process) -> None:
+    """Ask Windows to bring ``hwnd`` to the front, surviving its foreground lock.
+
+    A background process (JARVIS) may not take the foreground: plain
+    ``SetForegroundWindow`` then raises, and the window stays hidden behind the
+    current one (owner PC, 23 Dec 2026: WhatsApp behind the Claude window,
+    "focus_window ... outcome unknown"). The documented ways around it, in
+    order: share the foreground thread's input state for the call, then a
+    synthetic ALT tap (which grants the next foreground request). If both fail,
+    the window is still raised to the top of the z-order. The caller verifies
+    the real foreground afterwards, so nothing is claimed that did not happen.
+    """
+
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+        return
+    except Exception as exc:  # noqa: BLE001 - pywintypes.error: foreground lock
+        LOGGER.info("Foreground request refused; retrying | reason=%s", exc)
+    foreground = win32gui.GetForegroundWindow()
+    ours = win32api.GetCurrentThreadId()
+    theirs = win32process.GetWindowThreadProcessId(foreground)[0] if foreground else 0
+    attached = False
+    try:
+        if theirs and theirs != ours:
+            win32process.AttachThreadInput(ours, theirs, True)
+            attached = True
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+        return
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.info("Foreground request refused after input attach | reason=%s", exc)
+    finally:
+        if attached:
+            try:
+                win32process.AttachThreadInput(ours, theirs, False)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Input detach failed | reason=%s", exc)
+    try:
+        win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32gui.SetForegroundWindow(hwnd)
+        return
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.info("Foreground request refused; raising the window | reason=%s", exc)
+    flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+    win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+    win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+
+
 class CatalogAppLifecycleBackend:
     """Launch one resolved Windows AppsFolder identity and verify it with winapp."""
 
@@ -944,6 +1000,7 @@ class CatalogAppLifecycleBackend:
                 "app": app.payload(),
                 "launched": False,
                 "running": True,
+                "foreground": self._bring_forward(app),
                 "stage_ms": {"status": round(status_ms, 1)},
             }
         # Not running, or running with no window (minimised to the tray, as
@@ -965,12 +1022,41 @@ class CatalogAppLifecycleBackend:
             "app": app.payload(),
             "launched": True,
             "running": int(ready.payload.get("exit_code", 1)) == 0,
+            "foreground": self._bring_forward(app),
             "stage_ms": {
                 "status": round(status_ms, 1),
                 "launch": round(launch_ms, 1),
                 "wait_running": round(wait_ms, 1),
             },
         }
+
+    def _bring_forward(
+        self, app: InstalledApp, *, timeout_seconds: float = 2.0
+    ) -> bool:
+        """Put the opened app in front of whatever the owner was using.
+
+        Owner PC, 23 Dec 2026: WhatsApp opened behind the Claude window and
+        nothing was visible. Best effort: the window may appear a moment after
+        the process; failure is reported as ``foreground: False``, never raised,
+        because the app did open.
+        """
+
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                state = self._window_backend_factory().focus(app.display_name)
+                if getattr(state, "foreground", False):
+                    return True
+            except NativeWindowsError as exc:
+                if "requires the jarvis[windows-hands] extra" in str(exc):
+                    return False  # no Win32 here: nothing to bring forward
+                LOGGER.debug("Bring forward pending | reason=%s", exc)
+            except Exception as exc:  # noqa: BLE001 - window not there yet, or refused
+                LOGGER.debug("Bring forward pending | reason=%s", exc)
+            if time.monotonic() >= deadline:
+                LOGGER.info("App opened but not brought forward | app=%s", app.app_id)
+                return False
+            time.sleep(0.2)
 
     @staticmethod
     def _has_window(ui, app: InstalledApp) -> bool:
