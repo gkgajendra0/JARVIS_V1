@@ -40,11 +40,30 @@ _CORRECTION = re.compile(
 _CORRECTION_WINDOW_SECONDS = 60.0
 
 
+# "No" followed by "still" or by blaming what JARVIS did is a correction too:
+# "नहीं, मुझे अभी भी हिंदी में दिख रहा है", "नहीं, लेकिन तुमने चैट बदल दी".
+_STARTS_WITH_NO = re.compile(
+    r"^[\s\W]*(?:नहीं|नही|nahi|nahin|no|nope)(?=[\s,.!?\u0964]|$)", re.IGNORECASE
+)
+_STILL_OR_BLAME = re.compile(
+    r"(अभी भी|अब भी|तुमने|आपने|\babhi bhi\b|\bab bhi\b|\btumne\b|\baapne\b"
+    r"|\bstill\b|\byou (?:changed|opened|closed|sent|deleted|typed|did)\b)",
+    re.IGNORECASE,
+)
+
+
 def correction_cue(text: str) -> str | None:
     """The words that make ``text`` a correction, or None."""
 
-    match = _CORRECTION.search(str(text or ""))
-    return match.group(0).casefold() if match else None
+    value = str(text or "")
+    match = _CORRECTION.search(value)
+    if match:
+        return match.group(0).casefold()
+    if _STARTS_WITH_NO.search(value):
+        blame = _STILL_OR_BLAME.search(value)
+        if blame:
+            return f"no + {blame.group(0).casefold()}"
+    return None
 
 
 class ImprovementSignals:
