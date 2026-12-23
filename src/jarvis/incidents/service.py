@@ -15,6 +15,16 @@ from jarvis.incidents.store import SqliteIncidentStore
 from jarvis.self_model.health import HealthSnapshot, HealthState
 from jarvis.self_repair.domain import RepairActionKind, RepairAttempt
 
+# A recurring problem keeps one incident; keep its first and newest evidence.
+_MAX_EVIDENCE_KEPT = 200
+
+
+def _bounded(incident: IncidentRecord) -> IncidentRecord:
+    if len(incident.evidence) <= _MAX_EVIDENCE_KEPT:
+        return incident
+    kept = (incident.evidence[0], *incident.evidence[-(_MAX_EVIDENCE_KEPT - 1) :])
+    return replace(incident, evidence=kept)
+
 
 class IncidentService:
     def __init__(
@@ -57,12 +67,16 @@ class IncidentService:
         if current.state not in {HealthState.DEGRADED, HealthState.FAILED}:
             return None
         now = current.evaluated_at_epoch
+        title = f"{current.component_id} became {current.state.value}"
         existing = self._recent_open_for_component(
             current.component_id,
             now_epoch=now,
-        )
+        ) or self._same_problem(current.component_id, title)
+        if existing is not None and existing.status is IncidentStatus.MITIGATED:
+            # The same problem is back: one incident that counts its returns.
+            existing = replace(existing, status=IncidentStatus.OPEN)
         incident = existing or IncidentRecord.create(
-            title=f"{current.component_id} became {current.state.value}",
+            title=title,
             symptom="; ".join(current.summaries) or ", ".join(current.reason_codes),
             affected_components=(current.component_id,),
             severity=(
@@ -82,9 +96,45 @@ class IncidentService:
             component_id=current.component_id,
             occurred_at_epoch=now,
         )
-        incident = incident.add_evidence(evidence, now_epoch=now)
+        incident = _bounded(incident.add_evidence(evidence, now_epoch=now))
         self._store.upsert(incident)
         return incident
+
+    def record_recovery(
+        self,
+        previous: HealthSnapshot,
+        current: HealthSnapshot,
+    ) -> tuple[IncidentRecord, ...]:
+        """A component back to healthy: its open incidents become mitigated.
+
+        Mitigated, not resolved: the symptom is gone but no root cause or fix
+        is known. Incidents under investigation are left to their investigator.
+        Owner PC, 23 Dec 2026: 14 incidents since 25 Oct were all still "open".
+        """
+
+        if previous.state not in {HealthState.DEGRADED, HealthState.FAILED}:
+            return ()
+        if current.state is not HealthState.HEALTHY:
+            return ()
+        now = current.evaluated_at_epoch
+        mitigated = []
+        for incident in self._store.list_recent(limit=100, status=IncidentStatus.OPEN):
+            if current.component_id not in incident.affected_components:
+                continue
+            evidence = EvidenceReference.create(
+                kind="health_transition",
+                reference=f"health:{current.component_id}:{int(now)}:recovered",
+                summary=f"{previous.state.value} -> healthy",
+                component_id=current.component_id,
+                occurred_at_epoch=now,
+            )
+            updated = replace(
+                _bounded(incident.add_evidence(evidence, now_epoch=now)),
+                status=IncidentStatus.MITIGATED,
+            )
+            self._store.upsert(updated)
+            mitigated.append(updated)
+        return tuple(mitigated)
 
     def add_evidence(
         self,
@@ -232,6 +282,16 @@ class IncidentService:
             if component_id not in incident.affected_components:
                 continue
             if now_epoch - incident.updated_at_epoch <= self._grouping_window_seconds:
+                return incident
+        return None
+
+    def _same_problem(self, component_id: str, title: str) -> IncidentRecord | None:
+        """The newest active incident of this component with the same title."""
+
+        for incident in self._store.list_recent(limit=100):
+            if incident.status not in {IncidentStatus.OPEN, IncidentStatus.MITIGATED}:
+                continue
+            if component_id in incident.affected_components and incident.title == title:
                 return incident
         return None
 

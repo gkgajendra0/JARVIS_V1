@@ -117,6 +117,14 @@ class SelfAwarenessRuntime:
                     reason_code=reason_code,
                     status=incident.status.value,
                 )
+            for mitigated in self.incidents.record_recovery(
+                before.health, after.health
+            ):
+                LOGGER.info(
+                    "engineering_incident_mitigated",
+                    component_id=component_id,
+                    incident_id=mitigated.incident_id,
+                )
         return after
 
     def component_snapshot(

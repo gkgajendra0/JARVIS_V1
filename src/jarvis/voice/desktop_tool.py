@@ -118,6 +118,10 @@ result says status="confirmation_required"; ask the user the one short
 question in "confirm" and, only if they answer with a plain yes, repeat the
 same call with confirmed=true. Never set confirmed=true on your own. Payments,
 sign-in, settings, security and installing are never available here.
+When the user tells you to press a key or do a step, call operate_app: JARVIS
+itself asks for consent where it is needed. A "no" answers only that one
+question, never later requests. Never say an action is blocked, forbidden or
+against security unless a tool result in this conversation said so.
 When the user asks you to do something in an application (type, calculate,
 click, read), operate the application; do not answer from your own knowledge
 instead. Results are authoritative: report failures, "unknown" effects and
@@ -149,7 +153,9 @@ Habits that work in every app:
   without words, a point_again result returns an enlarged view: point again.
 - After every click_point you receive a picture and text of the result. Only
   if it shows what the user asked for may you say it is done; never claim a
-  result you have not seen.
+  result you have not seen. After opening a chat, contact or file by name,
+  check that the open item's title shows that same name before saying it is
+  open; if another name shows, say so and open the right one.
 - If a dialog or popup appears, read it; dismiss harmless ones, and ask the
   user about anything that saves, sends, deletes, signs in or pays.
 - After the last step, confirm the result in one short sentence.
@@ -880,11 +886,20 @@ class DesktopSession:
             " ".join(re.sub(r"[^\w]+", " ", name.casefold()).split()),
             without_kind_words(name),
         }
-        return any(
+        if any(
             " ".join(re.sub(r"[^\w]+", " ", entry.display_name.casefold()).split())
             in wanted
             for entry in entries
-        )
+        ):
+            return True
+        # A short name the app grounding already accepts ("Chrome" for Google
+        # Chrome): the same resolver that opens apps decides. Owner run 23 Dec
+        # 2026: "…नाउ ओपन Chrome" was sent back as "not an installed app".
+        try:
+            await run_atomic_worker(self._resolver.resolve, name, latest_user_text=name)
+        except Exception:  # noqa: BLE001 - not one installed app
+            return False
+        return True
 
     async def _resolve_app(self, app: str, transcript: str):
         if self._resolver is None:

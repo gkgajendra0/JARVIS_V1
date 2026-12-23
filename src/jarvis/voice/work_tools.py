@@ -16,6 +16,25 @@ from jarvis.work.models import DeliveryPolicy, WorkItem, WorkPriority, WorkType
 from jarvis.work.runtime import WorkRuntime
 from jarvis.work.store import WorkStoreError
 
+ENGINEERING_VOICE_TOOLS_ENV = "JARVIS_VOICE_ENGINEERING_TOOLS"
+
+
+def engineering_voice_tools_enabled() -> bool:
+    """Capability-acquisition and engineering-change tools in voice sessions.
+
+    Off by default: on the owner PC (23 Dec 2026) no engineering change or
+    acquisition had ever been started, yet their 11 tools were sent with every
+    voice turn. Set to 1 (machine.json or environment) to offer them again.
+    """
+    from jarvis.machine_config import configured_text, load_machine_settings
+
+    try:
+        machine = load_machine_settings()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        machine = {}
+    value = configured_text(ENGINEERING_VOICE_TOOLS_ENV, machine, "") or ""
+    return value.strip().casefold() in {"1", "true", "yes", "on"}
+
 
 class WorkToolGroundingError(ValueError):
     pass
@@ -72,7 +91,7 @@ class WorkAgentTools:
 
     @property
     def tools(self) -> list:
-        return [
+        everyday = [
             self.start_background_work,
             self.list_background_work,
             self.list_recent_background_work,
@@ -84,6 +103,11 @@ class WorkAgentTools:
             self.continue_background_work,
             self.retry_failed_background_work,
             self.set_background_work_update_interval,
+        ]
+        if not engineering_voice_tools_enabled():
+            return everyday
+        return [
+            *everyday,
             self.start_capability_acquisition,
             self.activate_acquired_capability,
             self.disable_acquired_capability,

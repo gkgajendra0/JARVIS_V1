@@ -374,3 +374,40 @@ def test_planner_ledger_inherits_the_spoken_level_from_the_grammar():
         {"span": "mute it", "operation": "mute_master_volume"},
     )
     assert dict(req[0].parameters) == {"percent": 30.0}
+
+
+# ------------------------------------------- owner run 23 Dec 2026 (volume)
+
+
+def test_a_described_target_on_a_system_wide_action_is_satisfied():
+    # "Now increase volume to 100%." The planner named "volume" as the target.
+    # The step's only parameter is a number, so there is nothing to compare the
+    # word with: the verified volume change fulfils the request.
+    goal = "Now increase volume to 100%."
+    req = ledger(
+        goal,
+        {"span": "increase volume to 100%", "operation": "set_master_volume",
+         "target": "volume"},
+    )  # fmt: skip
+    result = assess(req, [native("set_master_volume", {"percent": 100})])
+    assert result.complete and result.verified
+
+
+def test_an_app_target_still_has_to_match_the_step():
+    goal = "Open Notepad."
+    req = ledger(
+        goal, {"span": "Open Notepad", "operation": "open_app", "target": "Notepad"}
+    )
+    opened_other = native("open_app", {"app": "Paint"}, app_id="app.paint")
+    assert not assess(req, [opened_other]).complete
+
+
+def test_a_described_target_contradicted_by_a_named_parameter_is_not_satisfied():
+    goal = "Minimize the editor window."
+    req = ledger(
+        goal,
+        {"span": "Minimize the editor window", "operation": "minimize_window",
+         "target": "editor"},
+    )  # fmt: skip
+    other = native("minimize_window", {"app": "Paint"})
+    assert not assess(req, [other]).complete

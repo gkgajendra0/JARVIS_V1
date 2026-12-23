@@ -27,6 +27,7 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 PERSISTABLE_SETTINGS = frozenset(
     {
         "JARVIS_LOG_LEVEL",
+        "JARVIS_VOICE_ENGINEERING_TOOLS",
         "JARVIS_AI_PROVIDER",
         "JARVIS_CHATGPT_PLAN_ENABLED",
         "JARVIS_CHATGPT_PLAN_MODEL",

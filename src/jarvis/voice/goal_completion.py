@@ -635,6 +635,11 @@ def _target_matches(requirement: LedgerRequirement, step: ExecutedStep) -> bool:
         for key, value in step.action.parameters.items()
         if isinstance(value, str) and key not in {"text", "task"}
     ]
+    if not values:
+        # A system-wide action (volume, media) names no app or window: a
+        # described target ("volume") has nothing to match or contradict.
+        # Owner run 23 Dec 2026: a verified volume change was refused here.
+        return True
     return any(wanted <= set(_tokens(value)) for value in values)
 
 
