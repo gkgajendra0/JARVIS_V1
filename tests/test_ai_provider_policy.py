@@ -248,6 +248,9 @@ def test_provider_sdk_imports_stay_inside_approved_adapter_boundaries() -> None:
         # Owner-approved controlled public Live adapter; no credential resolver.
         Path("src/jarvis/voice/gemini_live_session.py"),
         Path("src/jarvis/voice/scripted_speech.py"),
+        # Owner-approved operator brain (24 Dec 2026): paid Gemini key only,
+        # bounded by a daily rupee limit; it decides, governed steps act.
+        Path("src/jarvis/operator/brain.py"),
     }
     violations: list[tuple[Path, str]] = []
 

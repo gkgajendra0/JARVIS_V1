@@ -346,15 +346,14 @@ def test_model_override_replaces_the_default_model():
 
 def test_tab_chords_are_allowed_and_dangerous_ones_still_refused():
     desktop, engine, asked = _desktop()
-    for keys in ("CTRL+T", "ctrl+w", "Control+Tab"):
+    for keys in ("CTRL+T", "Control+Tab"):
         assert desktop.act({"action": "press_keys", "keys": keys}).ok
-    assert [a["keys"] for a in engine.acts] == [
-        ["CTRL", "T"],
-        ["CTRL", "W"],
-        ["CTRL", "TAB"],
-    ]
-    assert not desktop.act({"action": "press_keys", "keys": "ALT+F4"}).ok
+    assert [a["keys"] for a in engine.acts] == [["CTRL", "T"], ["CTRL", "TAB"]]
     assert asked == []
+    # CTRL+W can close unsaved work: the owner is asked first.
+    assert not desktop.act({"action": "press_keys", "keys": "ctrl+w"}).ok
+    assert asked and "CTRL+W" in asked[0]
+    assert not desktop.act({"action": "press_keys", "keys": "ALT+F4"}).ok
 
 
 def test_screen_check_decides_success_without_asking_the_owner():
