@@ -47,5 +47,8 @@ python tools\operator_bench\operator_bench.py --summary
 ```
 
 Before each task the tool waits for Enter, so you can reset the screen (for
-example close Chrome). After each task it asks whether it really succeeded;
-your answer is the success rate in the table.
+example close Chrome). After each task the PC checks the result on screen
+itself (app, window title, text present); "false done" in the table counts
+the runs where the brain said done but the screen check failed. Only the tasks
+nothing can check (closing a tab, whether a message really went) ask you.
+`--ask` also asks you after checked tasks, to audit the checks.

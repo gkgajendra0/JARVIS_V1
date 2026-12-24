@@ -355,3 +355,50 @@ def test_tab_chords_are_allowed_and_dangerous_ones_still_refused():
     ]
     assert not desktop.act({"action": "press_keys", "keys": "ALT+F4"}).ok
     assert asked == []
+
+
+def test_screen_check_decides_success_without_asking_the_owner():
+    desktop, _, _ = _desktop()
+    asked = []
+    task = {"check": {"app": "editor", "title": ["notes"], "text": ["first note"]}}
+    result = bench.RunResult("t", "b", "m", "step", finished=True)
+    bench.judge(result, task, desktop, ask=lambda q: asked.append(q) or "y")
+    assert result.success and result.checked_by == "screen" and asked == []
+
+    result = bench.RunResult("t", "b", "m", "plan", finished=True)
+    bench.judge(
+        result, {"check": {"text": ["Operator line"]}}, desktop, ask=lambda q: "y"
+    )
+    assert result.success is False and "lacks" in result.check_note
+    # A brain that said done when the screen disagrees counts as "false done".
+    row = {
+        "brain": "b",
+        "mode": "plan",
+        "success": False,
+        "finished": True,
+        "seconds": 1.0,
+        "brain_calls": 1,
+        "cost_usd": 0.0,
+    }
+    assert bench.summarize([row]).splitlines()[1].split()[4] == "1"
+
+
+def test_tasks_without_a_check_ask_the_owner_and_text_none_works():
+    desktop, _, _ = _desktop()
+    result = bench.RunResult("t", "b", "m", "step")
+    bench.judge(result, {}, desktop, ask=lambda q: "n")
+    assert result.success is False and result.checked_by == "owner"
+    ok, note = bench.verify(desktop, {"text_none": ["first note"]})
+    assert not ok and "still shows" in note
+    ok, _ = bench.verify(desktop, {"text_any": ["nothing", "search"]})
+    assert ok
+
+
+def test_every_task_but_send_and_close_has_a_screen_check():
+    tasks = bench.load_tasks(
+        bench.DEFAULT_TASKS, {"contact": "Test Person", "message": "hi", "song": "x"}
+    )
+    unchecked = {t["id"] for t in tasks if not t.get("check")}
+    assert unchecked == {"whatsapp_send", "chrome_close_tab"}
+    by_id = {t["id"]: t for t in tasks}
+    assert by_id["whatsapp_type"]["check"]["text"] == ["Test Person", "hi"]

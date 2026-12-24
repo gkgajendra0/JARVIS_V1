@@ -668,6 +668,8 @@ class RunResult:
     errors: list[str] = field(default_factory=list)
     final: str = ""
     success: bool | None = None
+    checked_by: str = ""
+    check_note: str = ""
     when: str = ""
 
 
@@ -814,8 +816,59 @@ def load_tasks(path: Path, values: dict[str, str]) -> list[dict[str, str]]:
             item = {**item, "skip": f"needs --var {', '.join(missing)}"}
         else:
             goal = goal.format(**values)
+            if isinstance(item.get("check"), dict):
+                item = {**item, "check": _format_check(item["check"], values)}
         out.append({**item, "goal": goal})
     return out
+
+
+def _format_check(check: dict[str, Any], values: dict[str, str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in check.items():
+        if isinstance(value, list):
+            out[key] = [str(v).format(**values) for v in value]
+        else:
+            out[key] = str(value).format(**values)
+    return out
+
+
+def verify(desktop: Desktop, check: dict[str, Any]) -> tuple[bool, str]:
+    """Check the result from the screen itself, not from the brain's word.
+
+    ``app``: the active window's app name contains this; ``title``: its title
+    contains every one of these; ``text``: every one appears in a control's
+    name or value; ``text_any``: at least one does; ``text_none``: none does.
+    Case is ignored.
+    """
+
+    _, active = desktop.active_window()
+    if active is None:
+        return False, "no active window"
+    title = active.title.casefold()
+    if check.get("app") and str(check["app"]).casefold() not in active.app.casefold():
+        return False, f"active app is {active.app!r}"
+    for part in check.get("title") or ():
+        if part.casefold() not in title:
+            return False, f"title lacks {part!r}"
+    wanted = [str(t).casefold() for t in check.get("text") or ()]
+    anyof = [str(t).casefold() for t in check.get("text_any") or ()]
+    banned = [str(t).casefold() for t in check.get("text_none") or ()]
+    if wanted or anyof or banned:
+        observation = desktop.engine.observe(active.ref)
+        seen = (
+            " \n ".join(f"{e.name} {e.value}".casefold() for e in observation.elements)
+            + " \n "
+            + title
+        )
+        for part in wanted:
+            if part not in seen:
+                return False, f"screen lacks {part!r}"
+        if anyof and not any(part in seen for part in anyof):
+            return False, "screen lacks the expected result"
+        for part in banned:
+            if part in seen:
+                return False, f"screen still shows {part!r}"
+    return True, "verified on screen"
 
 
 def summarize(rows: list[dict[str, Any]]) -> str:
@@ -823,21 +876,27 @@ def summarize(rows: list[dict[str, Any]]) -> str:
     for row in rows:
         groups.setdefault((row["brain"], row["mode"]), []).append(row)
     lines = [
-        f"{'brain':<18}{'mode':<6}{'runs':>5}{'success':>9}{'median s':>10}{'calls':>7}{'cost/task':>11}{'per month':>11}",
+        (
+            f"{'brain':<18}{'mode':<6}{'runs':>5}{'success':>9}{'false done':>11}"
+            f"{'median s':>10}{'calls':>7}{'cost/task':>11}{'per month':>11}"
+        ),
     ]
     for (brain, mode), items in sorted(groups.items()):
         judged = [r for r in items if r.get("success") is not None]
         ok = sum(1 for r in judged if r["success"])
         rate = f"{ok}/{len(judged)}" if judged else "-"
+        false_done = sum(1 for r in judged if r.get("finished") and not r["success"])
         median = statistics.median(r["seconds"] for r in items)
         calls = statistics.mean(r["brain_calls"] for r in items)
         cost = statistics.mean(r["cost_usd"] for r in items)
         lines.append(
-            f"{brain:<18}{mode:<6}{len(items):>5}{rate:>9}{median:>10.1f}{calls:>7.1f}"
+            f"{brain:<18}{mode:<6}{len(items):>5}{rate:>9}{false_done:>11}"
+            f"{median:>10.1f}{calls:>7.1f}"
             f"{'$' + format(cost, '.4f'):>11}{'$' + format(cost * TASKS_PER_MONTH, '.2f'):>11}"
         )
     lines.append(
-        f"(per month = {TASKS_PER_MONTH} tasks; time excludes waiting for your confirmations)"
+        f"(per month = {TASKS_PER_MONTH} tasks; time excludes waiting for your "
+        "confirmations; false done = the brain said done but it was not)"
     )
     return "\n".join(lines)
 
@@ -850,6 +909,33 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def judge(
+    result: RunResult,
+    task: dict[str, Any],
+    desktop: Desktop,
+    *,
+    ask_owner: bool = False,
+    ask=input,
+) -> None:
+    """Success from the screen check; the owner only where nothing can check."""
+
+    check = task.get("check")
+    if isinstance(check, dict) and check:
+        try:
+            ok, note = verify(desktop, check)
+        except Exception as exc:  # noqa: BLE001 - a failed look is a failed check
+            ok, note = False, f"check failed: {type(exc).__name__}"
+        result.success, result.checked_by, result.check_note = ok, "screen", note
+        print(f"  screen check: {'PASS' if ok else 'FAIL'} ({note})")
+        if not ask_owner:
+            return
+    answer = ask("  Did it really succeed? [y/n] ").strip().casefold()
+    owner = answer in {"y", "yes", "ha", "haan"}
+    if result.checked_by == "screen" and owner != result.success:
+        result.check_note += f"; owner disagreed ({'y' if owner else 'n'})"
+    result.success, result.checked_by = owner, "owner"
 
 
 def _default_out() -> Path:
@@ -917,6 +1003,11 @@ def main(argv: list[str] | None = None) -> int:
         help="only print the summary of the results file",
     )
     parser.add_argument("--list", action="store_true", help="list the tasks and exit")
+    parser.add_argument(
+        "--ask",
+        action="store_true",
+        help="also ask you after tasks the screen check covers (to audit the checks)",
+    )
     args = parser.parse_args(argv)
 
     out = args.out or _default_out()
@@ -953,15 +1044,11 @@ def main(argv: list[str] | None = None) -> int:
                     result = Operator(brain, desktop, screenshot=args.screenshot).run(
                         task["id"], task["goal"], mode
                     )
-                    answer = (
-                        input(
-                            f"  finished={result.finished} in {result.seconds:.1f}s, {result.brain_calls} calls, "
-                            f"${result.cost_usd:.4f}. Did it really succeed? [y/n] "
-                        )
-                        .strip()
-                        .casefold()
+                    print(
+                        f"  finished={result.finished} in {result.seconds:.1f}s, "
+                        f"{result.brain_calls} calls, ${result.cost_usd:.4f}"
                     )
-                    result.success = answer in {"y", "yes", "ha", "haan"}
+                    judge(result, task, desktop, ask_owner=args.ask)
                     with out.open("a", encoding="utf-8") as handle:
                         handle.write(
                             json.dumps(asdict(result), ensure_ascii=False) + "\n"
