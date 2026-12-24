@@ -108,6 +108,14 @@ class ImprovementSignals:
         status = "error" if result is None else str(result.get("status") or "")
         with self._lock:
             self._last_hands_status = status
+        if (result or {}).get("completion_mode") == "planner_fallback_to_operate_app":
+            # Rescued by desktop control, but the planner still failed.
+            self.record(
+                component="hands",
+                kind="planner failed, desktop fallback",
+                summary="Hands planner failed before any step; desktop control took over",
+            )
+            return
         partial = (result or {}).get("execution_outcome") == "partial"
         if status not in FAILED_HANDS_STATUSES and status != "error" and not partial:
             return

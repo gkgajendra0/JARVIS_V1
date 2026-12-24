@@ -211,6 +211,11 @@ class DesktopContext:
     opened: tuple[str, str, float] | None = None
     cleared_reason: str = ""
     last_look: str = ""
+    # Shared by every conversation of one runtime: the app JARVIS just opened
+    # survives a conversation restart (owner PC 24 Dec 2026: Chrome opened, the
+    # conversation restarted, and "select the first profile" no longer knew
+    # which app was meant).
+    shared: dict[str, Any] | None = None
 
     def current(self) -> DesktopBinding | None:
         if self.binding is None:
@@ -277,8 +282,12 @@ class DesktopContext:
 
     def note_opened(self, display_name: str, app_id: str) -> None:
         self.opened = (display_name, app_id, self.clock())
+        if self.shared is not None:
+            self.shared["opened"] = self.opened
 
     def recently_opened(self) -> tuple[str, str] | None:
+        if self.opened is None and self.shared is not None:
+            self.opened = self.shared.get("opened")
         if self.opened is None:
             return None
         name, app_id, at = self.opened
@@ -295,6 +304,25 @@ class DesktopContext:
             self.clear("application closed")
         if self.opened is not None and self.opened[1] == app_id:
             self.opened = None
+        shared = (self.shared or {}).get("opened")
+        if shared is not None and shared[1] == app_id:
+            self.shared.pop("opened", None)
+
+
+# One shared desktop note per capability runtime (it lives as long as JARVIS;
+# conversations come and go). Weak keys: a runtime that is gone takes its note.
+_SHARED_BY_RUNTIME: weakref.WeakKeyDictionary[Any, dict[str, Any]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _shared_for(runtime: Any) -> dict[str, Any] | None:
+    if runtime is None:
+        return None
+    try:
+        return _SHARED_BY_RUNTIME.setdefault(runtime, {})
+    except TypeError:  # not weak-referenceable: no sharing
+        return None
 
 
 class _StepRejected(Exception):
@@ -360,7 +388,7 @@ class DesktopSession:
         self._resolver_factory = app_resolver_factory
         self._resolver = None
         self._wait = transcript_wait_seconds
-        self.context = DesktopContext(clock=clock)
+        self.context = DesktopContext(clock=clock, shared=_shared_for(runtime))
         self._steps: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._step_counts: dict[int, int] = {}
         self._repeats: dict[str, int] = {}

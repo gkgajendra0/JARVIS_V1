@@ -1208,6 +1208,44 @@ class HandsGoalAgentTools:
             ),
         }
 
+    def _operate_app_after_planner_failure(
+        self, turn: ConversationTurn, failure_kind: str
+    ) -> dict[str, object] | None:
+        """The cloud planner failed before anything ran, while an app is in use:
+        hand the request to desktop control instead of giving up.
+
+        Owner PC, 24 Dec 2026: with Chrome open, "select the first profile" and
+        "add a new tab" each waited 11 s for a slow planner (Gemini 503 / high
+        demand) and ended with "Nothing was changed". Desktop control does
+        these steps directly. Nothing has run, so no step is repeated.
+        """
+
+        if self._desktop is None:
+            return None
+        in_use = (
+            self._desktop.context.current() or self._desktop.context.recently_opened()
+        )
+        if in_use is None:
+            return None
+        LOGGER.info(
+            "Hands planner failed before any step; continuing with desktop control "
+            "| failure_kind=%s",
+            failure_kind,
+        )
+        return {
+            "ok": False,
+            "status": "use_operate_app",
+            "execution_outcome": "not_started",
+            "completion_mode": "planner_fallback_to_operate_app",
+            "canonical_user_turn_id": turn.turn_id,
+            "reason": "The planner was too slow; nothing ran.",
+            "guidance": (
+                "Nothing ran. Do this now with operate_app, one step at a time: "
+                "observe the app in use, then act on its refs. Do not call "
+                "use_computer again for this request."
+            ),
+        }
+
     async def _remark_then_command(
         self, *, admission, parsed, turn, **kwargs: object
     ) -> dict[str, object] | None:
@@ -1965,6 +2003,11 @@ class HandsGoalAgentTools:
                 }
                 if not ledger:
                     result["execution_outcome"] = "not_started"
+                    fallback = self._operate_app_after_planner_failure(
+                        turn, failure_kind
+                    )
+                    if fallback is not None:
+                        result = fallback
                 if ledger:
                     result.update(_executed_summary(ledger))
                     result["ok"] = False
