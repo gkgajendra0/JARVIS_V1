@@ -581,3 +581,27 @@ def test_evidence_survives_an_ocr_slip_but_not_a_different_message():
     assert evidence_seen(_norm("aur bhai kahan ho?"), seen)
     assert not evidence_seen(_norm("see you tomorrow at office"), seen)
     assert not evidence_seen(_norm("hi"), _norm("this"))
+
+
+def test_the_brain_client_is_made_once_with_the_shared_tls_context(monkeypatch):
+    """Owner PC log 24 Dec: a new client per goal stalled the event loop ~1 s."""
+    from google import genai
+
+    from jarvis.operator import brain as brain_module
+    from jarvis.voice.gemini_tls import shared_ssl_context
+
+    made = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            made.append(kwargs)
+
+    monkeypatch.setattr(genai, "Client", Client)
+    monkeypatch.setattr(brain_module, "_CLIENTS", {})
+    ledger = SpendLedger(None, limit_inr=50)
+    GeminiOperatorBrain(api_key="k1", ledger=ledger)
+    GeminiOperatorBrain(api_key="k1", ledger=ledger)
+    assert len(made) == 1
+    options = made[0]["http_options"]
+    assert options.client_args["verify"] is shared_ssl_context()
+    assert options.async_client_args["ssl"] is shared_ssl_context()
