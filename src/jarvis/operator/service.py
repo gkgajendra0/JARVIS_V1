@@ -117,6 +117,11 @@ class OperatorService:
     async def _run(self, task: OperatorTask) -> None:
         report = await task.run()
         self.last = report
+        from jarvis.improvement.signals import improvement_signals
+
+        signals = improvement_signals()
+        if signals is not None:
+            signals.observe_operator_report(report.state, report.steps)
 
     def steer(self, words: str) -> dict[str, Any]:
         task = self._task
