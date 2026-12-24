@@ -357,11 +357,17 @@ def build_instructions(*, default_media_target: str | None = None) -> str:
     """Compose bounded machine-owned routing context without changing Authority."""
 
     from jarvis.computer.hcu_engine import engine_selected
+    from jarvis.operator.service import operator_service
     from jarvis.voice.desktop_tool import DESKTOP_INSTRUCTIONS
     from jarvis.voice.interactive_ui import INTERACTIVE_UI_INSTRUCTIONS, enabled
 
     instructions = INSTRUCTIONS
-    if engine_selected():
+    if operator_service() is not None:
+        from jarvis.voice.operator_tools import OPERATOR_INSTRUCTIONS
+
+        # The operator does in-app work; Live hands goals over, never clicks.
+        instructions += "\n\n" + OPERATOR_INSTRUCTIONS
+    elif engine_selected():
         # Typed desktop steps supersede the JSON-in-a-string direct lane.
         instructions += "\n\n" + DESKTOP_INSTRUCTIONS
     elif enabled():
@@ -510,7 +516,16 @@ _SELF = frozenset(
         "query_self_operational_evidence",
     }
 )
-_HANDS = frozenset({"use_computer", "operate_app"})
+_HANDS = frozenset(
+    {
+        "use_computer",
+        "operate_app",
+        "operator_start",
+        "operator_steer",
+        "operator_stop",
+        "operator_status",
+    }
+)
 _VISION = frozenset({"inspect_vision", "switch_vision_camera", "control_vision_follow"})
 
 # Base-instruction paragraphs that only explain how to use particular tools,
@@ -547,6 +562,7 @@ TOOL_SCOPED_PARAGRAPHS: tuple[tuple[str, frozenset[str]], ...] = (
     ("Vision head/body observations", _VISION),
     # Appended Hands lanes (jarvis.voice.desktop_tool / interactive_ui).
     ("Desktop control (this takes precedence", _HANDS),
+    ("Working on the computer (this takes precedence", _HANDS),
     ("Opt-in interactive UI lane is available", _HANDS | {"interactive_ui"}),
 )
 

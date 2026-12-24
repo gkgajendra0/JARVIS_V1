@@ -161,6 +161,13 @@ _CTRL_KEYS = {
     "F",  # find / search box: owner run 20 Dec (WhatsApp search refused)
     "K",  # quick search in chat and browser apps
     "L",  # address or search bar
+    # Tabs and windows (owner bench 24 Dec 2026): nothing is sent, saved or
+    # deleted. CTRL+W can close a document with unsaved work, so it is
+    # confirmed first like CTRL+S.
+    "T",
+    "W",
+    "N",
+    "TAB",
 }
 # Spellings models use for the same keys.
 _KEY_ALIASES = {
@@ -181,6 +188,7 @@ _KEY_CONSEQUENCES = {
     ("CTRL", "ENTER"): "external_side_effect",
     ("CTRL", "S"): "persistent_write",
     ("CTRL", "P"): "persistent_write",
+    ("CTRL", "W"): "destructive",
 }
 _SINGLE_CHARACTER = re.compile(r"^[A-Z0-9]$")
 _PASSWORD_ROLES = {"password", "password text", "secure text field"}
@@ -436,6 +444,13 @@ class DesktopInteractExecutor:
         if action == "press_keys":
             step["keys"] = list(normalize_keys(params.get("keys")))
             consequence = key_consequence(tuple(step["keys"]))
+            if step["keys"] == ["ENTER"] and params.get("enter_safe") is True:
+                # A plain Enter is a line break: where a complete observation of
+                # the window shows no send-like control (the newline_safe rule,
+                # plus enough controls to trust it), it submits a search or an
+                # address, not a message (owner bench 24 Dec 2026).
+                consequence = ""
+                step["enter_safe"] = True
         if action == "click_point":
             # A picture-based click names what it clicks; the name decides the
             # consequence exactly as for an observed control.

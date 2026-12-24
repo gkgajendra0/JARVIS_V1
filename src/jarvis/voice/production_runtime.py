@@ -516,6 +516,25 @@ def build_production_voice_runtime(
     configure_improvement_signals(
         ImprovementSignals(incident_service) if incident_service is not None else None
     )
+    from jarvis.operator.brain import build_brain as build_operator_brain
+    from jarvis.operator.service import (
+        OperatorService,
+        configure_operator,
+        operator_enabled,
+    )
+
+    if (
+        operator_enabled()
+        and capability_runtime.capability_for_operation("desktop_interact") is not None
+    ):
+        configure_operator(
+            OperatorService(
+                runtime=capability_runtime, brain_factory=build_operator_brain
+            )
+        )
+        LOGGER.info("JARVIS operator is on: PC goals run in the background")
+    else:
+        configure_operator(None)
     structured_hands = capability_catalog.by_key("windows:desktop.control")
     visual_hands = capability_catalog.by_key("visual:desktop.control")
     browser_hands = capability_catalog.by_key("browser:playwright")

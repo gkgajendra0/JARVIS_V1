@@ -498,7 +498,7 @@ async def test_password_fields_are_never_typed_into(world):
 async def test_disallowed_chords_never_reach_the_engine(world):
     ctx = world.utter("Save it.")
     await world.step(ctx, "observe", 1, last_step=False)
-    for n, keys in enumerate(["ALT+F4", "WIN+R", "CTRL+W", "F5"], start=2):
+    for n, keys in enumerate(["ALT+F4", "WIN+R", "F5"], start=2):
         result = await world.step(ctx, "press_keys", n, keys=keys)
         assert result["execution_outcome"] == "not_started", (keys, result)
     assert world.daemon.inputs == []

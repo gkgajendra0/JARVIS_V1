@@ -49,7 +49,6 @@ def test_editing_chords_are_allowed(keys, expected):
     "keys",
     [
         "RETURN",
-        "CTRL+W",
         "ALT+F4",
         "ALT+TAB",
         "WIN+R",
@@ -63,6 +62,15 @@ def test_editing_chords_are_allowed(keys, expected):
 def test_submitting_saving_closing_and_system_chords_are_refused(keys):
     with pytest.raises(ValueError):
         normalize_keys(keys)
+
+
+def test_tab_chords_are_allowed_and_closing_a_tab_is_confirmed_first():
+    from jarvis.capabilities.desktop_interact import key_consequence
+
+    for chord in ("CTRL+T", "CTRL+N", "CTRL+TAB", "CTRL+SHIFT+TAB", "CTRL+SHIFT+T"):
+        assert key_consequence(normalize_keys(chord)) == ""
+    # CTRL+W may close a document with unsaved work: the owner confirms it.
+    assert key_consequence(normalize_keys("CTRL+W")) == "destructive"
 
 
 @pytest.mark.parametrize(
