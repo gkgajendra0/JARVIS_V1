@@ -78,6 +78,8 @@ TOOL_ACTIONS = (
     "click_point",
 )
 _CONTEXT_IDLE_SECONDS = 600.0
+# Fewer observed controls than this: the app hides itself; Enter always asks.
+ENTER_SAFE_MIN_CONTROLS = 5
 _OPENED_HINT_SECONDS = 120.0
 _MAX_STEPS_PER_UTTERANCE = 24
 _MAX_REMEMBERED_STEPS = 256
@@ -238,6 +240,13 @@ class DesktopContext:
         self.snapshot_id = snapshot_id
         self.coverage_complete = complete
         self.touched_at = self.clock()
+
+    def enter_safe(self) -> bool:
+        """Enter alone runs unconfirmed only where line breaks are safe and the
+        app shows enough of itself to trust that (apps that hide their controls,
+        like WhatsApp, may have an unseen Send button)."""
+
+        return self.newline_safe() and len(self.controls) >= ENTER_SAFE_MIN_CONTROLS
 
     def newline_safe(self) -> bool:
         """Line breaks only where a complete observation shows no submit control."""
@@ -678,6 +687,8 @@ class DesktopSession:
                 parameters["mouse"] = mouse
         if action in {"type", "replace_text"}:
             parameters["newline_safe"] = self.context.newline_safe()
+        if action == "press_keys" and self.context.enter_safe():
+            parameters["enter_safe"] = True
         for name in ("query", "role", "text", "keys", "direction", "text_origin"):
             value = args.get(name)
             if isinstance(value, str) and value and value != "none":

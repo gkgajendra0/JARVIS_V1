@@ -7,8 +7,12 @@ from jarvis.voice.agent import (
 )
 from jarvis.voice.desktop_tool import DESKTOP_INSTRUCTIONS
 from jarvis.voice.interactive_ui import INTERACTIVE_UI_INSTRUCTIONS
+from jarvis.voice.operator_tools import OPERATOR_INSTRUCTIONS
 
-FULL = f"{INSTRUCTIONS}\n\n{DESKTOP_INSTRUCTIONS}\n\n{INTERACTIVE_UI_INSTRUCTIONS}"
+FULL = (
+    f"{INSTRUCTIONS}\n\n{DESKTOP_INSTRUCTIONS}\n\n{INTERACTIVE_UI_INSTRUCTIONS}"
+    f"\n\n{OPERATOR_INSTRUCTIONS}"
+)
 EVERY_TOOL = set().union(*(tools for _, tools in TOOL_SCOPED_PARAGRAPHS))
 # The 22 Dec voice-lab session.
 LAB = {

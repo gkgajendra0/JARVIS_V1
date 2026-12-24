@@ -440,10 +440,20 @@ class VoiceRuntimeController:
         active_end = self._active_end
         if active_end is None:
             return
-        self._timeout_handle = asyncio.get_running_loop().call_later(
-            seconds,
-            active_end.set,
-        )
+        loop = asyncio.get_running_loop()
+
+        def expire() -> None:
+            from jarvis.operator.service import operator_service
+
+            service = operator_service()
+            if service is not None and service.busy() and not active_end.is_set():
+                # The operator is still working: keep the conversation open so
+                # its question or result can be spoken (owner decision 24 Dec).
+                self._timeout_handle = loop.call_later(seconds, expire)
+                return
+            active_end.set()
+
+        self._timeout_handle = loop.call_later(seconds, expire)
 
     async def _inspect_active_speaker_turn(
         self,
@@ -1002,6 +1012,7 @@ class VoiceRuntimeController:
         self._active_end = active_end
         contested_watch: asyncio.Task | None = None
         contested_recovery = None
+        operator = None
         with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
             notice = await self._before_conversation_session()
         if notice is not None and initial_instructions is None:
@@ -1413,6 +1424,15 @@ class VoiceRuntimeController:
         add_turn_observer = getattr(bridge, "add_accepted_turn_observer", None)
         if callable(add_turn_observer):
             add_turn_observer(contested_recovery.observe_turn)
+        from jarvis.operator.service import operator_service
+
+        operator = operator_service()
+        if operator is not None:
+            # The background operator speaks through this conversation, and an
+            # answer to its question reaches it directly from the transcript.
+            operator.attach_speaker(speak_system)
+            if callable(add_turn_observer):
+                add_turn_observer(operator.observe_turn)
         contested_watch = asyncio.create_task(
             contested_recovery.watch(), name="jarvis-contested-watch"
         )
@@ -1535,6 +1555,8 @@ class VoiceRuntimeController:
             await active_end.wait()
         finally:
             self._cancel_timeout()
+            if operator is not None:
+                operator.detach_speaker(speak_system)
             if contested_watch is not None:
                 contested_watch.cancel()
             if contested_recovery is not None:

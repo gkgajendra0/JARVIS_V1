@@ -5,7 +5,9 @@ like the qualified Hands lab without typing settings each time:
 
 * owner verification ``session`` (no Windows Hello in daily use);
 * the HCU desktop engine (``operate_app``) when its executable is installed,
-  with silent interactive mode, as in ``Start-JarvisHcuHandsAcceptance.ps1``.
+  with silent interactive mode, as in ``Start-JarvisHcuHandsAcceptance.ps1``;
+* the background operator (``JARVIS_OPERATOR=on``) when the engine is on and
+  the paid Gemini key is present (owner decision 24 Dec 2026).
 
 An explicit value in machine.json or the environment always wins, so
 ``JARVIS_OWNER_VERIFICATION=hello`` or ``JARVIS_HANDS_DESKTOP_ENGINE=off``
@@ -86,6 +88,20 @@ def apply_daily_defaults(
                 HCU_EXECUTABLE,
                 home or jarvis_home(),
             )
+    engine_on = (
+        applied.get("JARVIS_HANDS_DESKTOP_ENGINE")
+        or str(env.get("JARVIS_HANDS_DESKTOP_ENGINE", "") or "").strip()
+        or str(machine.get("JARVIS_HANDS_DESKTOP_ENGINE", "") or "").strip()
+    ) == "hcu"
+    if (
+        unset("JARVIS_OPERATOR")
+        and engine_on
+        and str(env.get("JARVIS_GEMINI_PAID_API_KEY", "") or "").strip()
+    ):
+        # Owner decision 24 Dec 2026: PC goals go to the background operator
+        # (paid Gemini, daily rupee limit). JARVIS_OPERATOR=off restores Live
+        # clicking step by step.
+        applied["JARVIS_OPERATOR"] = "on"
     for name, value in applied.items():
         env[name] = value
     if applied:

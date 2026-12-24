@@ -112,7 +112,13 @@ class LocalReadAgentTools(_ConversationCapabilityTools):
 
     @property
     def tools(self) -> list:
+        from jarvis.operator.service import operator_service
+
         hands_tools = list(self._hands.tools)
+        if operator_service() is not None:
+            from jarvis.voice.operator_tools import OperatorAgentTools
+
+            hands_tools += OperatorAgentTools(self._conversation).tools
         self_awareness = self._runtime.catalog.by_key("local:self_awareness.read")
         if self_awareness is None or not self_awareness.execution_enabled:
             return hands_tools

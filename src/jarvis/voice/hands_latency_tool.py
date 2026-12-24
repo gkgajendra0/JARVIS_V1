@@ -83,7 +83,10 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
 
     @property
     def tools(self) -> list:
-        if self._desktop is None:
+        from jarvis.operator.service import operator_service
+
+        if self._desktop is None or operator_service() is not None:
+            # With the operator on, in-app work goes to it, not to Live.
             return [self.use_computer]
         return [self.use_computer, self.operate_app]
 

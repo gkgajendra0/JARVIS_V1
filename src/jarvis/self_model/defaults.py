@@ -921,6 +921,15 @@ def build_default_self_model() -> SelfModelRegistry:
             docs=("docs/SELF_IMPROVEMENT_LOOP.md",),
         ),
         C(
+            "operator",
+            "Background PC operator: a paid brain decides each step of a goal; every step "
+            "runs through governed desktop_interact.",
+            ("src/jarvis/operator",),
+            parent_component_id="jarvis",
+            logger_prefixes=("jarvis.operator",),
+            docs=("docs/OPERATOR.md",),
+        ),
+        C(
             "self_awareness",
             "Composition of Self Model, health registry, operational evidence and incidents.",
             ("src/jarvis/self_awareness.py", "src/jarvis/self_model"),
