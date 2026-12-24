@@ -77,6 +77,21 @@ BRAINS: dict[str, tuple[str, str, str]] = {
     "claude-opus": ("anthropic", "claude-opus-5-5", "ANTHROPIC_API_KEY"),
 }
 
+# Tab and window chords JARVIS's editing allowlist does not carry; none of
+# them sends, saves or deletes anything.
+EXTRA_CHORDS = frozenset(
+    {
+        ("CTRL", "T"),
+        ("CTRL", "W"),
+        ("CTRL", "N"),
+        ("CTRL", "R"),
+        ("CTRL", "TAB"),
+        ("CTRL", "SHIFT", "TAB"),
+        ("CTRL", "SHIFT", "T"),
+        ("F5",),
+    }
+)
+
 ACTION_NAMES = (
     "open_app",
     "focus_window",
@@ -482,7 +497,7 @@ class Desktop:
                 time.sleep(self.settle)
                 return ActOutcome(True, f"focused {ref}")
             if kind == "press_keys":
-                keys = self.rules.normalize_keys(action.get("keys"))
+                keys = bench_keys(self.rules, action.get("keys"))
                 consequence = self.rules.key_consequence(tuple(keys))
                 if (consequence or flagged) and not self._ask_owner(
                     f"press {'+'.join(keys)} in {getattr(self._window, 'app', 'the active window')}?"
@@ -556,6 +571,21 @@ class Desktop:
                 int(target.get("index") or 1),
             )
         return None
+
+
+def bench_keys(rules, value: object) -> tuple[str, ...]:
+    """JARVIS's key allowlist plus the tab and window chords above."""
+
+    try:
+        return tuple(rules.normalize_keys(value))
+    except ValueError:
+        parts = tuple(
+            part.strip().upper() for part in str(value or "").split("+") if part.strip()
+        )
+        parts = tuple("CTRL" if p == "CONTROL" else p for p in parts)
+        if parts in EXTRA_CHORDS:
+            return parts
+        raise
 
 
 def _read_image(value: str) -> tuple[str, bytes] | None:
