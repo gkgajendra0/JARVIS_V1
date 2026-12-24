@@ -1,4 +1,6 @@
-# The self-improvement loop's scoreboard: suites, baseline and scoring code.
-# Changes here need the owner's review (see evals/README.md).
+# The self-improvement loop's protected core (src/jarvis/improvement/protected.py).
+# Enforced by the required "protected-paths" check: the owner adds the label
+# owner-approved-protected-change. Code-owner review cannot be required here
+# because pull requests come from the owner's own account (no self-approval).
 /evals/ @gkgajendra0
 /src/jarvis/improvement/scoreboard.py @gkgajendra0

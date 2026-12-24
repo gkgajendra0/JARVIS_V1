@@ -12,10 +12,10 @@ Run: `python -m jarvis.improvement.scoreboard` (scores),
 `--check` (fail on any drop or newly failing case), `--write-baseline`
 (record new scores; only in a change the owner approves).
 
-Protection: `.github/CODEOWNERS` assigns this folder and the scoring code to
-the owner. Turn on "Require review from Code Owners" for `main` in the
-repository's branch protection so no change here can merge without the
-owner's review.
+Protection: this folder is part of the protected core
+(`src/jarvis/improvement/protected.py`). The required `protected-paths` check
+fails on any pull request that changes it until the owner adds the label
+`owner-approved-protected-change`. No agent adds that label.
 
 A score below 100% is expected: failing cases are the known gaps the
 improvement loop works on. Fixing a gap raises the score; the new baseline is
