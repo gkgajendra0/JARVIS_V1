@@ -61,6 +61,7 @@ PRICES: dict[str, tuple[float, float]] = {
     "claude-opus-5-5": (4.00, 20.00),
     "gemini-3.8-flash": (1.50, 7.50),
     "gemini-3.1-pro-preview": (2.00, 12.00),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
 }
 GEMINI_INTRO_PRICES = {"gemini-3.8-flash": (0.75, 3.75)}
 GEMINI_INTRO_END = datetime(2027, 1, 1, tzinfo=UTC)
@@ -153,7 +154,12 @@ class GeminiBrain:
             max_output_tokens=2048,
             thinking_config=types.ThinkingConfig(thinking_level="low"),
             http_options=types.HttpOptions(timeout=int(BRAIN_TIMEOUT_SECONDS * 1000)),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                disable=True
+            ),
         )
+        if "lite" in self.model:
+            config.thinking_config = None
 
         def call() -> BrainReply:
             started = time.perf_counter()
@@ -243,11 +249,14 @@ class ClaudeBrain:
         return _retrying(call)
 
 
-def build_brain(name: str, env: dict[str, str] | None = None) -> Brain:
+def build_brain(
+    name: str, env: dict[str, str] | None = None, *, model: str = ""
+) -> Brain:
     env = dict(os.environ if env is None else env)
     if name not in BRAINS:
         raise SystemExit(f"unknown brain {name!r}; choose from {', '.join(BRAINS)}")
-    provider, model, key_env = BRAINS[name]
+    provider, default_model, key_env = BRAINS[name]
+    model = model.strip() or default_model
     key = (env.get(key_env) or "").strip()
     if not key and provider == "gemini" and key_env != "GOOGLE_API_KEY":
         raise SystemExit(
@@ -860,6 +869,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--var", action="append", default=[], help="name=value for task placeholders"
     )
+    parser.add_argument(
+        "--model",
+        default="",
+        help="use this model id instead of the brain's default (e.g. gemini-3.5-flash-lite)",
+    )
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument(
         "--screenshot",
@@ -891,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give at least one --brain")
     modes = args.mode or ["step", "plan"]
     desktop = _real_desktop(console_confirm)
-    brains = [build_brain(name) for name in args.brain]
+    brains = [build_brain(name, model=args.model) for name in args.brain]
     print(
         "Before each task, put the PC in a normal state (task's app closed unless the task says otherwise)."
     )

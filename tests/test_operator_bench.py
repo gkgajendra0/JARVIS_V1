@@ -332,3 +332,13 @@ def test_build_brain_names_the_missing_key():
         bench.build_brain("claude-haiku", env={})
     with pytest.raises(SystemExit, match="paid Gemini key"):
         bench.build_brain("gemini-flash", env={})
+
+
+def test_model_override_replaces_the_default_model():
+    brain = bench.build_brain(
+        "claude-haiku", env={"ANTHROPIC_API_KEY": "k"}, model="claude-sonnet-5-5"
+    )
+    assert brain.model == "claude-sonnet-5-5"
+    assert bench.build_brain("claude-haiku", env={"ANTHROPIC_API_KEY": "k"}).model == (
+        "claude-haiku-5-5"
+    )
