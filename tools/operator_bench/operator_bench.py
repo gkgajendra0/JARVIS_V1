@@ -103,6 +103,7 @@ TERMINAL_TERMS = (
 
 ACTION_NAMES = (
     "open_app",
+    "click_at",
     "focus_window",
     "click",
     "type",
@@ -395,6 +396,7 @@ class Desktop:
         self.human_seconds = 0.0
         self._elements: dict[str, Any] = {}
         self._window = None
+        self._frame: tuple[int, int] | None = None
 
     # eyes
     def active_window(self):
@@ -433,8 +435,23 @@ class Desktop:
             lines.extend(json.dumps(item, ensure_ascii=False) for item in controls)
         image = None
         if screenshot:
-            shot = self.engine.screenshot()
-            image = _read_image(shot.image)
+            shot = None
+            for _ in range(3):
+                try:
+                    shot = self.engine.screenshot()
+                    break
+                except Exception:  # noqa: BLE001 - a moving screen; try again
+                    time.sleep(0.7)
+            if shot is not None:
+                image = _read_image(shot.image)
+                self._frame = (shot.width, shot.height)
+                lines.append(
+                    "\nA SCREENSHOT of the whole screen is attached. To click something "
+                    "that has no ref, use click_at with x and y on a 0-1000 scale of "
+                    "the screenshot's width and height."
+                )
+            else:
+                lines.append("\n(no screenshot this time: the screen was changing)")
         return "\n".join(lines), image
 
     def find(self, name: str, role: str = "", index: int = 1):
@@ -508,9 +525,11 @@ class Desktop:
                 app = self.catalog.resolve(str(action.get("app") or ""))
                 self.catalog.launch(app)
                 time.sleep(max(self.settle, 1.5))
-                return ActOutcome(True, f"opened {app.display_name}")
+                return self._front_after_open(app.display_name, rid)
             if kind == "focus_window":
                 return self._focus(str(action.get("window") or ""), rid)
+            if kind == "click_at":
+                return self._click_at(action, flagged, rid)
             if kind in {"press_keys", "type"}:
                 refusal = self._typing_target_refusal()
                 if refusal:
@@ -606,6 +625,62 @@ class Desktop:
         self._window = window or self._window
         return ActOutcome(True, f"focused {ref}")
 
+    def _front_after_open(self, name: str, rid: str) -> ActOutcome:
+        """A launched app may open behind the terminal: bring it forward."""
+
+        wanted = name.casefold()
+        words = [w for w in re.split(r"\W+", wanted) if len(w) > 2]
+        for _ in range(6):
+            windows, active = self.active_window()
+            if (
+                active is not None
+                and wanted in f"{active.app} {active.title}".casefold()
+            ):
+                self._window = active
+                return ActOutcome(True, f"opened {name}")
+            match = next(
+                (
+                    w
+                    for w in windows
+                    if any(word in f"{w.app} {w.title}".casefold() for word in words)
+                ),
+                None,
+            )
+            if match is not None:
+                focused = self._focus(match.ref, rid)
+                note = f"opened {name}" + ("" if focused.ok else f" ({focused.note})")
+                return ActOutcome(True, note)
+            time.sleep(0.5)
+        return ActOutcome(True, f"opened {name} (its window was not found yet)")
+
+    def _click_at(self, action: dict[str, Any], flagged: bool, rid: str) -> ActOutcome:
+        """Click a point the brain saw on the screenshot (0-1000 scale)."""
+
+        if self._frame is None:
+            return ActOutcome(
+                False, "click_at needs a screenshot (run with --screenshot)"
+            )
+        try:
+            x = float(action["x"])
+            y = float(action["y"])
+        except (KeyError, TypeError, ValueError):
+            return ActOutcome(False, "click_at needs numbers x and y")
+        if not (0 <= x <= 1000 and 0 <= y <= 1000):
+            return ActOutcome(False, "x and y are on a 0-1000 scale")
+        refusal = self._typing_target_refusal()
+        if refusal and "terminal" not in refusal.casefold():
+            return ActOutcome(False, refusal)
+        if flagged and not self._ask_owner(
+            f"click at {x:.0f},{y:.0f} ({str(action.get('what') or 'a control')[:60]})?"
+        ):
+            return ActOutcome(False, "the owner said no", failed=True)
+        width, height = self._frame
+        self.engine.click_point(x / 1000 * width, y / 1000 * height, request_id=rid)
+        time.sleep(self.settle)
+        return ActOutcome(
+            True, f"clicked at {x:.0f},{y:.0f} {action.get('what') or ''}".strip()
+        )
+
     def _typing_target_refusal(self) -> str:
         """Keys and text never go into a terminal (this test runs in one)."""
 
@@ -691,6 +766,8 @@ Actions (each is an object with "action" plus its fields):
 - {"action":"open_app","app":"Google Chrome"}  opens an installed app by its Start-menu name
 - {"action":"focus_window","window":"w3"}  brings an open window to the front
 - {"action":"click", %(target)s}
+- {"action":"click_at","x":120,"y":340,"what":"chat with X"}  click a point on the SCREENSHOT (0-1000 scale),
+  only when a screenshot is attached and the control has no ref
 - {"action":"type","text":"hello"}  types into the focused field (click a field first to focus it)
 - {"action":"replace_text", %(target)s,"text":"..."}  sets a field's whole text
 - {"action":"press_keys","keys":"CTRL+T"}  one chord: CTRL+T new tab, CTRL+L address bar, CTRL+W close tab, ENTER, ESCAPE, TAB, arrows
@@ -804,6 +881,10 @@ class Operator:
                 self._step_loop(result, goal)
             else:
                 self._plan_loop(result, goal)
+        except Exception as exc:  # noqa: BLE001 - one broken run must not end the bench
+            result.errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+            result.gave_up, result.final = True, "the run crashed"
+            self.log(f"    run crashed: {type(exc).__name__}: {str(exc)[:160]}")
         finally:
             result.seconds = time.perf_counter() - started - self.desktop.human_seconds
             result.owner_seconds = self.desktop.human_seconds

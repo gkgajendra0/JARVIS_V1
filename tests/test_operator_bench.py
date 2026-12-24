@@ -394,14 +394,15 @@ def test_tasks_without_a_check_ask_the_owner_and_text_none_works():
     assert ok
 
 
-def test_every_task_but_send_and_close_has_a_screen_check():
+def test_tasks_without_a_reliable_screen_check_are_owner_judged():
     tasks = bench.load_tasks(
         bench.DEFAULT_TASKS, {"contact": "Test Person", "message": "hi", "song": "x"}
     )
     unchecked = {t["id"] for t in tasks if not t.get("check")}
-    assert unchecked == {"whatsapp_send", "chrome_close_tab"}
+    # WhatsApp shows no text to the accessibility tree: the owner judges it.
+    assert unchecked == {"whatsapp_send", "whatsapp_type", "chrome_close_tab"}
     by_id = {t["id"]: t for t in tasks}
-    assert by_id["whatsapp_type"]["check"]["text"] == ["Test Person", "hi"]
+    assert by_id["youtube_search"]["check"]["text"] == ["x"]
 
 
 def test_keys_never_go_into_the_terminal_running_the_test():
@@ -432,3 +433,39 @@ def test_focus_fails_honestly_when_windows_keeps_another_window_in_front():
     assert not out.ok and "did not come to the front" in out.note
     desktop.foreground = lambda pid, title: (pid, title) == (10, "Notes - Editor")
     assert desktop.act({"action": "focus_window", "window": "w1"}).ok
+
+
+def test_click_at_maps_the_0_1000_scale_to_screen_pixels():
+    clicks = []
+
+    class Engine(FakeEngine):
+        def screenshot(self):
+            from jarvis.computer.desktop_engine import EngineScreen
+
+            return EngineScreen(2000, 1000, "data:image/png;base64,iVBORw0KGgo=")
+
+        def click_point(self, x, y, *, request_id, mouse="click"):
+            clicks.append((x, y))
+            return EngineActResult(True, {})
+
+    desktop = bench.Desktop(Engine(ELEMENTS), FakeCatalog(), lambda q: True, settle=0)
+    assert not desktop.act(
+        {"action": "click_at", "x": 500, "y": 500}
+    ).ok  # no picture yet
+    _, image = desktop.look(screenshot=True)
+    assert image is not None and image[0] == "image/png"
+    assert desktop.act({"action": "click_at", "x": 250, "y": 500, "what": "chat"}).ok
+    assert clicks == [(500.0, 500.0)]
+    assert not desktop.act({"action": "click_at", "x": 1500, "y": 10}).ok
+
+
+def test_a_crash_inside_a_run_is_recorded_not_raised():
+    desktop, engine, _ = _desktop()
+
+    def broken(ref):
+        raise RuntimeError("layout changed")
+
+    engine.observe = broken
+    brain = ScriptedBrain([])
+    result = bench.Operator(brain, desktop, log=lambda *_: None).run("t", "x", "step")
+    assert result.gave_up and result.final == "the run crashed"
