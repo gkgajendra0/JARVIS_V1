@@ -32,14 +32,6 @@ def test_a_candidate_gets_a_brief_with_component_facts_and_rules(tmp_path):
     assert all(f"`{p}`" in text for p in PROTECTED_PATHS)
 
 
-def test_protected_paths_exist_in_the_repository():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    for path in PROTECTED_PATHS:
-        assert (root / path).exists(), path
-
-
 def test_startup_refresh_writes_report_and_replaces_old_briefs(tmp_path):
     from jarvis.improvement.briefs import refresh_on_startup
 

@@ -23,22 +23,9 @@ import re
 import time
 from pathlib import Path
 
+from jarvis.improvement.protected import PROTECTED_PATHS
 from jarvis.improvement.report import ProblemLine, build_report
 from jarvis.incidents import IncidentRecord, SqliteIncidentStore
-
-# Paths a self-made change may never touch; changes there go to the owner as
-# their own proposal (docs/SELF_IMPROVEMENT_LOOP.md, "Protected core").
-PROTECTED_PATHS = (
-    "evals/",
-    "src/jarvis/improvement/scoreboard.py",
-    ".github/",
-    "src/jarvis/authority/",
-    "policies/",
-    "src/jarvis/model_routing/budget.py",
-    "src/jarvis/model_routing/operational_budget.py",
-    "src/jarvis/self_repair/",
-    "src/jarvis/promotion/",
-)
 
 # Incident components that are named differently in the Self Model.
 _COMPONENT_ALIASES = {
