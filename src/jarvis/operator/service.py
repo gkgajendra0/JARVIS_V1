@@ -86,14 +86,18 @@ class OperatorService:
         goal = " ".join(str(goal).split())[:1500]
         if not goal:
             return {"ok": False, "status": "invalid", "reason": "no goal"}
-        if self.busy():
+        if self.busy() and self._task is not None:
+            # A new request while a task runs joins it instead of asking the
+            # owner whether to stop the old one (owner PC test 24 Dec: "Open
+            # Teju chat" during the Teju search made JARVIS ask that).
+            self._task.steer(goal)
             return {
-                "ok": False,
-                "status": "busy",
-                "current_goal": self._task.goal if self._task else "",
+                "ok": True,
+                "status": "added_to_current_task",
                 "guidance": (
-                    "The operator is already working on another goal. Ask the user "
-                    "whether to stop it (operator_stop) or add this to it (operator_steer)."
+                    "The operator is already working; this was added to its current "
+                    "task. Say in a few words that you will do that too. Only if the "
+                    "user asks to stop or cancel, call operator_stop."
                 ),
             }
         try:

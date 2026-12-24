@@ -225,10 +225,11 @@ async def test_enter_waits_for_the_owners_spoken_yes(spoken):
         [
             {"actions": [{"action": "open_app", "app": "Fictional Chat"}]},
             {
+                "thought": "Type the message and send it",
                 "actions": [
                     {"action": "type", "element": "r20", "text": "see you"},
                     {"action": "press_keys", "keys": "ENTER"},
-                ]
+                ],
             },
             {
                 "actions": [
@@ -245,6 +246,8 @@ async def test_enter_waits_for_the_owners_spoken_yes(spoken):
         await asyncio.sleep(0.01)
     assert task.waiting_for_answer(), said
     assert said[-1].startswith("Should I") and "see you" in said[-1]
+    # The question says why, so Enter is not mistaken for something else.
+    assert said[-1].endswith("I want to: Type the message and send it.")
     assert [a for a in spoken.daemon.inputs if a.get("keys")] == []
     assert task.answer("Yes.")
     report = await runner
@@ -384,7 +387,9 @@ async def test_service_runs_one_goal_and_keeps_messages_for_the_next_session(wor
     )
     service = OperatorService(runtime=world.tools._runtime, brain_factory=lambda: brain)
     assert service.start("Open Notepad")["status"] == "started"
-    assert service.start("Something else")["status"] == "busy"
+    joined = service.start("Also open Calculator")
+    assert joined["status"] == "added_to_current_task"
+    assert "Also open Calculator" in service._task._owner_said
     await asyncio.wait_for(service._runner, 5)
     assert service.status()["status"] == "done"
     heard: list[str] = []

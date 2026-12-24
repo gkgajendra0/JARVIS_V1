@@ -93,7 +93,9 @@ Actions:
 - {"action":"fail","reason":"why it cannot be done"}
 
 Rules:
-- Prefer shortcuts and typing over hunting for buttons. To open a chat, contact or file: use the app's search.
+- Prefer shortcuts and typing over hunting for buttons. To open a chat, contact or file: use the app's search,
+  then CLICK the result (click, or click_point on the picture). In chat apps (WhatsApp) ENTER sends a
+  message, so never press ENTER to pick a search result there; ENTER only to send the goal's message.
 - Sending, saving, deleting and closing tabs need the owner's yes: JARVIS asks them itself when you do it.
   Never ask for that yourself, and never send or post anything the goal did not ask for.
 - Never type passwords, never pay, sign in, install or change settings.
@@ -213,6 +215,7 @@ class OperatorTask:
         self._notes: list[str] = []
         self._owner_said: list[str] = []
         self._heard: list[str] = []
+        self._thought = ""
         self._answer: asyncio.Future | None = None
         self.asked_at = 0.0  # wall clock of the open question
         self._stopped = False
@@ -223,7 +226,7 @@ class OperatorTask:
 
     def steer(self, words: str) -> None:
         words = " ".join(str(words).split())[:500]
-        if words:
+        if words and words not in self._owner_said:
             self._owner_said.append(words)
             for heard in list(self._heard):
                 if heard in words:
@@ -353,6 +356,7 @@ class OperatorTask:
                 self._notes.append(f"(your last reply was unusable: {exc})")
                 continue
             LOGGER.info("Operator decided | %s | actions=%s", thought, len(actions))
+            self._thought = thought
             for action in actions:
                 if self._stopped:
                     return
@@ -422,7 +426,10 @@ class OperatorTask:
         self, args: dict[str, Any], result: dict[str, Any]
     ) -> dict[str, Any] | None:
         summary = str(result.get("confirm") or args["action"])
-        words = await self._ask_owner(f"Should I {summary}?")
+        why = self._thought.strip().rstrip(".")
+        # Say why, so "press Enter" is not heard as "send" (owner PC test 24 Dec).
+        question = f"Should I {summary}?" + (f" I want to: {why}." if why else "")
+        words = await self._ask_owner(question)
         if self._stopped:
             return None
         if words and is_spoken_yes(words):
