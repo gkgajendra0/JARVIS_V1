@@ -92,6 +92,11 @@ EXTRA_CHORDS = frozenset(
     }
 )
 
+# Fewer visible buttons and fields than this: the app hides its controls.
+MIN_VISIBLE_CONTROLS = 5
+BUTTON_ROLES = frozenset({"button", "splitbutton", "menuitem"})
+INPUT_ROLES = frozenset({"textbox", "edit", "searchbox", "combobox", "document"})
+
 # Windows the operator never types into: the console running this test.
 TERMINAL_TERMS = (
     "windowsterminal",
@@ -705,9 +710,18 @@ class Desktop:
             observation = self.engine.observe(self._window.ref)
         except Exception:  # noqa: BLE001 - unknown means ask
             return True
+        controls = [
+            e
+            for e in observation.elements
+            if e.role in BUTTON_ROLES or e.role in INPUT_ROLES
+        ]
+        if not observation.coverage_complete or len(controls) < MIN_VISIBLE_CONTROLS:
+            # The app hides its controls (WhatsApp, owner PC 24 Dec): a Send
+            # button may be there unseen, so Enter is never assumed harmless.
+            return True
         for element in observation.elements:
             label = f"{element.name} {element.description}".casefold()
-            if element.role in {"button", "splitbutton", "menuitem"} and any(
+            if element.role in BUTTON_ROLES and any(
                 re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", label)
                 for term in self.rules.SUBMIT_TERMS
             ):

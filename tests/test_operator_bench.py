@@ -417,7 +417,15 @@ def test_keys_never_go_into_the_terminal_running_the_test():
 
 
 def test_enter_runs_by_itself_where_nothing_can_be_sent():
-    engine = FakeEngine((EngineElement("r1", "textbox", "Address and search bar"),))
+    engine = FakeEngine(
+        (
+            EngineElement("r1", "textbox", "Address and search bar"),
+            EngineElement("r2", "button", "Back"),
+            EngineElement("r3", "button", "Forward"),
+            EngineElement("r4", "button", "Reload"),
+            EngineElement("r5", "button", "New Tab"),
+        )
+    )
     asked = []
     desktop = bench.Desktop(engine, FakeCatalog(), lambda q: asked.append(q), settle=0)
     assert desktop.act({"action": "press_keys", "keys": "ENTER"}).ok
@@ -469,3 +477,13 @@ def test_a_crash_inside_a_run_is_recorded_not_raised():
     brain = ScriptedBrain([])
     result = bench.Operator(brain, desktop, log=lambda *_: None).run("t", "x", "step")
     assert result.gave_up and result.final == "the run crashed"
+
+
+def test_enter_asks_in_an_app_that_hides_its_controls():
+    # WhatsApp shows the accessibility tree almost nothing: a Send button may
+    # be on screen unseen, so Enter asks.
+    engine = FakeEngine((EngineElement("r1", "button", "Minimize"),))
+    asked = []
+    desktop = bench.Desktop(engine, FakeCatalog(), lambda q: asked.append(q), settle=0)
+    out = desktop.act({"action": "press_keys", "keys": "ENTER"})
+    assert asked and not out.ok and engine.acts == []
