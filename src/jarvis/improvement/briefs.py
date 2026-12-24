@@ -39,6 +39,7 @@ _SUITES_BY_PART = {
     "conversation": ("owner_correction", "voice_output_safety"),
     "runtime.voice": ("voice_output_safety",),
     "voice_runtime": ("voice_output_safety",),
+    "operator": ("operator_safety",),
 }
 
 

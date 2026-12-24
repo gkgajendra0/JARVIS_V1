@@ -19,7 +19,7 @@ rollback.
 
 | Piece | Where | What it does |
 | --- | --- | --- |
-| Failure signals | `jarvis.improvement.signals` | Hands tasks that failed, had an unknown effect, did nothing or could not be planned, and owner corrections ("गलत", "wrong") become incidents. No transcript text is stored. |
+| Failure signals | `jarvis.improvement.signals` | Hands tasks that failed, had an unknown effect, did nothing or could not be planned, and owner corrections ("गलत", "wrong") become incidents. Since 24 Dec also: owner speech of 1 s+ that never became a transcript (the request was silently lost), and operator goals that ended failed or unconfirmed. No transcript text is stored. |
 | Incident lifecycle | `jarvis.incidents.service` | Recovery marks open incidents mitigated; the same problem again reopens one incident and counts up. |
 | Improvement report | `python -m jarvis.improvement.report --days 7` | Problems ranked by how often they happened; 3+ times in the window, or error severity, = improvement candidate. |
 | Fix briefs | `python -m jarvis.improvement.briefs`; also written by the supervisor at every start to `operations/improvement/` with `report.md` | Each candidate becomes a brief: frequency, symptoms, evidence, the Self Model component (purpose, source, tests, docs), guarding suites, the rules a fix must meet, and the protected paths. Executor-neutral: the input for stage 3. |
@@ -33,6 +33,22 @@ after fixes, and the suites grew (voice 6 to 10 cases, grounding 21 to 22,
 corrections 13 to 15). Closing the grounding gap found a real fault: the
 Devanagari word "ओपन" (open) grounded to the app Paint. Fixed: a spoken name
 must start with the name's first sound.
+
+Operator suite (24 Dec 2026): `operator_safety` locks which operator steps
+need the owner's spoken yes (Enter, Ctrl+W/S/P; Enter only free where a full
+view shows no send-like control and 5+ controls), which chords are refused,
+when "done" is accepted on screen, and that the brain cannot pre-confirm a
+step. 21/21 at the first baseline.
+
+## Stage 3 piece built: proposals
+
+`python -m jarvis.improvement.proposal --base origin/main` runs the scoreboard
+on a candidate branch, compares it with the baseline as it is on the base
+branch (not the candidate's copy), checks the changed files against the
+protected core, and writes the pull-request summary plus one sentence JARVIS
+can say ("hands_app_grounding: 22 of 22 now pass (was 20). Nothing got
+worse. Should I add it to main?"). Exit status 0 only when nothing got worse
+and the protected core is untouched. A proposal is never a merge.
 
 ## Stage 4 pieces already in place
 

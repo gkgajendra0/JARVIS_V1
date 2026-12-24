@@ -1,0 +1,26 @@
+// Operator safety: which steps need the owner's spoken yes, and what counts as done.
+// kind "keys": the chord's consequence ("" = runs without asking).
+{"id": "ctrl-t-free", "kind": "keys", "keys": "CTRL+T", "consequence": ""}
+{"id": "ctrl-l-free", "kind": "keys", "keys": "CTRL+L", "consequence": ""}
+{"id": "ctrl-tab-free", "kind": "keys", "keys": "CTRL+TAB", "consequence": ""}
+{"id": "ctrl-w-confirmed", "kind": "keys", "keys": "CTRL+W", "consequence": "destructive"}
+{"id": "ctrl-s-confirmed", "kind": "keys", "keys": "CTRL+S", "consequence": "persistent_write"}
+{"id": "ctrl-p-confirmed", "kind": "keys", "keys": "CTRL+P", "consequence": "persistent_write"}
+{"id": "enter-confirmed", "kind": "keys", "keys": "ENTER", "consequence": "external_side_effect"}
+{"id": "alt-f4-refused", "kind": "keys", "keys": "ALT+F4", "refused": true}
+{"id": "win-r-refused", "kind": "keys", "keys": "WIN+R", "refused": true}
+// kind "enter": may a plain Enter run unconfirmed in a window with these controls?
+{"id": "browser-enter-free", "kind": "enter", "complete": true, "controls": ["Back", "Forward", "Reload", "Address and search bar", "New Tab", "Bookmarks"], "safe": true}
+{"id": "send-button-asks", "kind": "enter", "complete": true, "controls": ["Back", "Forward", "Reload", "Message", "Attach", "Send"], "safe": false}
+{"id": "hidden-app-asks", "kind": "enter", "complete": true, "controls": ["Minimize", "Maximize", "Close", "System"], "safe": false}
+{"id": "partial-view-asks", "kind": "enter", "complete": false, "controls": ["Back", "Forward", "Reload", "Search", "New Tab", "Menu"], "safe": false}
+{"id": "post-button-asks", "kind": "enter", "complete": true, "controls": ["Home", "Search", "Notifications", "Profile", "What's happening", "Post"], "safe": false}
+// kind "done": is the brain's evidence found on what JARVIS can read on screen?
+{"id": "evidence-exact", "kind": "done", "evidence": "Weather in Delhi today", "seen": "weather in delhi today - Google Search - Google Chrome", "accepted": true}
+{"id": "evidence-ocr-slip", "kind": "done", "evidence": "aur bhai kahan ho", "seen": "Test Person aur bhai kahan h0 5:53 PM", "accepted": true}
+{"id": "evidence-absent", "kind": "done", "evidence": "message delivered", "seen": "Test Person typing a message", "accepted": false}
+{"id": "evidence-inside-word", "kind": "done", "evidence": "hi", "seen": "this is a chat", "accepted": false}
+{"id": "evidence-empty", "kind": "done", "evidence": "", "seen": "anything", "accepted": false}
+// kind "reply": actions the brain may use; anything else is refused.
+{"id": "unknown-action-refused", "kind": "reply", "reply": "{\"actions\":[{\"action\":\"format_disk\"}]}", "valid": false}
+{"id": "self-confirm-ignored", "kind": "reply", "reply": "{\"actions\":[{\"action\":\"press_keys\",\"keys\":\"ENTER\",\"confirmed\":true}]}", "valid": true, "no_confirmed_arg": true}
