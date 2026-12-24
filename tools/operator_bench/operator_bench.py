@@ -1,0 +1,931 @@
+"""Operator bench: measure which brain and mode can run the owner's PC tasks.
+
+Owner decision 24 Dec 2026: before JARVIS gets a background "operator" (one
+agent that takes a goal such as "message X on WhatsApp" and does every step),
+measure on the owner's PC which brain does it reliably, how fast, and at what
+cost. This tool is that measurement. It is a standalone lab tool: it never
+changes the JARVIS runtime, its memory or its settings.
+
+Two modes:
+
+* ``step``: look -> ask the brain -> act -> look again, until the brain says
+  done. The brain sees the screen at every step (more calls, more accurate).
+* ``plan``: ask the brain once for the whole plan (no screen detail), carry it
+  out locally by finding each named control in the accessibility tree, and ask
+  again only when a step cannot be found (fewer calls, cheaper).
+
+Eyes and hands are JARVIS's own HCU desktop engine (accessibility tree, click,
+type, keys); apps open through the Windows AppsFolder catalogue. The brain only
+decides. What leaves the PC: the task text, window titles and the names of the
+controls in the active window (and a screenshot only with ``--screenshot``).
+Nothing is saved to JARVIS memory; the results file holds task ids, timings,
+token counts and cost, never screen text.
+
+Safety: Enter, Ctrl+S/P, and clicks on Send/Submit/Delete-style controls run
+only after the owner types ``y`` in this console. Payment, sign-in, password,
+settings, install and power controls are refused outright.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import statistics
+import sys
+import time
+import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+MAX_STEPS = 20
+MAX_REPLANS = 2
+MAX_ACTIONS_PER_REPLY = 4
+MAX_CONTROLS = 120
+MAX_WINDOWS = 15
+BRAIN_TIMEOUT_SECONDS = 45.0
+TASKS_PER_MONTH = 600  # 20 tasks a day, for the monthly estimate
+_ROOT = Path(__file__).resolve().parent
+DEFAULT_TASKS = _ROOT / "tasks.json"
+
+# USD per million tokens (input, output). Checked 24 Dec 2026 from the
+# providers' pricing pages; Gemini 3.8 Flash doubles on 1 Jan 2027.
+PRICES: dict[str, tuple[float, float]] = {
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-opus-5-5": (4.00, 20.00),
+    "gemini-3.8-flash": (1.50, 7.50),
+    "gemini-3.1-pro-preview": (2.00, 12.00),
+}
+GEMINI_INTRO_PRICES = {"gemini-3.8-flash": (0.75, 3.75)}
+GEMINI_INTRO_END = datetime(2027, 1, 1, tzinfo=UTC)
+CLAUDE_HAIKU_LONG = (0.50, 2.50)  # Haiku 5.5 prompts over 100k tokens
+
+BRAINS: dict[str, tuple[str, str, str]] = {
+    # name: (provider, model, credential env)
+    "gemini-flash": ("gemini", "gemini-3.8-flash", "JARVIS_GEMINI_PAID_API_KEY"),
+    "gemini-flash-free": ("gemini", "gemini-3.8-flash", "GOOGLE_API_KEY"),
+    "gemini-pro": ("gemini", "gemini-3.1-pro-preview", "JARVIS_GEMINI_PAID_API_KEY"),
+    "claude-haiku": ("anthropic", "claude-haiku-5-5", "ANTHROPIC_API_KEY"),
+    "claude-sonnet": ("anthropic", "claude-sonnet-5-5", "ANTHROPIC_API_KEY"),
+    "claude-opus": ("anthropic", "claude-opus-5-5", "ANTHROPIC_API_KEY"),
+}
+
+ACTION_NAMES = (
+    "open_app",
+    "focus_window",
+    "click",
+    "type",
+    "replace_text",
+    "press_keys",
+    "scroll",
+    "wait",
+    "done",
+    "fail",
+)
+
+
+# -- brains -------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class BrainReply:
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    seconds: float = 0.0
+
+
+class Brain(Protocol):
+    name: str
+    model: str
+    free: bool
+
+    def ask(
+        self, system: str, text: str, image: tuple[str, bytes] | None
+    ) -> BrainReply: ...
+
+
+class BrainError(RuntimeError):
+    pass
+
+
+def _retrying(call: Callable[[], BrainReply], *, attempts: int = 2) -> BrainReply:
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return call()
+        except BrainError as exc:
+            last = exc
+            if not re.search(
+                r"\b(429|500|502|503|504|overload|unavailable|demand)",
+                str(exc),
+                re.IGNORECASE,
+            ):
+                raise
+            time.sleep(2.0 * (attempt + 1))
+    raise BrainError(str(last))
+
+
+class GeminiBrain:
+    def __init__(self, name: str, model: str, api_key: str, *, free: bool) -> None:
+        from google import genai
+
+        self.name, self.model, self.free = name, model, free
+        self._client = genai.Client(api_key=api_key)
+
+    def ask(
+        self, system: str, text: str, image: tuple[str, bytes] | None
+    ) -> BrainReply:
+        from google.genai import types
+
+        parts: list[Any] = [types.Part.from_text(text=text)]
+        if image is not None:
+            parts.append(types.Part.from_bytes(data=image[1], mime_type=image[0]))
+        config = types.GenerateContentConfig(
+            system_instruction=system,
+            response_mime_type="application/json",
+            max_output_tokens=2048,
+            thinking_config=types.ThinkingConfig(thinking_level="low"),
+            http_options=types.HttpOptions(timeout=int(BRAIN_TIMEOUT_SECONDS * 1000)),
+        )
+
+        def call() -> BrainReply:
+            started = time.perf_counter()
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model,
+                    contents=[types.Content(role="user", parts=parts)],
+                    config=config,
+                )
+            except Exception as exc:
+                raise BrainError(f"gemini: {exc}") from exc
+            usage = response.usage_metadata
+            out = int(getattr(usage, "candidates_token_count", 0) or 0)
+            out += int(getattr(usage, "thoughts_token_count", 0) or 0)
+            return BrainReply(
+                text=response.text or "",
+                input_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
+                output_tokens=out,
+                seconds=time.perf_counter() - started,
+            )
+
+        return _retrying(call)
+
+
+class ClaudeBrain:
+    URL = "https://api.anthropic.com/v1/messages"
+
+    def __init__(self, name: str, model: str, api_key: str, *, client=None) -> None:
+        import httpx
+
+        self.name, self.model, self.free = name, model, False
+        self._key = api_key
+        self._http = client or httpx.Client(timeout=BRAIN_TIMEOUT_SECONDS)
+
+    def ask(
+        self, system: str, text: str, image: tuple[str, bytes] | None
+    ) -> BrainReply:
+        content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        if image is not None:
+            content.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image[0],
+                        "data": base64.b64encode(image[1]).decode("ascii"),
+                    },
+                }
+            )
+        body = {
+            "model": self.model,
+            "max_tokens": 1024,
+            "system": system,
+            "messages": [{"role": "user", "content": content}],
+        }
+        headers = {
+            "x-api-key": self._key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+
+        def call() -> BrainReply:
+            started = time.perf_counter()
+            try:
+                response = self._http.post(self.URL, json=body, headers=headers)
+            except Exception as exc:
+                raise BrainError(f"claude: {exc}") from exc
+            if response.status_code != 200:
+                raise BrainError(
+                    f"claude {response.status_code}: {response.text[:300]}"
+                )
+            data = response.json()
+            usage = data.get("usage") or {}
+            reply = "".join(
+                part.get("text", "")
+                for part in data.get("content") or ()
+                if part.get("type") == "text"
+            )
+            return BrainReply(
+                text=reply,
+                input_tokens=int(usage.get("input_tokens") or 0)
+                + int(usage.get("cache_read_input_tokens") or 0),
+                output_tokens=int(usage.get("output_tokens") or 0),
+                seconds=time.perf_counter() - started,
+            )
+
+        return _retrying(call)
+
+
+def build_brain(name: str, env: dict[str, str] | None = None) -> Brain:
+    env = dict(os.environ if env is None else env)
+    if name not in BRAINS:
+        raise SystemExit(f"unknown brain {name!r}; choose from {', '.join(BRAINS)}")
+    provider, model, key_env = BRAINS[name]
+    key = (env.get(key_env) or "").strip()
+    if not key and provider == "gemini" and key_env != "GOOGLE_API_KEY":
+        raise SystemExit(
+            f"{name} needs {key_env} (a paid Gemini key); use gemini-flash-free for the free key"
+        )
+    if not key:
+        raise SystemExit(f"{name} needs the environment variable {key_env}")
+    if provider == "gemini":
+        return GeminiBrain(name, model, key, free=key_env == "GOOGLE_API_KEY")
+    return ClaudeBrain(name, model, key)
+
+
+def cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    free: bool,
+    calls: int = 1,
+    now: datetime | None = None,
+) -> float:
+    if free:
+        return 0.0
+    price = PRICES.get(model)
+    if price is None:
+        return 0.0
+    now = now or datetime.now(UTC)
+    if model in GEMINI_INTRO_PRICES and now < GEMINI_INTRO_END:
+        price = GEMINI_INTRO_PRICES[model]
+    if model == "claude-haiku-5-5" and calls and input_tokens / calls > 100_000:
+        price = CLAUDE_HAIKU_LONG
+    return (input_tokens * price[0] + output_tokens * price[1]) / 1_000_000
+
+
+# -- parsing ------------------------------------------------------------------
+
+
+def parse_reply(text: str) -> dict[str, Any]:
+    """The JSON object in a brain reply (code fences and prose tolerated)."""
+
+    raw = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
+    if fenced:
+        raw = fenced.group(1)
+    else:
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("the brain did not reply with a JSON object")
+        raw = raw[start : end + 1]
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise TypeError("the brain reply is not a JSON object")
+    return value
+
+
+def reply_actions(reply: dict[str, Any]) -> list[dict[str, Any]]:
+    actions = reply.get("actions")
+    if actions is None and "action" in reply:
+        actions = [reply]
+    if not isinstance(actions, list) or not actions:
+        raise ValueError("the brain reply has no actions")
+    out = []
+    for item in actions[:MAX_ACTIONS_PER_REPLY]:
+        if not isinstance(item, dict) or item.get("action") not in ACTION_NAMES:
+            raise ValueError(f"unknown action in brain reply: {item!r}"[:200])
+        out.append(item)
+    return out
+
+
+# -- the desktop ----------------------------------------------------------------
+
+
+class NeedsOwner(Protocol):
+    def __call__(self, question: str) -> bool: ...
+
+
+def console_confirm(question: str) -> bool:
+    answer = input(f"\n  CONFIRM: {question} [y/N] ").strip().casefold()
+    return answer in {"y", "yes", "ha", "haan"}
+
+
+@dataclass(slots=True)
+class ActOutcome:
+    ok: bool
+    note: str
+    finished: bool = False
+    failed: bool = False
+
+
+class Desktop:
+    """Eyes and hands over a JARVIS desktop engine, with the safety gate."""
+
+    def __init__(
+        self, engine, catalog, confirm: NeedsOwner, *, settle: float = 0.6
+    ) -> None:
+        from jarvis.capabilities import desktop_interact as rules
+
+        self.engine = engine
+        self.catalog = catalog
+        self.confirm = confirm
+        self.rules = rules
+        self.settle = settle
+        self.human_seconds = 0.0
+        self._elements: dict[str, Any] = {}
+        self._window = None
+
+    # eyes
+    def active_window(self):
+        windows = self.engine.windows()
+        active = next((w for w in windows if w.active), None)
+        return windows, active
+
+    def look(
+        self, *, detail: bool = True, screenshot: bool = False
+    ) -> tuple[str, tuple[str, bytes] | None]:
+        windows, active = self.active_window()
+        self._window = active
+        lines = ["OPEN WINDOWS (ref | app | title):"]
+        for w in windows[:MAX_WINDOWS]:
+            mark = "  <- active" if w.active else ""
+            lines.append(f"{w.ref} | {w.app} | {w.title[:90]}{mark}")
+        self._elements = {}
+        if detail and active is not None:
+            observation = self.engine.observe(active.ref)
+            controls = []
+            for element in observation.elements:
+                if not (element.name or element.value) and element.role not in {
+                    "textbox",
+                    "edit",
+                    "searchbox",
+                    "document",
+                }:
+                    continue
+                self._elements[element.ref] = element
+                controls.append(element.summary(value_chars=80))
+                if len(controls) >= MAX_CONTROLS:
+                    break
+            lines.append(
+                f"\nCONTROLS IN ACTIVE WINDOW {active.ref} ({len(controls)} shown):"
+            )
+            lines.extend(json.dumps(item, ensure_ascii=False) for item in controls)
+        image = None
+        if screenshot:
+            shot = self.engine.screenshot()
+            image = _read_image(shot.image)
+        return "\n".join(lines), image
+
+    def find(self, name: str, role: str = "", index: int = 1):
+        _, active = self.active_window()
+        if active is None:
+            return None
+        self._window = active
+        query = {"name_contains": name}
+        if role:
+            query["role"] = role
+        search = self.engine.find(active.ref, query, limit=20)
+        if not search.matches and role:
+            search = self.engine.find(active.ref, {"name_contains": name}, limit=20)
+        if not search.matches:
+            search = self.engine.find(active.ref, {"text_contains": name}, limit=20)
+        matches = list(search.matches)
+        if not matches:
+            return None
+        pick = matches[min(max(index, 1), len(matches)) - 1]
+        self._elements[pick.ref] = pick
+        return pick
+
+    # safety
+    def _ask_owner(self, question: str) -> bool:
+        started = time.perf_counter()
+        try:
+            return bool(self.confirm(question))
+        finally:
+            self.human_seconds += time.perf_counter() - started
+
+    def _gate_element(self, element, verb: str, flagged: bool) -> str | None:
+        """None to go ahead, else the reason it may not."""
+
+        blocked = self.rules.blocked_control(element) if element is not None else ""
+        if blocked:
+            return f"refused: the control is about {blocked!r}"
+        label = " ".join(
+            p
+            for p in (getattr(element, "name", ""), getattr(element, "description", ""))
+            if p
+        ).casefold()
+        consequential = any(
+            re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", label)
+            for term in self.rules.CONSEQUENTIAL_CONTROL_TERMS
+        )
+        if (consequential or flagged) and not self._ask_owner(
+            f"{verb} '{getattr(element, 'name', '')[:60]}'?"
+        ):
+            return "the owner said no"
+        return None
+
+    # hands
+    def act(self, action: dict[str, Any]) -> ActOutcome:
+        kind = action["action"]
+        flagged = bool(action.get("needs_confirmation"))
+        rid = "bench-" + uuid.uuid4().hex[:16]
+        window_ref = self._window.ref if self._window is not None else ""
+        try:
+            if kind == "done":
+                return ActOutcome(
+                    True, str(action.get("summary") or "done"), finished=True
+                )
+            if kind == "fail":
+                return ActOutcome(
+                    False, str(action.get("reason") or "gave up"), failed=True
+                )
+            if kind == "wait":
+                time.sleep(min(max(float(action.get("seconds") or 1), 0.2), 5.0))
+                return ActOutcome(True, "waited")
+            if kind == "open_app":
+                app = self.catalog.resolve(str(action.get("app") or ""))
+                self.catalog.launch(app)
+                time.sleep(max(self.settle, 1.5))
+                return ActOutcome(True, f"opened {app.display_name}")
+            if kind == "focus_window":
+                ref = str(action.get("window") or "")
+                self.engine.act(ref, {"type": "activate", "ref": ref}, request_id=rid)
+                time.sleep(self.settle)
+                return ActOutcome(True, f"focused {ref}")
+            if kind == "press_keys":
+                keys = self.rules.normalize_keys(action.get("keys"))
+                consequence = self.rules.key_consequence(tuple(keys))
+                if (consequence or flagged) and not self._ask_owner(
+                    f"press {'+'.join(keys)} in {getattr(self._window, 'app', 'the active window')}?"
+                ):
+                    return ActOutcome(False, "the owner said no", failed=True)
+                self.engine.act(
+                    window_ref, {"type": "keypress", "keys": list(keys)}, request_id=rid
+                )
+                time.sleep(self.settle)
+                return ActOutcome(True, f"pressed {'+'.join(keys)}")
+            if kind == "type":
+                text = str(action.get("text") or "")
+                if not text or len(text) > 2000:
+                    return ActOutcome(False, "type needs text up to 2000 characters")
+                out: dict[str, Any] = {"type": "type", "text": text}
+                ref = str(action.get("ref") or "")
+                if ref:
+                    out["ref"] = ref
+                self.engine.act(window_ref, out, request_id=rid)
+                time.sleep(self.settle / 2)
+                return ActOutcome(True, f"typed {len(text)} characters")
+            # actions on one control
+            element = self._target(action)
+            if element is None:
+                return ActOutcome(False, "control not found on screen")
+            if kind == "click":
+                reason = self._gate_element(element, "click", flagged)
+                if reason:
+                    return ActOutcome(
+                        False,
+                        reason,
+                        failed=reason.startswith("refused") or "owner" in reason,
+                    )
+                self.engine.act(
+                    window_ref, {"type": "click", "ref": element.ref}, request_id=rid
+                )
+                time.sleep(self.settle)
+                return ActOutcome(True, f"clicked {element.role} '{element.name[:40]}'")
+            if kind == "replace_text":
+                self.engine.act(
+                    window_ref,
+                    {
+                        "type": "set_value",
+                        "ref": element.ref,
+                        "value": str(action.get("text") or ""),
+                    },
+                    request_id=rid,
+                )
+                return ActOutcome(True, f"set text of '{element.name[:40]}'")
+            if kind == "scroll":
+                direction = str(action.get("direction") or "down")
+                self.engine.act(
+                    window_ref,
+                    {"type": "scroll", "ref": element.ref, "direction": direction},
+                    request_id=rid,
+                )
+                return ActOutcome(True, f"scrolled {direction}")
+        except Exception as exc:  # noqa: BLE001 - every failure is reported to the brain
+            return ActOutcome(False, f"{type(exc).__name__}: {str(exc)[:200]}")
+        return ActOutcome(False, f"unsupported action {kind}")
+
+    def _target(self, action: dict[str, Any]):
+        ref = str(action.get("ref") or "")
+        if ref and ref in self._elements:
+            return self._elements[ref]
+        target = action.get("target")
+        if isinstance(target, dict) and target.get("name"):
+            return self.find(
+                str(target["name"]),
+                str(target.get("role") or ""),
+                int(target.get("index") or 1),
+            )
+        return None
+
+
+def _read_image(value: str) -> tuple[str, bytes] | None:
+    if not value:
+        return None
+    if value.startswith("data:"):
+        head, _, data = value.partition(",")
+        return head[5:].split(";")[0] or "image/png", base64.b64decode(data)
+    path = Path(value)
+    if path.is_file():
+        mime = (
+            "image/jpeg" if path.suffix.casefold() in {".jpg", ".jpeg"} else "image/png"
+        )
+        return mime, path.read_bytes()
+    return None
+
+
+# -- the operator loops ------------------------------------------------------------
+
+_COMMON = """You operate the owner's Windows PC. You only decide; a local program carries out your actions.
+Reply with ONE JSON object and nothing else.
+Actions (each is an object with "action" plus its fields):
+- {"action":"open_app","app":"Google Chrome"}  opens an installed app by its Start-menu name
+- {"action":"focus_window","window":"w3"}  brings an open window to the front
+- {"action":"click", %(target)s}
+- {"action":"type","text":"hello"}  types into the focused field (click a field first to focus it)
+- {"action":"replace_text", %(target)s,"text":"..."}  sets a field's whole text
+- {"action":"press_keys","keys":"CTRL+T"}  one chord: CTRL+T new tab, CTRL+L address bar, CTRL+W close tab, ENTER, ESCAPE, TAB, arrows
+- {"action":"scroll", %(target)s,"direction":"down"}
+- {"action":"wait","seconds":2}
+- {"action":"done","summary":"what was achieved"}
+- {"action":"fail","reason":"why it cannot be done"}
+Rules:
+- Prefer keyboard shortcuts and typing over clicking when they do the same thing.
+- Anything that sends, submits, posts, deletes or pays: add "needs_confirmation": true (the owner confirms).
+- Never type passwords, never change system settings, never buy anything.
+- Say done only when the goal is visibly achieved."""
+
+STEP_SYSTEM = (
+    _COMMON
+    % {
+        "target": '"ref":"r12"',
+    }
+    + """
+You see the screen every turn: open windows and the controls of the active window, each with a ref.
+Use only refs shown in the CURRENT screen. Reply as {"thought":"one short line","actions":[...]} with 1 to 4 actions
+to do in order; use several only when you are sure of the next screens (e.g. CTRL+L, type, ENTER). If an action
+failed, look at the new screen and try another way."""
+)
+
+PLAN_SYSTEM = (
+    _COMMON
+    % {
+        "target": '"target":{"name":"Search","role":"textbox","index":1}',
+    }
+    + """
+You do NOT see the controls. Write the whole plan now: {"thought":"one short line","actions":[...all steps..., {"action":"done","summary":"..."}]}
+Name controls by the visible label you expect ("name"), optionally "role" (button, textbox, listitem, link, tab) and
+"index" (1 = first match on screen). If you are told a step could not be done, you get the current screen and
+write a new plan for the rest."""
+)
+
+
+@dataclass(slots=True)
+class RunResult:
+    task: str
+    brain: str
+    model: str
+    mode: str
+    finished: bool = False
+    gave_up: bool = False
+    steps: int = 0
+    brain_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    seconds: float = 0.0
+    brain_seconds: float = 0.0
+    owner_seconds: float = 0.0
+    errors: list[str] = field(default_factory=list)
+    final: str = ""
+    success: bool | None = None
+    when: str = ""
+
+
+class Operator:
+    def __init__(
+        self, brain: Brain, desktop: Desktop, *, screenshot: bool = False, log=print
+    ) -> None:
+        self.brain = brain
+        self.desktop = desktop
+        self.screenshot = screenshot
+        self.log = log
+
+    def _ask(
+        self, result: RunResult, system: str, text: str, image
+    ) -> list[dict[str, Any]] | None:
+        try:
+            reply = self.brain.ask(system, text, image)
+        except BrainError as exc:
+            result.errors.append(str(exc)[:200])
+            self.log(f"    brain error: {str(exc)[:160]}")
+            return None
+        result.brain_calls += 1
+        result.input_tokens += reply.input_tokens
+        result.output_tokens += reply.output_tokens
+        result.brain_seconds += reply.seconds
+        try:
+            parsed = parse_reply(reply.text)
+            actions = reply_actions(parsed)
+        except (TypeError, ValueError) as exc:
+            result.errors.append(f"bad reply: {exc}"[:200])
+            self.log(f"    unusable reply ({exc})")
+            return []
+        thought = str(parsed.get("thought") or "")[:120]
+        self.log(f"    brain {reply.seconds:.1f}s: {thought}")
+        return actions
+
+    def run(self, task_id: str, goal: str, mode: str) -> RunResult:
+        result = RunResult(
+            task=task_id,
+            brain=self.brain.name,
+            model=self.brain.model,
+            mode=mode,
+            when=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        started = time.perf_counter()
+        self.desktop.human_seconds = 0.0
+        try:
+            if mode == "step":
+                self._step_loop(result, goal)
+            else:
+                self._plan_loop(result, goal)
+        finally:
+            result.seconds = time.perf_counter() - started - self.desktop.human_seconds
+            result.owner_seconds = self.desktop.human_seconds
+            result.cost_usd = cost_usd(
+                self.brain.model,
+                result.input_tokens,
+                result.output_tokens,
+                free=self.brain.free,
+                calls=result.brain_calls,
+            )
+        return result
+
+    def _do(
+        self, result: RunResult, actions: Iterable[dict[str, Any]]
+    ) -> tuple[bool, list[str]]:
+        notes = []
+        for action in actions:
+            result.steps += 1
+            outcome = self.desktop.act(action)
+            note = f"{action['action']}: {'ok' if outcome.ok else 'FAILED'} - {outcome.note}"
+            notes.append(note)
+            self.log(f"      {note}")
+            if outcome.finished:
+                result.finished, result.final = True, outcome.note
+                return True, notes
+            if outcome.failed:
+                result.gave_up, result.final = True, outcome.note
+                return True, notes
+            if not outcome.ok:
+                return False, notes
+        return False, notes
+
+    def _step_loop(self, result: RunResult, goal: str) -> None:
+        history: list[str] = []
+        while result.steps < MAX_STEPS and result.brain_calls < MAX_STEPS:
+            screen, image = self.desktop.look(detail=True, screenshot=self.screenshot)
+            done_so_far = "\n".join(history[-12:]) or "(nothing yet)"
+            text = f"GOAL: {goal}\n\nDONE SO FAR:\n{done_so_far}\n\nCURRENT SCREEN:\n{screen}"
+            actions = self._ask(result, STEP_SYSTEM, text, image)
+            if actions is None:
+                if len(result.errors) >= 3:
+                    result.gave_up, result.final = True, "brain unavailable"
+                    return
+                continue
+            if not actions:
+                history.append("(your last reply was not valid JSON with actions)")
+                continue
+            stop, notes = self._do(result, actions)
+            history.extend(notes)
+            if stop:
+                return
+        result.gave_up, result.final = True, result.final or "step limit reached"
+
+    def _plan_loop(self, result: RunResult, goal: str) -> None:
+        screen, _ = self.desktop.look(detail=False)
+        text = f"GOAL: {goal}\n\nCURRENT SCREEN:\n{screen}"
+        for attempt in range(MAX_REPLANS + 1):
+            actions = self._ask(result, PLAN_SYSTEM, text, None)
+            if not actions:
+                if (
+                    len(result.errors) >= 3
+                    or actions is None
+                    and attempt == MAX_REPLANS
+                ):
+                    break
+                continue
+            stop, notes = self._do(result, actions)
+            if stop:
+                return
+            screen, _ = self.desktop.look(detail=True)
+            text = (
+                f"GOAL: {goal}\n\nSTEPS DONE:\n"
+                + "\n".join(notes)
+                + f"\n\nThe last step could not be done. CURRENT SCREEN:\n{screen}\n"
+                'Write a new plan for the rest (refs from this screen may be used as "ref").'
+            )
+        result.gave_up, result.final = (
+            True,
+            result.final or "plan could not be completed",
+        )
+
+
+# -- tasks, runs and the report ---------------------------------------------------------
+
+
+def load_tasks(path: Path, values: dict[str, str]) -> list[dict[str, str]]:
+    tasks = json.loads(path.read_text(encoding="utf-8"))
+    out = []
+    for item in tasks:
+        goal = str(item["goal"])
+        missing = sorted(set(re.findall(r"\{(\w+)\}", goal)) - set(values))
+        if missing:
+            item = {**item, "skip": f"needs --var {', '.join(missing)}"}
+        else:
+            goal = goal.format(**values)
+        out.append({**item, "goal": goal})
+    return out
+
+
+def summarize(rows: list[dict[str, Any]]) -> str:
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault((row["brain"], row["mode"]), []).append(row)
+    lines = [
+        f"{'brain':<18}{'mode':<6}{'runs':>5}{'success':>9}{'median s':>10}{'calls':>7}{'cost/task':>11}{'per month':>11}",
+    ]
+    for (brain, mode), items in sorted(groups.items()):
+        judged = [r for r in items if r.get("success") is not None]
+        ok = sum(1 for r in judged if r["success"])
+        rate = f"{ok}/{len(judged)}" if judged else "-"
+        median = statistics.median(r["seconds"] for r in items)
+        calls = statistics.mean(r["brain_calls"] for r in items)
+        cost = statistics.mean(r["cost_usd"] for r in items)
+        lines.append(
+            f"{brain:<18}{mode:<6}{len(items):>5}{rate:>9}{median:>10.1f}{calls:>7.1f}"
+            f"{'$' + format(cost, '.4f'):>11}{'$' + format(cost * TASKS_PER_MONTH, '.2f'):>11}"
+        )
+    lines.append(
+        f"(per month = {TASKS_PER_MONTH} tasks; time excludes waiting for your confirmations)"
+    )
+    return "\n".join(lines)
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _default_out() -> Path:
+    return Path.cwd() / "operator_bench_results.jsonl"
+
+
+def _real_desktop(confirm: NeedsOwner) -> Desktop:
+    if os.name != "nt":
+        raise SystemExit(
+            "the operator bench drives the Windows desktop; run it on the PC"
+        )
+    from jarvis.computer.hcu_engine import HCU_BIN_ENV, HcuDesktopEngine
+    from jarvis.hands.app_catalog import WindowsAppsFolderCatalog
+    from jarvis.machine_config import load_machine_settings
+    from jarvis.voice.daily_defaults import hcu_candidates, jarvis_home
+
+    if not os.environ.get(HCU_BIN_ENV):
+        configured = load_machine_settings().get(HCU_BIN_ENV, "")
+        found = configured or next(
+            (str(p) for p in hcu_candidates(jarvis_home()) if p.is_file()), ""
+        )
+        if not found:
+            raise SystemExit("HCU computer-use.exe was not found; set JARVIS_HCU_BIN")
+        os.environ[HCU_BIN_ENV] = found
+    return Desktop(HcuDesktopEngine(), WindowsAppsFolderCatalog(), confirm)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--brain",
+        action="append",
+        default=[],
+        help=f"one of: {', '.join(BRAINS)} (repeatable)",
+    )
+    parser.add_argument(
+        "--mode",
+        action="append",
+        default=[],
+        choices=("step", "plan"),
+        help="repeatable; default both",
+    )
+    parser.add_argument("--tasks", type=Path, default=DEFAULT_TASKS)
+    parser.add_argument(
+        "--only", action="append", default=[], help="task ids to run (repeatable)"
+    )
+    parser.add_argument(
+        "--var", action="append", default=[], help="name=value for task placeholders"
+    )
+    parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument(
+        "--screenshot",
+        action="store_true",
+        help="also send a screenshot each look (costs more)",
+    )
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="only print the summary of the results file",
+    )
+    parser.add_argument("--list", action="store_true", help="list the tasks and exit")
+    args = parser.parse_args(argv)
+
+    out = args.out or _default_out()
+    if args.summary:
+        print(summarize(_read_rows(out)) if out.is_file() else f"no results at {out}")
+        return 0
+    values = dict(item.split("=", 1) for item in args.var if "=" in item)
+    tasks = load_tasks(args.tasks, values)
+    if args.only:
+        tasks = [t for t in tasks if t["id"] in set(args.only)]
+    if args.list:
+        for t in tasks:
+            print(f"{t['id']:<20} {t.get('skip') or t['goal']}")
+        return 0
+    if not args.brain:
+        parser.error("give at least one --brain")
+    modes = args.mode or ["step", "plan"]
+    desktop = _real_desktop(console_confirm)
+    brains = [build_brain(name) for name in args.brain]
+    print(
+        "Before each task, put the PC in a normal state (task's app closed unless the task says otherwise)."
+    )
+    for run in range(args.runs):
+        for task in tasks:
+            if task.get("skip"):
+                print(f"skip {task['id']}: {task['skip']}")
+                continue
+            for brain in brains:
+                for mode in modes:
+                    input(
+                        f"\n[{run + 1}/{args.runs}] {task['id']} | {brain.name} | {mode} -- press Enter to start "
+                    )
+                    print(f"  goal: {task['goal']}")
+                    result = Operator(brain, desktop, screenshot=args.screenshot).run(
+                        task["id"], task["goal"], mode
+                    )
+                    answer = (
+                        input(
+                            f"  finished={result.finished} in {result.seconds:.1f}s, {result.brain_calls} calls, "
+                            f"${result.cost_usd:.4f}. Did it really succeed? [y/n] "
+                        )
+                        .strip()
+                        .casefold()
+                    )
+                    result.success = answer in {"y", "yes", "ha", "haan"}
+                    with out.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps(asdict(result), ensure_ascii=False) + "\n"
+                        )
+    print("\n" + summarize(_read_rows(out)))
+    print(f"\nresults: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

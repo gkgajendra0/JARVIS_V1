@@ -1,0 +1,13 @@
+[
+  {"id": "chrome_new_tab", "goal": "Open Google Chrome and open a new tab."},
+  {"id": "chrome_first_profile", "goal": "Open Google Chrome; if the profile picker appears, choose the first profile. Finish when a normal Chrome window is open."},
+  {"id": "chrome_search", "goal": "In Google Chrome, search Google for 'weather in Delhi today' and show the results."},
+  {"id": "chrome_site_search", "goal": "In Google Chrome, go to wikipedia.org and search Wikipedia for 'Snowflake data warehouse'."},
+  {"id": "youtube_search", "goal": "Open YouTube in Google Chrome and search for '{song}'."},
+  {"id": "chrome_close_tab", "goal": "In Google Chrome, close the current tab (leave the other tabs open)."},
+  {"id": "whatsapp_type", "goal": "Open WhatsApp, open the chat with {contact} and type the message '{message}' in the message box. Do NOT send it."},
+  {"id": "whatsapp_send", "goal": "Open WhatsApp, open the chat with {contact} and send the message '{message}'."},
+  {"id": "notepad_write", "goal": "Open Notepad and type: Operator bench test line."},
+  {"id": "calculator", "goal": "Open Calculator and work out 125 times 48; finish when the result is on screen and say it."},
+  {"id": "explorer_downloads", "goal": "Open File Explorer and go to the Downloads folder."}
+]
