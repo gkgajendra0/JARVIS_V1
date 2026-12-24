@@ -46,8 +46,8 @@ python tools\operator_bench\operator_bench.py --brain gemini-flash-free --brain 
 python tools\operator_bench\operator_bench.py --summary
 ```
 
-Before each task the tool waits for Enter, so you can reset the screen (for
-example close Chrome). After each task the PC checks the result on screen
+Runs start by themselves (`--pause` waits for Enter before each). Keys and text
+never go into the terminal; Enter asks you only where a Send-like button is on screen. After each task the PC checks the result on screen
 itself (app, window title, text present); "false done" in the table counts
 the runs where the brain said done but the screen check failed. Only the tasks
 nothing can check (closing a tab, whether a message really went) ask you.

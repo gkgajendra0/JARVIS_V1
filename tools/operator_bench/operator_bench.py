@@ -92,6 +92,15 @@ EXTRA_CHORDS = frozenset(
     }
 )
 
+# Windows the operator never types into: the console running this test.
+TERMINAL_TERMS = (
+    "windowsterminal",
+    "windows terminal",
+    "powershell",
+    "cmd.exe",
+    "conhost",
+)
+
 ACTION_NAMES = (
     "open_app",
     "focus_window",
@@ -365,7 +374,13 @@ class Desktop:
     """Eyes and hands over a JARVIS desktop engine, with the safety gate."""
 
     def __init__(
-        self, engine, catalog, confirm: NeedsOwner, *, settle: float = 0.6
+        self,
+        engine,
+        catalog,
+        confirm: NeedsOwner,
+        *,
+        settle: float = 0.6,
+        foreground: Callable[[int, str], bool] | None = None,
     ) -> None:
         from jarvis.capabilities import desktop_interact as rules
 
@@ -374,6 +389,9 @@ class Desktop:
         self.confirm = confirm
         self.rules = rules
         self.settle = settle
+        # Brings the window (process id, title) really to the front; True
+        # when Windows confirms it is the foreground window.
+        self.foreground = foreground
         self.human_seconds = 0.0
         self._elements: dict[str, Any] = {}
         self._window = None
@@ -492,15 +510,21 @@ class Desktop:
                 time.sleep(max(self.settle, 1.5))
                 return ActOutcome(True, f"opened {app.display_name}")
             if kind == "focus_window":
-                ref = str(action.get("window") or "")
-                self.engine.act(ref, {"type": "activate", "ref": ref}, request_id=rid)
-                time.sleep(self.settle)
-                return ActOutcome(True, f"focused {ref}")
+                return self._focus(str(action.get("window") or ""), rid)
+            if kind in {"press_keys", "type"}:
+                refusal = self._typing_target_refusal()
+                if refusal:
+                    return ActOutcome(False, refusal)
             if kind == "press_keys":
                 keys = bench_keys(self.rules, action.get("keys"))
                 consequence = self.rules.key_consequence(tuple(keys))
-                if (consequence or flagged) and not self._ask_owner(
-                    f"press {'+'.join(keys)} in {getattr(self._window, 'app', 'the active window')}?"
+                if (
+                    consequence
+                    and self._may_submit()
+                    and not self._ask_owner(
+                        f"press {'+'.join(keys)} in "
+                        f"{getattr(self._window, 'app', 'the active window')}?"
+                    )
                 ):
                     return ActOutcome(False, "the owner said no", failed=True)
                 self.engine.act(
@@ -558,6 +582,62 @@ class Desktop:
         except Exception as exc:  # noqa: BLE001 - every failure is reported to the brain
             return ActOutcome(False, f"{type(exc).__name__}: {str(exc)[:200]}")
         return ActOutcome(False, f"unsupported action {kind}")
+
+    def _focus(self, ref: str, rid: str) -> ActOutcome:
+        """Bring the window to the front and confirm it really is in front."""
+
+        self.engine.act(ref, {"type": "activate", "ref": ref}, request_id=rid)
+        time.sleep(self.settle / 2)
+        observation = self.engine.observe(ref)
+        window = observation.window
+        if (
+            self.foreground is not None
+            and window is not None
+            and window.pid
+            and not self.foreground(window.pid, window.title)
+        ):
+            return ActOutcome(False, f"{ref} did not come to the front")
+        time.sleep(self.settle / 2)
+        _, active = self.active_window()
+        if active is not None and window is not None and active.app != window.app:
+            return ActOutcome(
+                False, f"{ref} did not come to the front ({active.app} is)"
+            )
+        self._window = window or self._window
+        return ActOutcome(True, f"focused {ref}")
+
+    def _typing_target_refusal(self) -> str:
+        """Keys and text never go into a terminal (this test runs in one)."""
+
+        _, active = self.active_window()
+        if active is None:
+            return "no window is in front"
+        self._window = active
+        name = f"{active.app} {active.title}".casefold()
+        if any(term in name for term in TERMINAL_TERMS):
+            return (
+                f"the window in front is {active.app}, not the target app; "
+                "focus the target window first"
+            )
+        return ""
+
+    def _may_submit(self) -> bool:
+        """Enter needs the owner only where the window has a send-like control."""
+
+        if self._window is None:
+            return True
+        try:
+            observation = self.engine.observe(self._window.ref)
+        except Exception:  # noqa: BLE001 - unknown means ask
+            return True
+        for element in observation.elements:
+            label = f"{element.name} {element.description}".casefold()
+            if element.role in {"button", "splitbutton", "menuitem"} and any(
+                re.search(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", label)
+                for term in self.rules.SUBMIT_TERMS
+            ):
+                return True
+        return False
 
     def _target(self, action: dict[str, Any]):
         ref = str(action.get("ref") or "")
@@ -620,6 +700,9 @@ Actions (each is an object with "action" plus its fields):
 - {"action":"fail","reason":"why it cannot be done"}
 Rules:
 - Prefer keyboard shortcuts and typing over clicking when they do the same thing.
+- At the start the window in front is the terminal running this test: first open or focus the
+  app the goal needs. Keys and text go to the window in front.
+- If the goal's app is already open, use it instead of opening another copy.
 - Anything that sends, submits, posts, deletes or pays: add "needs_confirmation": true (the owner confirms).
 - Never type passwords, never change system settings, never buy anything.
 - Say done only when the goal is visibly achieved."""
@@ -942,6 +1025,50 @@ def _default_out() -> Path:
     return Path.cwd() / "operator_bench_results.jsonl"
 
 
+def windows_foreground(pid: int, title: str) -> bool:
+    """Bring the visible top-level window of ``pid`` (best title match) to the
+    front with JARVIS's lock-safe request, then confirm it within 1.5 s."""
+
+    import win32api
+    import win32con
+    import win32gui
+    import win32process
+
+    from jarvis.capabilities.windows_native import request_foreground
+
+    found: list[tuple[int, int]] = []
+
+    def visit(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        if win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+            return True
+        text = win32gui.GetWindowText(hwnd)
+        if text:
+            found.append((0 if text == title else 1, hwnd))
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    if not found:
+        return False
+    hwnd = min(found)[1]
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    request_foreground(
+        hwnd,
+        win32api=win32api,
+        win32con=win32con,
+        win32gui=win32gui,
+        win32process=win32process,
+    )
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if win32gui.GetForegroundWindow() == hwnd:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def _real_desktop(confirm: NeedsOwner) -> Desktop:
     if os.name != "nt":
         raise SystemExit(
@@ -960,7 +1087,12 @@ def _real_desktop(confirm: NeedsOwner) -> Desktop:
         if not found:
             raise SystemExit("HCU computer-use.exe was not found; set JARVIS_HCU_BIN")
         os.environ[HCU_BIN_ENV] = found
-    return Desktop(HcuDesktopEngine(), WindowsAppsFolderCatalog(), confirm)
+    return Desktop(
+        HcuDesktopEngine(),
+        WindowsAppsFolderCatalog(),
+        confirm,
+        foreground=windows_foreground,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1004,6 +1136,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--list", action="store_true", help="list the tasks and exit")
     parser.add_argument(
+        "--pause",
+        action="store_true",
+        help="wait for Enter before each task (to set the screen up by hand)",
+    )
+    parser.add_argument(
         "--ask",
         action="store_true",
         help="also ask you after tasks the screen check covers (to audit the checks)",
@@ -1028,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
     desktop = _real_desktop(console_confirm)
     brains = [build_brain(name, model=args.model) for name in args.brain]
     print(
-        "Before each task, put the PC in a normal state (task's app closed unless the task says otherwise)."
+        "Runs start by themselves. Hands off the keyboard and mouse; Ctrl+C here stops."
     )
     for run in range(args.runs):
         for task in tasks:
@@ -1037,9 +1174,14 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             for brain in brains:
                 for mode in modes:
-                    input(
-                        f"\n[{run + 1}/{args.runs}] {task['id']} | {brain.name} | {mode} -- press Enter to start "
+                    label = (
+                        f"[{run + 1}/{args.runs}] {task['id']} | {brain.name} | {mode}"
                     )
+                    if args.pause:
+                        input(f"\n{label} -- press Enter to start ")
+                    else:
+                        print(f"\n{label}")
+                        time.sleep(2.0)
                     print(f"  goal: {task['goal']}")
                     result = Operator(brain, desktop, screenshot=args.screenshot).run(
                         task["id"], task["goal"], mode

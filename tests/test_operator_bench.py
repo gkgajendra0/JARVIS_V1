@@ -402,3 +402,33 @@ def test_every_task_but_send_and_close_has_a_screen_check():
     assert unchecked == {"whatsapp_send", "chrome_close_tab"}
     by_id = {t["id"]: t for t in tasks}
     assert by_id["whatsapp_type"]["check"]["text"] == ["Test Person", "hi"]
+
+
+def test_keys_never_go_into_the_terminal_running_the_test():
+    desktop, engine, _ = _desktop()
+    engine.window = EngineWindow(
+        "w9", "Windows PowerShell", "WindowsTerminal", "a9", 3, True
+    )
+    out = desktop.act({"action": "type", "text": "weather"})
+    assert not out.ok and "WindowsTerminal" in out.note
+    assert not desktop.act({"action": "press_keys", "keys": "CTRL+L"}).ok
+    assert engine.acts == []
+
+
+def test_enter_runs_by_itself_where_nothing_can_be_sent():
+    engine = FakeEngine((EngineElement("r1", "textbox", "Address and search bar"),))
+    asked = []
+    desktop = bench.Desktop(engine, FakeCatalog(), lambda q: asked.append(q), settle=0)
+    assert desktop.act({"action": "press_keys", "keys": "ENTER"}).ok
+    assert asked == [] and engine.acts == [{"type": "keypress", "keys": ["ENTER"]}]
+
+
+def test_focus_fails_honestly_when_windows_keeps_another_window_in_front():
+    engine = FakeEngine(ELEMENTS)
+    desktop = bench.Desktop(
+        engine, FakeCatalog(), lambda q: True, settle=0, foreground=lambda pid, t: False
+    )
+    out = desktop.act({"action": "focus_window", "window": "w1"})
+    assert not out.ok and "did not come to the front" in out.note
+    desktop.foreground = lambda pid, title: (pid, title) == (10, "Notes - Editor")
+    assert desktop.act({"action": "focus_window", "window": "w1"}).ok
