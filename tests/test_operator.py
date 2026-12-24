@@ -501,3 +501,78 @@ def test_daily_defaults_turn_the_operator_on_only_with_engine_and_paid_key(tmp_p
     assert "JARVIS_OPERATOR" not in apply_daily_defaults(
         environ=env, machine={}, home=tmp_path
     )
+
+
+@pytest.mark.asyncio
+async def test_the_wake_stays_open_while_the_operator_works():
+    """Owner PC test 24 Dec: the wake closed after 15 s while the operator was
+    still typing, so its result was never spoken."""
+    from types import SimpleNamespace
+
+    from jarvis.operator.service import configure_operator
+    from jarvis.voice.canonical_active_speaker_runtime import (
+        CanonicalActiveSpeakerRuntimeController,
+    )
+
+    runtime = object.__new__(CanonicalActiveSpeakerRuntimeController)
+    runtime._standby_requested = False
+    runtime._session_ready_for_inactivity = True
+    runtime._agent_state = "listening"
+    runtime._user_is_speaking = False
+    runtime._personal_context = None
+    runtime._timeout_handle = None
+    runtime._session_conversation = None
+    runtime._project_turns = None
+    runtime._active_end = asyncio.Event()
+    busy = [True]
+    configure_operator(SimpleNamespace(busy=lambda: busy[0]))
+    try:
+        runtime._arm_timeout(0.01)
+        await asyncio.sleep(0.05)
+        assert not runtime._active_end.is_set()
+        busy[0] = False
+        await asyncio.sleep(0.05)
+        assert runtime._active_end.is_set()
+    finally:
+        configure_operator(None)
+
+
+@pytest.mark.asyncio
+async def test_what_the_owner_says_during_the_task_reaches_the_brain(world):
+    """Owner PC test 24 Dec: "Now close WhatsApp" was done by the voice side
+    while the operator, unaware, reopened WhatsApp to check its work."""
+    from jarvis.conversation import ConversationRole
+
+    service = None
+
+    def first(_text):
+        world.conversation.begin_user_activity()
+        world.conversation.end_user_activity()
+        turn = world.conversation.accept_turn(
+            ConversationRole.USER, "Now close WhatsApp."
+        )
+        service.observe_turn(turn)
+        return {"actions": [{"action": "open_app", "app": "Notepad"}]}
+
+    brain = ScriptedBrain(
+        [
+            first,
+            {"actions": [{"action": "done", "summary": "ok", "evidence": "Notepad"}]},
+        ]
+    )
+    service = OperatorService(runtime=world.tools._runtime, brain_factory=lambda: brain)
+    service.start("Open Notepad")
+    await asyncio.wait_for(service._runner, 5)
+    assert (
+        "OWNER SAID TO JARVIS (JARVIS may already be handling it): Now close WhatsApp."
+        in (brain.prompts[1])
+    )
+
+
+def test_evidence_survives_an_ocr_slip_but_not_a_different_message():
+    from jarvis.operator.task import _norm, evidence_seen
+
+    seen = _norm("Akash Singh Thakur aur bhai kahan h0? 5:53 PM")
+    assert evidence_seen(_norm("aur bhai kahan ho?"), seen)
+    assert not evidence_seen(_norm("see you tomorrow at office"), seen)
+    assert not evidence_seen(_norm("hi"), _norm("this"))

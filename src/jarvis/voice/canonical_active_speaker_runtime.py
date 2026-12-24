@@ -1098,6 +1098,16 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 or (self._personal_context is not None and self._personal_context.busy)
             ):
                 return
+            from jarvis.operator.service import operator_service
+
+            operator = operator_service()
+            if operator is not None and operator.busy():
+                # The background operator is still working: keep the wake open
+                # so its question or result is spoken (owner PC test 24 Dec).
+                self._timeout_handle = asyncio.get_running_loop().call_later(
+                    seconds, expire_inactivity
+                )
+                return
             pending = getattr(self._project_turns, "approval_pending_seconds", None)
             remaining = pending() if callable(pending) else 0.0
             if remaining > 0:

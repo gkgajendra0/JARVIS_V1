@@ -99,6 +99,9 @@ Rules:
 - Never type passwords, never pay, sign in, install or change settings.
 - If an action failed, read why and try another way; after 3 failed ways, fail with the reason.
 - OWNER SAID lines are the owner speaking during the task: follow them; they change or narrow the goal.
+  OWNER SAID TO JARVIS lines may be about something else that JARVIS handles itself (closing an app,
+  a question): do not undo it. If the goal is already achieved, finish with done; never reopen an
+  app the owner asked to close.
 - Say done only when the screen shows the goal is achieved; "evidence" must be words JARVIS can find on screen
   (a window title, a chat name, the typed text), not your own description."""
 
@@ -160,6 +163,21 @@ def _norm(text: str) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", str(text).casefold()).split())
 
 
+def evidence_seen(evidence: str, seen: str) -> bool:
+    """The evidence words are on screen: exactly, or (OCR misreads a word or
+    two) at least 3 of every 4 words of a 3+ word evidence appear."""
+
+    if not evidence:
+        return False
+    if f" {evidence} " in f" {seen} ":
+        return True
+    words = evidence.split()
+    if len(words) < 3:
+        return False
+    present = set(seen.split())
+    return sum(word in present for word in words) * 4 >= len(words) * 3
+
+
 def _read_image(path: str) -> tuple[str, bytes] | None:
     if not path:
         return None
@@ -194,6 +212,7 @@ class OperatorTask:
         self._answer_wait = answer_wait_seconds
         self._notes: list[str] = []
         self._owner_said: list[str] = []
+        self._heard: list[str] = []
         self._answer: asyncio.Future | None = None
         self.asked_at = 0.0  # wall clock of the open question
         self._stopped = False
@@ -206,7 +225,17 @@ class OperatorTask:
         words = " ".join(str(words).split())[:500]
         if words:
             self._owner_said.append(words)
+            for heard in list(self._heard):
+                if heard in words:
+                    self._heard.remove(heard)
             LOGGER.info("Operator steered by the owner")
+
+    def heard(self, words: str) -> None:
+        """Something the owner said to JARVIS while this task runs (context)."""
+
+        words = " ".join(str(words).split())[:500]
+        if words and words not in self._owner_said and words not in self._heard:
+            self._heard.append(words)
 
     def stop(self) -> None:
         self._stopped = True
@@ -289,7 +318,12 @@ class OperatorTask:
                 return
             for words in self._owner_said:
                 self._notes.append(f"OWNER SAID: {words}")
+            for words in self._heard:
+                self._notes.append(
+                    f"OWNER SAID TO JARVIS (JARVIS may already be handling it): {words}"
+                )
             self._owner_said.clear()
+            self._heard.clear()
             prompt = (
                 f"GOAL (the owner's words): {self.goal}\n\nDONE SO FAR:\n"
                 + ("\n".join(self._notes[-16:]) or "(nothing yet)")
@@ -477,7 +511,7 @@ class OperatorTask:
         summary = str(action.get("summary") or "Done.")[:300]
         evidence = _norm(str(action.get("evidence") or ""))
         screen = await self._look()
-        if evidence and evidence in _norm(screen.seen):
+        if evidence and evidence_seen(evidence, _norm(screen.seen)):
             await self._finish("done", summary)
             return False
         self._done_misses += 1

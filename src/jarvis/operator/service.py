@@ -142,14 +142,22 @@ class OperatorService:
         role = getattr(
             getattr(turn, "role", None), "value", getattr(turn, "role", None)
         )
-        if role != "user" or task is None or not task.waiting_for_answer():
+        if role != "user" or task is None or not self.busy():
+            return
+        text = str(getattr(turn, "text", "") or "").strip()
+        if not text:
+            return
+        if not task.waiting_for_answer():
+            # Everything the owner says during the task reaches its next
+            # decision (owner PC test 24 Dec: "Now close WhatsApp" was handled
+            # by the voice side while the operator, unaware, reopened it).
+            task.heard(text)
             return
         accepted = getattr(turn, "accepted_at", None)
         when = accepted.timestamp() if hasattr(accepted, "timestamp") else 0.0
         if when and when < task.asked_at:
             return  # said before the question was asked
-        text = str(getattr(turn, "text", "") or "").strip()
-        if text and task.answer(text):
+        if task.answer(text):
             LOGGER.info("Operator question answered by the owner's words")
 
     def stop(self) -> dict[str, Any]:
