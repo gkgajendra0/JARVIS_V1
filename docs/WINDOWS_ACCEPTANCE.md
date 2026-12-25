@@ -30,8 +30,8 @@ Undo: revert the workflow PR; restore the previous required checks.
 
 ## 1. Merge order
 
-`#379` (operator answers, scoreboard integrity) → privacy cleanup → builder
-(`#382`) → release slots. Each needs its checks green and, where it touches the
+`#379` (operator answers, scoreboard integrity) → operator reliability
+(`#385`) → privacy cleanup → builder (`#382`) → release slots. Each needs its checks green and, where it touches the
 protected core, your `/approve-protected <sha>` comment. After each merge:
 
 ```powershell
@@ -96,6 +96,19 @@ Undo part 2 entirely: `$env:JARVIS_OWNER_RELEASES="off"` before starting JARVIS
 stops the watch; deleting `active.json` and `recovery.json` in
 `%LOCALAPPDATA%\JARVIS\deployment` returns production to running from
 `E:\Jarvis\App`.
+
+## 2e. Operator reliability (after #385; use a fictional test contact)
+
+1. "Send <test contact> 'test'": JARVIS asks before sending and reports done
+   only once the message shows as sent (not while it sits in the box).
+2. Start a longer task and say "stop": JARVIS stops without a word; the
+   console log shows `Operator finished | state=stopped`.
+3. Start a task, then correct it ("no, the other chat"): it re-plans and does
+   not finish the old plan.
+4. Ask it to click a chat app's send arrow: it always asks for your yes.
+5. Rename `operator_spend.json` content to garbage (or corrupt it): the
+   operator refuses paid calls today and says the limit is reached; a
+   `operator_spend.json.unreadable-*` copy is kept.
 
 ## 3. The isolated builder (only after parts 0-1; activation is separate)
 
