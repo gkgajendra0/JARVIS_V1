@@ -1,0 +1,128 @@
+# Windows acceptance: owner approval, release slots, isolated builder
+
+One procedure for the owner's PC, in order. Each part ends with what to check
+and how to undo it. Nothing here is automatic: every merge, the move of
+production to release slots and the builder's activation are the owner's
+steps. Stop at any failed check and send the output.
+
+Paths assume the install at `E:\Jarvis\App` and its `.venv`.
+
+```powershell
+$App = "E:\Jarvis\App"; $Py = "$App\.venv\Scripts\python.exe"; $env:PYTHONPATH = "$App\src"
+```
+
+## 0. GitHub settings (owner only; the assistant cannot change rules)
+
+1. Merge the trusted approval check first (it judges other PRs only once it is
+   on main): PR "CI: trusted owner approval bound to the reviewed commit".
+2. Settings → Rules → "Main safety gate" → required status checks: add
+   `owner-approval / protected-core`, `windows-full-pytest`, `promotion-policy`
+   (keep `ruff`, `pytest`). Remove `protected-paths` once the new check shows up.
+3. Approve a protected-core PR by commenting exactly
+   `/approve-protected <full 40-character SHA of its current head>`.
+   A new push needs a new approval.
+4. Builder identity: create a separate GitHub account (not yours), invite it to
+   the repository with Write access, and create a fine-grained token for it:
+   this repository only; Contents and Pull requests read/write; nothing else.
+   Main's ruleset (PR required, no bypass for it) keeps it off main.
+
+Undo: revert the workflow PR; restore the previous required checks.
+
+## 1. Merge order
+
+`#379` (operator answers, scoreboard integrity) → privacy cleanup → builder
+(`#382`) → release slots. Each needs its checks green and, where it touches the
+protected core, your `/approve-protected <sha>` comment. After each merge:
+
+```powershell
+cd $App; git pull
+```
+
+(The last `git pull`: from then on, production updates are deploys, part 2.)
+
+## 2. Production on release slots (after the release-slot PR is merged)
+
+The supervisor keeps running from `E:\Jarvis\App`; JARVIS itself runs from an
+exact release folder (`%LOCALAPPDATA%\JARVIS\releases\<sha>`); the records are in
+`%LOCALAPPDATA%\JARVIS\deployment` (`active.json`, `lkg.json`, `recovery.json`,
+`owner_releases.db`).
+
+### 2a. Adopt the running version (no switch yet)
+
+```powershell
+& $Py -m jarvis.promotion.owner_release deploy --repo $App
+& $Py -m jarvis.promotion.owner_release status --repo $App
+```
+
+Expected: the first `deploy` adopts the current commit as the first Last Known
+Good and reports "already running"; `status` shows Active = Last Known Good =
+that commit. Restart JARVIS (`Start-Jarvis.ps1`): the console says
+"Starting durable active release <sha>". Talk to JARVIS normally for a minute.
+
+### 2b. A real update
+
+After the next merge on GitHub (any small PR):
+
+```powershell
+& $Py -m jarvis.promotion.owner_release deploy --repo $App
+```
+
+Expected: "Staged <new> (Last Known Good <old>)" and whether automatic rollback
+is possible (not possible across a database migration, a configuration change,
+or if the old version's dependencies are no longer installed; then you are told
+instead). If it refuses for dependencies, run
+`& $Py -m pip install -e "$App[...]"` as usual for that release and deploy again.
+Restart JARVIS: "Starting owner release <new>"; `status` shows
+`new_runtime_verified; watch: observing`.
+
+### 2c. Rollback drill (controlled)
+
+While the new release is being watched, end the JARVIS runtime process three
+times within 30 minutes (Task Manager → the `python.exe` running
+`jarvis.voice.production_runtime` → End task; Self-Repair restarts it after
+the first two - if it stops restarting earlier, that is a finding to report).
+Expected after the third: "I went back to the previous version
+<old>" at your next conversation, `status` shows Active = the Last Known Good,
+the switch record is cleared. To run the new version again: `deploy` it again.
+
+### 2d. The watch
+
+Use JARVIS normally. After 3 days with at least 4 hours of use and 20 spoken
+turns, the release becomes the Last Known Good by itself (`status`). Too little
+use extends the window (up to 14 days, then you are asked); clearly worse
+(failures, latency, task failures, stalls) → one notice, no automatic rollback.
+
+Undo part 2 entirely: `$env:JARVIS_OWNER_RELEASES="off"` before starting JARVIS
+stops the watch; deleting `active.json` and `recovery.json` in
+`%LOCALAPPDATA%\JARVIS\deployment` returns production to running from
+`E:\Jarvis\App`.
+
+## 3. The isolated builder (only after parts 0-1; activation is separate)
+
+1. Install Docker Desktop (WSL2 engine) and start it. Install Claude Code:
+   `npm install -g @anthropic-ai/claude-code`.
+2. ```powershell
+   powershell -ExecutionPolicy Bypass -File $App\tools\windows\Register-JarvisImprovementBuilder.ps1
+   powershell -ExecutionPolicy Bypass -File $App\tools\windows\Register-JarvisImprovementBuilder.ps1 -SaveToken
+   ```
+   `-SaveToken` asks for the agent's Claude token (`claude setup-token`) and the
+   builder account's GitHub token (part 0.4), stored encrypted for your Windows user.
+3. ```powershell
+   powershell -ExecutionPolicy Bypass -File $App\tools\windows\Register-JarvisImprovementBuilder.ps1 -Acceptance
+   ```
+   Builds the sandbox image, then: isolation probes (user, capabilities,
+   mounts, network per mode), the privacy canary, the publishing identity
+   (must not be you), and one real run - real Claude Code in the sandbox, a
+   clean dependency install with vulnerability rescan, sandboxed tests and
+   main's own tests, then a draft PR `[builder acceptance - will be closed]`
+   opened by the builder account, verified and closed. Expected: "Builder
+   acceptance PASSED", `%LOCALAPPDATA%\JARVIS\builder\acceptance.json` with
+   `"passed": true`, a closed acceptance PR on GitHub authored by the builder
+   account, no leftover containers (`docker ps -a`).
+4. Activation is a separate decision:
+   `Register-JarvisImprovementBuilder.ps1 -Activate` (type ACTIVATE). Any later
+   change to the builder, sandbox or scanner pauses it until step 3 is re-run.
+
+Undo: `Unregister-ScheduledTask -TaskName "JARVIS Improvement Builder"` and
+delete `%LOCALAPPDATA%\JARVIS\builder\activated`; revoke the builder token on
+GitHub.

@@ -94,6 +94,24 @@ Trust boundary (reviews 25 Dec):
   notice whenever they no longer match. `Register-JarvisImprovementBuilder.ps1`:
   checks, `-SaveToken`, `-Acceptance`, `-Activate` (typed ACTIVATE).
 
+## Stage 3: production on release slots (`jarvis.promotion.owner_release`)
+
+Owner decision 25 Dec: every production update runs from an exact Phase-7
+release slot, is watched for three days, and can return to the Last Known
+Good. Owner-merged commits do not have Phase-7's governed evidence, so the
+module reuses the release mechanics (slots, active / Last Known Good /
+recovery records the production supervisor starts from, the compatibility
+rules) under an honest `promotion_owner_<sha>` record instead of inventing it.
+`deploy` (replacing `git pull`): commit must be on origin/main, its and the
+Last Known Good's dependencies satisfied by JARVIS's environment. Watch: real
+exposure (runtime, spoken turns, tasks done/failed, failures, latency,
+stalls, crashes); no use is insufficient evidence (window extends to 14 days,
+then the owner is asked). Automatic rollback only for 3 failed starts, 3
+crashes in 30 minutes or a failing scoreboard on the release, and only when
+safe (same schema versions, unchanged machine configuration, Last Known Good
+dependencies satisfied, once per release); otherwise the owner is told.
+The owner's procedure: `docs/WINDOWS_ACCEPTANCE.md`.
+
 ## Stage 4 pieces already in place
 
 - Dependency scout: `.github/dependabot.yml`, weekly (Saturday 06:00 IST).
