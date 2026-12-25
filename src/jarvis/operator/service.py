@@ -167,11 +167,11 @@ class OperatorService:
             LOGGER.info("Operator message kept until the next conversation")
             return False
         try:
-            await speaker(text)
+            spoken = await speaker(text)
         except Exception:
             LOGGER.warning("Operator message could not be spoken", exc_info=True)
             return False
-        return True
+        return spoken is not False
 
     # -- the goal ----------------------------------------------------------------
 

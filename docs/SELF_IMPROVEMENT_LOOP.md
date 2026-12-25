@@ -50,6 +50,50 @@ can say ("hands_app_grounding: 22 of 22 now pass (was 20). Nothing got
 worse. Should I add it to main?"). Exit status 0 only when nothing got worse
 and the protected core is untouched. A proposal is never a merge.
 
+## Stage 3: the builder (`jarvis.improvement.builder`), not active until the owner approves
+
+Owner boundaries (25 Dec 2026): the coding agent runs on the owner's PC first,
+GitHub later; it may investigate, research, fix on branches and open draft
+pull requests without waiting; security fixes are prepared and tested, never
+merged; notices only for fix-ready, critical or intervention.
+
+Trust boundary (reviews 25 Dec):
+- **Trusted, on the PC (main's code):** picks a fix brief or `pip-audit`
+  advisories; clones the public repository into a throwaway run folder (never
+  the production checkout or its `.git`; hooks off); gives the model only the
+  public, redacted part of the brief; reads the agent's patch as data (no
+  links, submodules, unsafe paths; agent files never read through links);
+  refuses protected-core changes and private data (`privacy.py`: secrets,
+  e-mails, phones, personal paths, the owner's local term list); commits
+  FIRST, then has that exact commit validated; publishes exactly that commit
+  (remote branch verified to point at it) as a draft pull request naming the
+  commit and the diff digest.
+- **Untrusted, in throwaway containers (`sandbox.py`):** the coding agent
+  (Claude token only, Claude API only) in its own writable clone; then, each
+  on its own fresh copy of the committed change: clean dependency install
+  from the commit's own dependency list plus a rescan of the exact installed
+  versions (PyPI only; a missing, malformed or incomplete scan fails); ruff;
+  the change's tests; **main's own versions of every changed existing test**
+  run against the candidate; the scoreboard proposal (no network, no
+  credentials). Unprivileged user, no capabilities, read-only root, limits.
+- The removed/weakened-test count (`proposal.weakened_tests`) is a
+  supplemental check only; integrity rests on the independent tests above,
+  the protected scoreboard, GitHub CI and the owner's review.
+- **Publishing identity:** the builder's own GitHub account and token
+  (this repository only, contents + pull requests); it refuses to publish as
+  the owner, so it can never produce the owner's `/approve-protected <sha>`.
+- **Protected from autonomous change:** the whole `src/jarvis/improvement/`
+  package, `tools/builder/`, `tools/ci/`, the activation script, the
+  supervisor and release controls (`protected.py`).
+- **Durable:** `builder.db` + an OS lock (one run; crashed runs recovered,
+  an existing PR recorded); `notices.db` claim -> speak -> confirm.
+- **Acceptance bound to the exact builder:** `builder acceptance` (isolation
+  probes, privacy canary, one real Claude Code run with clean install,
+  sandboxed tests and a draft PR that is published then withdrawn) records
+  the builder-files hash and sandbox image; the scheduled run pauses with one
+  notice whenever they no longer match. `Register-JarvisImprovementBuilder.ps1`:
+  checks, `-SaveToken`, `-Acceptance`, `-Activate` (typed ACTIVATE).
+
 ## Stage 4 pieces already in place
 
 - Dependency scout: `.github/dependabot.yml`, weekly (Saturday 06:00 IST).
