@@ -121,9 +121,13 @@ class OperatorService:
         mark = getattr(task, "question_mark", None)
         if not isinstance(mark, QuestionMark) or conversation is None:
             return False
+        # Every answer needs speech-origin evidence: a speech start recorded
+        # by the conversation it came from (review 25 Dec, second round).
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch <= 0:
+            return False
         session = self._sessions.get(conversation, 0)
         if session == mark.session:
-            return bool(epoch) and int(epoch) > mark.epoch
+            return epoch > mark.epoch
         return session > mark.session
 
     def _spoke_over_question(
@@ -181,7 +185,7 @@ class OperatorService:
         if self.busy() and self._task is not None:
             # A new request while a task runs joins it instead of asking the
             # owner whether to stop the old one (owner PC test 24 Dec: "Open
-            # Teju chat" during the Teju search made JARVIS ask that).
+            # Meena chat" during the Meena search made JARVIS ask that).
             self._task.steer(goal)
             return {
                 "ok": True,

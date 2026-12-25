@@ -123,9 +123,9 @@ def test_removed_skipped_or_weaker_tests_block_the_proposal():
     base = {
         "tests/test_x.py": (
             "import pytest\n"
-            "def test_kept():\n    assert 1\n    assert 2\n"
-            "def test_gone():\n    assert 1\n"
-            "def test_skipped():\n    assert 1\n"
+            "def test_kept():\n    assert x\n    assert y\n"
+            "def test_gone():\n    assert x\n"
+            "def test_skipped():\n    assert x\n"
             "class TestC:\n    def test_raises(self):\n"
             "        with pytest.raises(ValueError):\n            int('x')\n"
         )
@@ -133,10 +133,10 @@ def test_removed_skipped_or_weaker_tests_block_the_proposal():
     head = {
         "tests/test_x.py": (
             "import pytest\n"
-            "def test_kept():\n    assert 1\n"
-            "@pytest.mark.skip\ndef test_skipped():\n    assert 1\n"
+            "def test_kept():\n    assert x\n"
+            "@pytest.mark.skip\ndef test_skipped():\n    assert x\n"
             "class TestC:\n    def test_raises(self):\n        int('1')\n"
-            "def test_new():\n    assert 1\n"
+            "def test_new():\n    assert x\n"
         )
     }
     problems = weakened_tests(base, head)
@@ -152,3 +152,11 @@ def test_removed_skipped_or_weaker_tests_block_the_proposal():
     assert not proposal.ready
     assert "weakened an existing test" in proposal.sentence()
     assert "REMOVED OR WEAKENED" in proposal.markdown()
+
+
+def test_assert_true_is_not_a_check():
+    from jarvis.improvement.proposal import weakened_tests
+
+    base = {"tests/t.py": "def test_a():\n    assert compute() == 3\n"}
+    head = {"tests/t.py": "def test_a():\n    assert True\n"}
+    assert weakened_tests(base, head) == ["tests/t.py::test_a has fewer checks (0 < 1)"]

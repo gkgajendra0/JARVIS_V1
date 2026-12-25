@@ -445,11 +445,11 @@ async def test_voice_tools_pass_the_owners_own_words_and_return_at_once(world):
 @pytest.mark.asyncio
 async def test_an_answer_reaches_the_operator_from_the_transcript_itself(world):
     service, task = _bound_service(world)
-    asker = asyncio.create_task(task._ask_owner("Which Akash?"))
+    asker = asyncio.create_task(task._ask_owner("Which Arjun?"))
     await asyncio.sleep(0)
-    turn = _say_now(world, "Akash Singh Thakur")
+    turn = _say_now(world, "Arjun Mehra")
     service.observe_turn(turn, world.conversation)
-    assert await asyncio.wait_for(asker, 2) == "Akash Singh Thakur"
+    assert await asyncio.wait_for(asker, 2) == "Arjun Mehra"
     service._runner.cancel()
 
 
@@ -570,7 +570,7 @@ async def test_what_the_owner_says_during_the_task_reaches_the_brain(world):
 def test_evidence_survives_an_ocr_slip_but_not_a_different_message():
     from jarvis.operator.task import _norm, evidence_seen
 
-    seen = _norm("Akash Singh Thakur aur bhai kahan h0? 5:53 PM")
+    seen = _norm("Arjun Mehra aur bhai kahan h0? 5:53 PM")
     assert evidence_seen(_norm("aur bhai kahan ho?"), seen)
     assert not evidence_seen(_norm("see you tomorrow at office"), seen)
     assert not evidence_seen(_norm("hi"), _norm("this"))
@@ -663,12 +663,12 @@ async def test_a_yes_begun_before_the_question_never_answers_it(world):
 @pytest.mark.asyncio
 async def test_an_answer_binds_to_its_own_question_only(world):
     service, task = _bound_service(world)
-    first = asyncio.create_task(task._ask_owner("Which Akash?"))
+    first = asyncio.create_task(task._ask_owner("Which Arjun?"))
     await asyncio.sleep(0)
-    reply = _say_now(world, "Akash Singh Thakur")
+    reply = _say_now(world, "Arjun Mehra")
     second = asyncio.create_task(asyncio.sleep(0))
     service.observe_turn(reply, world.conversation)
-    assert await asyncio.wait_for(first, 2) == "Akash Singh Thakur"
+    assert await asyncio.wait_for(first, 2) == "Arjun Mehra"
     await second
     asker = asyncio.create_task(task._ask_owner("Should I press Enter?"))
     await asyncio.sleep(0)
@@ -706,7 +706,7 @@ async def test_a_kept_question_is_answerable_only_after_it_is_spoken(world):
     service, task = _bound_service(world)
     old = world.conversation
     service.detach_speaker(service._speaker)
-    asker = asyncio.create_task(task._ask_owner("Which Akash?"))
+    asker = asyncio.create_task(task._ask_owner("Which Arjun?"))
     await asyncio.sleep(0)
     assert task.question_mark is None
     fresh = ConversationSession()
@@ -723,7 +723,7 @@ async def test_a_kept_question_is_answerable_only_after_it_is_spoken(world):
     assert task.waiting_for_answer()
     for _ in range(5):
         await asyncio.sleep(0)
-    assert spoken == ["Which Akash?"]
+    assert spoken == ["Which Arjun?"]
     assert task.question_mark is not None
     service.observe_turn(wake, fresh)
     service.observe_turn(wake, old)  # a stale observer of the old conversation
@@ -790,4 +790,32 @@ async def test_review_case_yes_before_question_with_a_later_clock_is_ignored(wor
         )
     assert task.waiting_for_answer()
     asker.cancel()
+    service._runner.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_later_conversation_still_needs_speech_evidence(world):
+    """Review 25 Dec (second round): a turn from a newer conversation with no
+    recorded speech start does not answer, whatever conversation it is."""
+    from jarvis.conversation import ConversationRole, ConversationSession
+
+    service, task = _bound_service(world)
+    asker = asyncio.create_task(task._ask_owner("Should I press Enter?"))
+    await asyncio.sleep(0)
+    later = ConversationSession()
+    later.start()
+
+    async def speaker(_text):
+        return None
+
+    service.attach_speaker(speaker, later)
+    typed = later.accept_turn(ConversationRole.USER, "yes")  # no speech start
+    assert typed.user_activity_epoch is None
+    service.observe_turn(typed, later)
+    assert task.waiting_for_answer()
+    assert service.answer("yes", conversation=later, epoch=0)["status"] != "answered"
+    later.begin_user_activity()
+    spoken = later.accept_turn(ConversationRole.USER, "yes")
+    service.observe_turn(spoken, later)
+    assert await asyncio.wait_for(asker, 2) == "yes"
     service._runner.cancel()

@@ -139,7 +139,7 @@ class Proposal:
         lines.append(
             "- Existing tests: "
             + (
-                "none removed or weakened"
+                "none removed or visibly weakened (supplemental check)"
                 if not self.weakened
                 else "REMOVED OR WEAKENED: " + "; ".join(self.weakened)
             )
@@ -187,7 +187,14 @@ _SKIP_MARKS = {"skip", "skipif", "xfail"}
 def _test_facts(source: str) -> dict[str, tuple[int, bool]]:
     """Each test function: (number of checks, skipped or expected to fail).
 
-    Checks are assert statements and pytest.raises / pytest.warns uses.
+    Checks are assert statements and pytest.raises / pytest.warns uses; an
+    assert of a constant (``assert True``, ``assert 1``) is not a check.
+
+    SUPPLEMENTAL ONLY (review 25 Dec): counting checks catches careless
+    weakening, not a determined one (a real assertion can be replaced by a
+    trivial one that still counts). Test integrity rests on independent
+    tests: the scoreboard (protected), main's own versions of every changed
+    test run against the candidate (the builder), GitHub CI, and review.
     """
 
     try:
@@ -205,7 +212,10 @@ def _test_facts(source: str) -> dict[str, tuple[int, bool]]:
             ) and child.name.startswith("test"):
                 checks = 0
                 for inner in ast.walk(child):
-                    if isinstance(inner, ast.Assert) or (
+                    if (
+                        isinstance(inner, ast.Assert)
+                        and not isinstance(inner.test, ast.Constant)
+                    ) or (
                         isinstance(inner, ast.Attribute)
                         and inner.attr in {"raises", "warns"}
                         and isinstance(inner.value, ast.Name)
