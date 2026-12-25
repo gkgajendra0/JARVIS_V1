@@ -1080,6 +1080,39 @@ def _refresh_improvement_briefs(store: SqliteIncidentStore) -> None:
         print(f"Improvement report unavailable: {type(exc).__name__}: {exc}")
 
 
+def _production_guard(repo, root: Path):
+    """Three-day watch and objective rollback for the running version (owner
+    decision 25 Dec 2026). Unavailable means unguarded, never a failed start."""
+
+    if os.environ.get("JARVIS_VERSION_WATCH", "").strip().casefold() in {
+        "0",
+        "off",
+        "false",
+    }:
+        return None
+    try:
+        from jarvis.improvement.guard import ProductionGuard
+
+        return ProductionGuard(repo, root)
+    except Exception as exc:  # noqa: BLE001 - advisory
+        print(f"Version watch unavailable: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _refresh_watch(guard, store: SqliteIncidentStore) -> None:
+    try:
+        from jarvis.observability.logging import default_jsonl_log_path
+
+        out_dir = default_incident_store_path().parent / "improvement"
+        print(
+            guard.refresh_watch(
+                list(store.list_recent(limit=500)), out_dir, default_jsonl_log_path()
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - advisory output only
+        print(f"Watch report unavailable: {type(exc).__name__}: {exc}")
+
+
 def _build_supervisor_repair_controller(
     config: DevSupervisorConfig,
 ) -> tuple[SupervisorRepairController | None, SqliteIncidentStore | None]:
@@ -1631,7 +1664,12 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
             runtime_root = Path(recovered_identity.release_root).resolve()
         if deployment_error is not None:
             print(f"Phase-7 deployment recovery: {deployment_error}")
+    guard = _production_guard(repo, root) if runtime_root == root else None
     if process is None:
+        if guard is not None:
+            rolled_to = guard.before_start()
+            if rolled_to:
+                print(f"Starting the previous version {rolled_to[:10]} after rollback.")
         process = _start_jarvis(
             runtime_root,
             control,
@@ -1652,16 +1690,37 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
             )
         except RuntimeError as exc:
             print(f"Initial JARVIS startup readiness failed: {exc}")
+            if guard is not None:
+                guard.start_failed()
             return _escalation_exit_code(config)
+        if guard is not None:
+            guard.started()
 
         if update_poller is not None:
             update_poller.start()
             update_poller_started = True
         if repair_store is not None:
             _refresh_improvement_briefs(repair_store)
+            if guard is not None:
+                _refresh_watch(guard, repair_store)
 
         while True:
             if process.poll() is not None:
+                rolled_to = guard.exited() if guard is not None else ""
+                if rolled_to:
+                    print(
+                        f"Starting the previous version {rolled_to[:10]} after rollback."
+                    )
+                    process = _start_jarvis(runtime_root, control)
+                    try:
+                        control.wait_for_child_ready(
+                            timeout_seconds=config.startup_timeout_seconds,
+                        )
+                    except RuntimeError as exc:
+                        print(f"Previous version failed startup readiness: {exc}")
+                        return _escalation_exit_code(config)
+                    guard.started()
+                    continue
                 if repair is None:
                     print(
                         f"JARVIS exited unexpectedly with code {process.returncode}; "

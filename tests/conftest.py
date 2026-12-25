@@ -16,3 +16,12 @@ def _restore_process_environment():
     if os.environ != saved:
         os.environ.clear()
         os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def _no_version_watch_state(monkeypatch):
+    """Supervisor tests start fake JARVIS processes; the version watch would
+    record them in the real improvement folder. Tests of the watch build it
+    directly with their own paths."""
+
+    monkeypatch.setenv("JARVIS_VERSION_WATCH", "off")
