@@ -102,14 +102,16 @@ Good. Owner-merged commits do not have Phase-7's governed evidence, so the
 module reuses the release mechanics (slots, active / Last Known Good /
 recovery records the production supervisor starts from, the compatibility
 rules) under an honest `promotion_owner_<sha>` record instead of inventing it.
-`deploy` (replacing `git pull`): commit must be on origin/main, its and the
-Last Known Good's dependencies satisfied by JARVIS's environment. Watch: real
+`deploy` (replacing `git pull`): commit must be on origin/main; it runs on its
+own Python environment built from its own dependency list (`release_env`,
+shared by releases with the same dependencies), so updates never change what
+the Last Known Good runs on; every start path uses it. Watch: real
 exposure (runtime, spoken turns, tasks done/failed, failures, latency,
 stalls, crashes); no use is insufficient evidence (window extends to 14 days,
 then the owner is asked). Automatic rollback only for 3 failed starts, 3
 crashes in 30 minutes or a failing scoreboard on the release, and only when
-safe (same schema versions, unchanged machine configuration, Last Known Good
-dependencies satisfied, once per release); otherwise the owner is told.
+safe (same schema versions, unchanged machine configuration, the Last Known
+Good's environment present and healthy, once per release); otherwise the owner is told.
 The owner's procedure: `docs/WINDOWS_ACCEPTANCE.md`.
 
 ## Stage 4 pieces already in place

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -635,12 +636,27 @@ def _find_repo_root() -> Path:
     return Path(result.stdout.strip())
 
 
+# Set by the owner-release hooks: release -> its own interpreter ("" if none).
+_RELEASE_PYTHON: Callable[[RuntimeReleaseIdentity], str] | None = None
+
+
 def _start_jarvis(
     root: Path,
     control: VoiceControlServer,
     *,
     release_identity: RuntimeReleaseIdentity | None = None,
+    python: str = "",
 ) -> subprocess.Popen[bytes]:
+    """Start JARVIS. A release runs on its own environment's interpreter when
+    it has one (owner releases), on every start path: first start,
+    self-repair restarts and switches."""
+
+    if not python and release_identity is not None and _RELEASE_PYTHON is not None:
+        try:
+            python = _RELEASE_PYTHON(release_identity) or ""
+        except Exception as exc:  # noqa: BLE001 - advisory lookup
+            print(f"Release environment lookup failed: {type(exc).__name__}: {exc}")
+            python = ""
     child_env = os.environ.copy()
     child_env.update(control.child_environment())
     if release_identity is not None:
@@ -659,7 +675,7 @@ def _start_jarvis(
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     process = subprocess.Popen(
-        [sys.executable, "-m", "jarvis.voice.production_runtime"],
+        [python or sys.executable, "-m", "jarvis.voice.production_runtime"],
         **kwargs,
     )
     try:
@@ -1089,7 +1105,9 @@ class _OwnerReleaseHooks:
     EVALUATE_EVERY_SECONDS = 30 * 60
 
     def __init__(self, releases) -> None:
+        global _RELEASE_PYTHON
         self.releases = releases
+        _RELEASE_PYTHON = self.python_for
         self._last_evaluation = 0.0
         self._scoreboard: dict[str, object] = {}
 
@@ -1127,6 +1145,13 @@ class _OwnerReleaseHooks:
 
     def exited(self):
         return self._safe("exited")
+
+    def python_for(self, identity: RuntimeReleaseIdentity | None) -> str:
+        """The release's own interpreter; "" (the supervisor's) if it has none."""
+
+        if identity is None:
+            return ""
+        return self._safe("python_for", identity.release_sha) or ""
 
     def _start_scoreboard(self, release_root: Path) -> None:
         """The scoreboard on the release itself, once, in the background."""
@@ -1200,7 +1225,10 @@ def _switch_release(
         )
     print(f"Starting release {target.release_sha[:10]} (owner release watch).")
     started = _start_jarvis(
-        Path(target.release_root).resolve(), control, release_identity=target
+        Path(target.release_root).resolve(),
+        control,
+        release_identity=target,
+        python=hooks.python_for(target),
     )
     try:
         control.wait_for_child_ready(
@@ -1779,6 +1807,9 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
             runtime_root,
             control,
             release_identity=release_identity,
+            python=owner_releases.python_for(release_identity)
+            if owner_releases is not None
+            else "",
         )
     update_poller = (
         RemoteUpdatePoller(root, config) if config.git_updates_enabled else None

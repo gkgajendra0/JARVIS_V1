@@ -55,7 +55,35 @@ def world(tmp_path):
     w.app, w.tmp = app, tmp_path
     w.now = [T0]
     w.notes = []
-    w.missing = {}
+    w.broken_build = set()  # release shas whose environment fails to build
+    w.unhealthy = set()  # environment names that are broken
+
+    class Environments:
+        def __init__(self):
+            self.root = tmp_path / "envs"
+            self.pruned = []
+
+        def ensure(self, root):
+            from jarvis.promotion.release_env import ReleaseEnv, ReleaseEnvError
+
+            sha = Path(root).name
+            if sha in w.broken_build:
+                raise ReleaseEnvError("installing the release's dependencies failed")
+            env = self.root / f"env-{sha[:8]}"
+            (env / "bin").mkdir(parents=True, exist_ok=True)
+            (env / "Scripts").mkdir(parents=True, exist_ok=True)
+            (env / "bin" / "python").write_text("")
+            (env / "Scripts" / "python.exe").write_text("")
+            return ReleaseEnv(env, env.name)
+
+        def healthy(self, env):
+            return Path(env).name not in w.unhealthy
+
+        def prune(self, keep):
+            self.pruned.append(set(keep))
+            return []
+
+    w.environments = Environments()
     w.releases = OwnerReleases(
         app,
         metadata=DeploymentMetadataStore(tmp_path / "deploy"),
@@ -63,7 +91,7 @@ def world(tmp_path):
         watches=WatchStore(tmp_path / "deploy" / "owner_releases.db"),
         notify=lambda kind, key, text: w.notes.append((kind, key, text)),
         clock=lambda: w.now[0],
-        requirements=lambda root: w.missing.get(Path(root).name, []),
+        environments=w.environments,
         config=lambda: "c" * 64,
     )
     return w
@@ -110,17 +138,26 @@ def test_first_use_adopts_the_running_revision_then_stages_the_merge(world):
         world.releases.deploy()
 
 
-def test_only_merged_commits_with_satisfied_dependencies_are_deployed(world):
+def test_only_merged_commits_whose_own_environment_builds_are_deployed(world):
     _git("commit", "-q", "--allow-empty", "-m", "local only", cwd=world.app)
     local = _git("rev-parse", "HEAD", cwd=world.app)
     _git("reset", "-q", "--hard", "HEAD~1", cwd=world.app)
     with pytest.raises(OwnerReleaseError, match="merged into main"):
         world.releases.deploy(local)
     sha = _merge(world, "v2")
-    world.missing[sha] = ["requests not installed"]
-    with pytest.raises(OwnerReleaseError, match="does not satisfy"):
+    world.broken_build.add(sha)
+    with pytest.raises(
+        OwnerReleaseError, match="could not build this release's environment"
+    ):
         world.releases.deploy()
     assert world.releases.metadata.recovery() is None
+    world.broken_build.clear()
+    world.releases.deploy()
+    # Each release runs on its own interpreter; the first adopted one too.
+    first = world.releases.metadata.lkg().release_sha
+    assert world.releases.python_for(sha) != world.releases.python_for(first) != ""
+    # Environments no release refers to are pruned; these three are kept.
+    assert {f"env-{sha[:8]}", f"env-{first[:8]}"} <= world.environments.pruned[-1]
 
 
 def _switch(world):
@@ -226,13 +263,13 @@ def test_a_failing_scoreboard_on_the_release_rolls_back(world):
     assert world.releases.scoreboard_result(False).release_sha == first
 
 
-def test_last_known_good_with_unsatisfied_dependencies_is_not_a_safe_rollback(world):
+def test_a_broken_last_known_good_environment_is_not_a_safe_rollback(world):
     first = _git("rev-parse", "HEAD", cwd=world.app)
     _merge(world, "v2")
     world.releases.bootstrap()
-    world.missing[first] = ["old-lib not installed"]
+    world.unhealthy.add(f"env-{first[:8]}")
     watch = world.releases.deploy()
-    assert not watch.rollback_allowed and "dependencies" in watch.rollback_reason
+    assert not watch.rollback_allowed and "environment" in watch.rollback_reason
 
 
 def test_the_production_supervisor_starts_the_pending_release_and_falls_back(
@@ -285,3 +322,78 @@ def test_the_production_supervisor_starts_the_pending_release_and_falls_back(
 
     broken = sup._OwnerReleaseHooks(Broken())
     assert broken.startup() is None and broken.exited() is None  # never stops JARVIS
+
+
+def test_every_start_of_a_release_uses_its_own_interpreter(monkeypatch, tmp_path):
+    """Self-repair restarts and switches too: not only the first start."""
+    from jarvis import dev_supervisor as sup
+    from jarvis.dev_control import RuntimeReleaseIdentity
+
+    started = []
+
+    class Process:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        sup.subprocess, "Popen", lambda args, **kw: started.append(args) or Process()
+    )
+    monkeypatch.setattr(sup, "_attach_windows_runtime_job", lambda _p: None)
+    control = type(
+        "C",
+        (),
+        {"child_environment": lambda self: {}, "watch_startup": lambda self, p: None},
+    )()
+    release = tmp_path / "rel"
+    (release / "src").mkdir(parents=True)
+    identity = RuntimeReleaseIdentity(
+        release_sha="a" * 40,
+        release_root=str(release),
+        promotion_attempt_id="promotion_owner_x",
+        config_digest="c" * 64,
+    )
+
+    class Releases:
+        def python_for(self, sha):
+            return "/envs/x/bin/python" if sha == "a" * 40 else ""
+
+    monkeypatch.setattr(sup, "_RELEASE_PYTHON", None)
+    sup._OwnerReleaseHooks(Releases())
+    sup._start_jarvis(
+        release, control, release_identity=identity
+    )  # e.g. a self-repair restart
+    assert started[-1][0] == "/envs/x/bin/python"
+    sup._start_jarvis(
+        tmp_path, control
+    )  # the checkout (no release): the supervisor's own
+    assert started[-1][0] == sup.sys.executable
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("JARVIS_TEST_OFFLINE") == "1",
+    reason="needs the package index",
+)
+def test_a_real_release_environment_is_built_checked_and_reused(tmp_path):
+    """A real venv from a release's own dependency list (no extras)."""
+    import sys as _sys
+
+    from jarvis.promotion.release_env import ReleaseEnvironments
+
+    release = tmp_path / "release"
+    (release / "src" / "jarvis").mkdir(parents=True)
+    (release / "src" / "jarvis" / "__init__.py").write_text("")
+    (release / "src" / "jarvis" / "dev_control.py").write_text("")
+    (release / "pyproject.toml").write_text(
+        "[build-system]\nrequires=['setuptools>=68']\nbuild-backend='setuptools.build_meta'\n"
+        "[project]\nname='jarvis-probe'\nversion='0'\ndependencies=[]\n"
+        "[tool.setuptools.packages.find]\nwhere=['src']\n"
+    )
+    envs = ReleaseEnvironments(
+        tmp_path / "envs", base_python=_sys.executable, extras=lambda _r: []
+    )
+    env = envs.ensure(release)
+    assert env.python.is_file() and envs.healthy(env.path)
+    assert envs.ensure(release).path == env.path  # same dependencies: reused
+    assert envs.prune({env.digest}) == [] and envs.prune(set()) == [env.digest]

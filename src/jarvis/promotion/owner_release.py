@@ -17,10 +17,11 @@ record (``promotion_owner_<sha>``).
 
 Deploy (the owner, replacing ``git pull``):
     python -m jarvis.promotion.owner_release deploy        # origin/main
-The commit must be on origin/main (merged through the protected branch). Its
-dependencies must be satisfied by JARVIS's environment, and so must the Last
-Known Good's (otherwise neither could run after a switch). The slot is staged
-and recorded; the supervisor switches at its next start.
+The commit must be on origin/main (merged through the protected branch). It
+gets its own Python environment built from its own dependency list
+(``release_env``; releases with the same dependencies share one), so an
+update never changes what the Last Known Good runs on. The slot is staged and
+recorded; the supervisor switches at its next start, on that environment.
 
 Watch (3 days, ``OBSERVATION_SECONDS``): runtime exposure (supervisor time
 with JARVIS ready), spoken turns, operator tasks done / failed, failures,
@@ -32,8 +33,8 @@ asked. Enough use and no worse: the release becomes the Last Known Good.
 Automatic rollback only on objective critical regressions inside the window:
 3 failed starts, 3 unexpected exits within 30 minutes, or the scoreboard
 failing on the release. And only if it is safe: same schema versions as the
-Last Known Good (no migrations since), the Last Known Good's dependencies
-satisfied, and never twice for one release. Otherwise the owner is told.
+Last Known Good (no migrations since), the Last Known Good's own environment
+present and healthy, and never twice for one release. Otherwise the owner is told.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ from .release import (
     default_deployment_root,
     default_releases_root,
 )
+from .release_env import ReleaseEnvError, ReleaseEnvironments
 
 OBSERVATION_SECONDS = 3 * 86_400
 MAX_OBSERVATION_SECONDS = 14 * 86_400
@@ -130,43 +132,6 @@ def config_digest() -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def unsatisfied_requirements(source_root: Path) -> list[str]:
-    """Dependencies of a release that JARVIS's environment does not satisfy."""
-
-    import tomllib
-    from importlib import metadata
-
-    from packaging.requirements import InvalidRequirement, Requirement
-
-    try:
-        project = tomllib.loads(
-            (source_root / "pyproject.toml").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return ["pyproject.toml unreadable"]
-    missing = []
-    for raw in project.get("project", {}).get("dependencies", []):
-        try:
-            requirement = Requirement(raw)
-        except InvalidRequirement:
-            missing.append(f"invalid requirement {raw!r}")
-            continue
-        if requirement.marker is not None and not requirement.marker.evaluate():
-            continue
-        try:
-            installed = metadata.version(requirement.name)
-        except metadata.PackageNotFoundError:
-            missing.append(f"{requirement.name} not installed")
-            continue
-        if requirement.specifier and not requirement.specifier.contains(
-            installed, prereleases=True
-        ):
-            missing.append(
-                f"{requirement.name} {installed} does not satisfy {requirement.specifier}"
-            )
-    return missing
-
-
 # -- the owner-release record -------------------------------------------------------
 
 
@@ -205,6 +170,27 @@ class WatchStore:
                 db.execute("ROLLBACK")
                 raise
             db.execute("COMMIT")
+
+    def set_env(self, sha: str, env: str) -> None:
+        with self._tx() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS environments (sha TEXT PRIMARY KEY, env TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT INTO environments (sha, env) VALUES (?, ?) "
+                "ON CONFLICT(sha) DO UPDATE SET env = excluded.env",
+                (sha, env),
+            )
+
+    def env(self, sha: str) -> str:
+        with self._tx() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS environments (sha TEXT PRIMARY KEY, env TEXT NOT NULL)"
+            )
+            row = db.execute(
+                "SELECT env FROM environments WHERE sha = ?", (sha,)
+            ).fetchone()
+        return row[0] if row else ""
 
     def get(self, sha: str) -> Watch | None:
         with self._tx() as db:
@@ -339,8 +325,8 @@ class OwnerReleases:
         git: Git = _git_run,
         notify: Notify | None = None,
         clock=time.time,
-        requirements=unsatisfied_requirements,
         config=config_digest,
+        environments: ReleaseEnvironments | None = None,
     ) -> None:
         self.repo = repo
         self.metadata = metadata or DeploymentMetadataStore(default_deployment_root())
@@ -350,8 +336,10 @@ class OwnerReleases:
         )
         self._git = git
         self._clock = clock
-        self._requirements = requirements
         self._config = config
+        self.environments = environments or ReleaseEnvironments(
+            default_deployment_root() / "envs"
+        )
         if notify is None:
             from jarvis.improvement import notices
 
@@ -389,6 +377,27 @@ class OwnerReleases:
             raise OwnerReleaseError("only commits merged into main can be released")
         return sha
 
+    def _environment(self, sha: str, root: Path) -> str:
+        try:
+            env = self.environments.ensure(root)
+        except ReleaseEnvError as exc:
+            raise OwnerReleaseError(
+                f"could not build this release's environment: {exc}"
+            ) from exc
+        self.watches.set_env(sha, str(env.path))
+        return str(env.path)
+
+    def python_for(self, sha: str) -> str:
+        """The interpreter of a release's own environment ("" if it has none)."""
+
+        from .release_env import python_in
+
+        env = self.watches.env(sha)
+        if not env:
+            return ""
+        python = python_in(Path(env))
+        return str(python) if python.is_file() else ""
+
     def bootstrap(self) -> ReleaseRecord:
         """First use: the revision production runs today becomes the first
         Last Known Good (it has been running; no switch happens)."""
@@ -403,7 +412,9 @@ class OwnerReleases:
             raise OwnerReleaseError("the production checkout has local changes")
         sha = self._git(["rev-parse", "HEAD"], cwd=self.repo).stdout.strip()
         self._resolve(sha)
-        record = self._record(sha, self.stager.stage(sha), kind="owner_bootstrap")
+        root = self.stager.stage(sha)
+        self._environment(sha, root)  # its own environment, apart from the checkout's
+        record = self._record(sha, root, kind="owner_bootstrap")
         self.metadata.set_lkg(record)
         self.metadata.set_active(record)
         return record
@@ -419,12 +430,9 @@ class OwnerReleases:
         if active is not None and active.release_sha == sha:
             raise OwnerReleaseError("that commit is already running")
         root = self.stager.stage(sha)
-        missing = self._requirements(root)
-        if missing:
-            raise OwnerReleaseError(
-                "JARVIS's environment does not satisfy this release; install its "
-                "dependencies first: " + "; ".join(missing[:5])
-            )
+        # The release runs on an environment built from its own dependency
+        # list; a failure to build it means no deployment.
+        self._environment(sha, root)
         changed = self._git(
             ["diff", "--name-only", lkg.release_sha, sha], cwd=self.repo
         ).stdout.split()
@@ -448,6 +456,12 @@ class OwnerReleases:
                 lkg,
             )
         )
+        keep = {
+            Path(self.watches.env(r.release_sha)).name
+            for r in (self.metadata.active(), lkg, candidate)
+            if r is not None and self.watches.env(r.release_sha)
+        }
+        self.environments.prune(keep)
         return watch
 
     def _rollback_safety(
@@ -463,9 +477,9 @@ class OwnerReleases:
                 return False, "the release changes durable workflow storage"
         if candidate.config_digest != lkg.config_digest:
             return False, "the machine configuration changed since the Last Known Good"
-        missing = self._requirements(Path(lkg.release_root))
-        if missing:
-            return False, "the Last Known Good's dependencies are no longer satisfied"
+        env = self.watches.env(lkg.release_sha)
+        if not env or not self.environments.healthy(Path(env)):
+            return False, "the Last Known Good's own environment is missing or broken"
         return True, ""
 
     # -- supervisor hooks --------------------------------------------------------------

@@ -54,8 +54,10 @@ exact release folder (`%LOCALAPPDATA%\JARVIS\releases\<sha>`); the records are i
 & $Py -m jarvis.promotion.owner_release status --repo $App
 ```
 
-Expected: the first `deploy` adopts the current commit as the first Last Known
-Good and reports "already running"; `status` shows Active = Last Known Good =
+Expected: the first `deploy` builds the current commit's own Python
+environment (in `%LOCALAPPDATA%\JARVIS\deployment\envs`; the first build
+downloads JARVIS's packages and takes a while, several GB on disk), adopts the
+commit as the first Last Known Good and reports "already running"; `status` shows Active = Last Known Good =
 that commit. Restart JARVIS (`Start-Jarvis.ps1`): the console says
 "Starting durable active release <sha>". Talk to JARVIS normally for a minute.
 
@@ -69,11 +71,15 @@ After the next merge on GitHub (any small PR):
 
 Expected: "Staged <new> (Last Known Good <old>)" and whether automatic rollback
 is possible (not possible across a database migration, a configuration change,
-or if the old version's dependencies are no longer installed; then you are told
-instead). If it refuses for dependencies, run
-`& $Py -m pip install -e "$App[...]"` as usual for that release and deploy again.
+or if the old version's environment is missing or broken; then you are told
+instead). The new version gets its own environment from its own dependency
+list (reused when the dependencies did not change); nothing you install by
+hand affects a release. If the build fails, the deploy is refused - send the
+message. At most three environments are kept (running, Last Known Good,
+candidate).
 Restart JARVIS: "Starting owner release <new>"; `status` shows
-`new_runtime_verified; watch: observing`.
+`new_runtime_verified; watch: observing`. In Task Manager the JARVIS runtime's
+`python.exe` runs from `...\deployment\envs\<id>\Scripts`, not `E:\Jarvis\App\.venv`.
 
 ### 2c. Rollback drill (controlled)
 
@@ -106,9 +112,9 @@ stops the watch; deleting `active.json` and `recovery.json` in
 3. Start a task, then correct it ("no, the other chat"): it re-plans and does
    not finish the old plan.
 4. Ask it to click a chat app's send arrow: it always asks for your yes.
-5. Rename `operator_spend.json` content to garbage (or corrupt it): the
-   operator refuses paid calls today and says the limit is reached; a
-   `operator_spend.json.unreadable-*` copy is kept.
+5. Replace the contents of `operator_spend.json` with garbage: the operator
+   refuses paid calls for the rest of the day, also in a new task (the lock is
+   saved); an `operator_spend.json.unreadable-*` copy is kept.
 
 ## 3. The isolated builder (only after parts 0-1; activation is separate)
 
