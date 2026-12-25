@@ -1013,6 +1013,7 @@ class VoiceRuntimeController:
         contested_watch: asyncio.Task | None = None
         contested_recovery = None
         operator = None
+        notice_task: asyncio.Task | None = None
         with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
             notice = await self._before_conversation_session()
         if notice is not None and initial_instructions is None:
@@ -1391,7 +1392,8 @@ class VoiceRuntimeController:
         from jarvis.voice.contested_recovery import ContestedRecovery
         from jarvis.voice.desktop_tool import desktop_session_for
 
-        async def speak_system(text: str) -> None:
+        async def speak_system(text: str) -> bool:
+            """True only if the words played to the end (not interrupted)."""
             try:
                 with _system_reply(bridge):
                     handle = session.generate_reply(
@@ -1405,6 +1407,8 @@ class VoiceRuntimeController:
                 await asyncio.wait_for(handle.wait_for_playout(), timeout=10.0)
             except Exception:  # noqa: BLE001 - a missing sentence never blocks recovery
                 LOGGER.warning("Contested-session notice could not be spoken")
+                return False
+            return not bool(getattr(handle, "interrupted", False))
 
         def restart_session() -> None:
             if self._active_end is active_end and not active_end.is_set():
@@ -1424,6 +1428,10 @@ class VoiceRuntimeController:
         add_turn_observer = getattr(bridge, "add_accepted_turn_observer", None)
         if callable(add_turn_observer):
             add_turn_observer(contested_recovery.observe_turn)
+        notice_task = asyncio.create_task(
+            _deliver_improvement_notices(bridge.conversation, speak_system, active_end),
+            name="jarvis-improvement-notices",
+        )
         from jarvis.operator.service import operator_service
 
         operator = operator_service()
@@ -1560,6 +1568,8 @@ class VoiceRuntimeController:
             self._cancel_timeout()
             if operator is not None:
                 operator.detach_speaker(speak_system)
+            if notice_task is not None:
+                notice_task.cancel()
             if contested_watch is not None:
                 contested_watch.cancel()
             if contested_recovery is not None:
@@ -1781,3 +1791,48 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+async def _deliver_improvement_notices(conversation, speak, active_end) -> None:
+    """Speak pending self-improvement notices once the owner's first request
+    of this conversation has been answered (owner decision 25 Dec 2026: only
+    fix-ready, critical and intervention notices, never on top of a command).
+    """
+
+    from jarvis.conversation import ConversationRole
+    from jarvis.improvement import notices
+
+    try:
+        if not await asyncio.to_thread(notices.pending):
+            return
+        while not active_end.is_set():
+            roles = [turn.role for turn in conversation.turns]
+            if (
+                ConversationRole.USER in roles
+                and roles[-1] is ConversationRole.ASSISTANT
+            ):
+                break
+            await asyncio.sleep(0.5)
+        else:
+            return
+        await asyncio.sleep(1.0)
+        if active_end.is_set() or getattr(conversation, "user_speaking", False):
+            return
+        claimed = await asyncio.to_thread(notices.claim)
+        if claimed is None:
+            return
+        # Confirmed only once spoken to the end; otherwise it stays pending
+        # (or its lease runs out if JARVIS stops here) and comes next time.
+        try:
+            spoken = await speak(notices.spoken_text(claimed.notices))
+        except BaseException:
+            await asyncio.shield(asyncio.to_thread(notices.release, claimed.token))
+            raise
+        if spoken is False:
+            await asyncio.to_thread(notices.release, claimed.token)
+        else:
+            await asyncio.to_thread(notices.confirm, claimed.token)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # a notice never disturbs the conversation
+        LOGGER.warning("Improvement notices could not be spoken", exc_info=True)

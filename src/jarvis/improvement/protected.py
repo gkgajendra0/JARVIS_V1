@@ -33,6 +33,15 @@ PROTECTED_PATHS = (
     "src/jarvis/voice/hands_transaction.py",
     "src/jarvis/computer/desktop_engine.py",
     "src/jarvis/computer/hcu_engine.py",
+    # The self-improvement machinery itself (review 25 Dec, second round):
+    # builder, sandbox, privacy scan, notices, watch and the trusted checks,
+    # the sandbox image, the activation script and the release controls.
+    "src/jarvis/improvement/",
+    "tools/builder/",
+    "tools/ci/",
+    "tools/windows/Register-JarvisImprovementBuilder.ps1",
+    "src/jarvis/dev_supervisor.py",
+    "src/jarvis/dev_control.py",
 )
 
 OWNER_APPROVAL_LABEL = "owner-approved-protected-change"
@@ -41,8 +50,16 @@ OWNER_APPROVAL_LABEL = "owner-approved-protected-change"
 def protected_changes(paths: list[str] | tuple[str, ...]) -> list[str]:
     """The changed paths that fall under the protected core."""
 
+    def norm(path: str) -> str:
+        # Windows checkouts are case-insensitive: "Evals/x" lands in evals/.
+        return path.replace("\\", "/").lstrip("./").casefold()
+
     return [
         path
         for path in paths
-        if any(path == p or path.startswith(p) for p in PROTECTED_PATHS if p)
+        if any(
+            norm(path) == norm(p) or norm(path).startswith(norm(p))
+            for p in PROTECTED_PATHS
+            if p
+        )
     ]
