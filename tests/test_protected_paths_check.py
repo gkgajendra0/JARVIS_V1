@@ -50,3 +50,23 @@ def test_the_check_protects_itself_and_ci():
 def test_every_protected_path_exists():
     for path in PROTECTED_PATHS:
         assert (ROOT / path).exists(), path
+
+
+def test_path_spelling_does_not_change_what_is_protected():
+    from jarvis.improvement.protected import protected_changes
+
+    assert protected_changes(
+        [
+            ".github/workflows/ci.yml",
+            "./src/jarvis/operator/task.py",
+            "SRC/Jarvis/Operator/x.py",
+            "src\\jarvis\\dev_supervisor.py",
+        ]
+    ) == [
+        ".github/workflows/ci.yml",
+        "./src/jarvis/operator/task.py",
+        "SRC/Jarvis/Operator/x.py",
+        "src\\jarvis\\dev_supervisor.py",
+    ]
+    # A top-level "github/" folder is not ".github/".
+    assert protected_changes(["github/x.py", "src/jarvis/other.py"]) == []

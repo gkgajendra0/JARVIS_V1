@@ -52,7 +52,10 @@ def protected_changes(paths: list[str] | tuple[str, ...]) -> list[str]:
 
     def norm(path: str) -> str:
         # Windows checkouts are case-insensitive: "Evals/x" lands in evals/.
-        return path.replace("\\", "/").lstrip("./").casefold()
+        path = path.replace("\\", "/")
+        while path.startswith("./"):  # a "./" prefix, not the characters
+            path = path[2:]
+        return path.lstrip("/").casefold()
 
     return [
         path
