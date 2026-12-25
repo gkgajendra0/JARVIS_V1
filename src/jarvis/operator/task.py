@@ -131,7 +131,8 @@ class OperatorReport:
         return self.state in {"done", "unconfirmed", "failed", "stopped"}
 
 
-Announce = Callable[[str], Awaitable[None]]
+# Returns False when the words could not be spoken to the owner.
+Announce = Callable[[str], Awaitable[bool | None]]
 
 
 def parse_actions(text: str) -> tuple[str, list[dict[str, Any]]]:
@@ -203,6 +204,8 @@ class OperatorTask:
         max_steps: int = MAX_STEPS,
         max_seconds: float = MAX_SECONDS,
         answer_wait_seconds: float = ANSWER_WAIT_SECONDS,
+        on_question: Callable[[Any], Any] | None = None,
+        speech_position: Callable[[], Any] | None = None,
     ) -> None:
         self.goal = goal
         self.report = OperatorReport(goal=goal)
@@ -217,7 +220,12 @@ class OperatorTask:
         self._heard: list[str] = []
         self._thought = ""
         self._answer: asyncio.Future | None = None
-        self.asked_at = 0.0  # wall clock of the open question
+        self._on_question = on_question
+        self._speech_position = speech_position
+        # Set once a question has been spoken: which owner speech may answer
+        # it (OperatorService QuestionMark). None: nothing may.
+        self.question_mark: Any = None
+        self._repeated = False
         self._stopped = False
         self._done_misses = 0
         self._brain_errors = 0
@@ -257,18 +265,36 @@ class OperatorTask:
         self._answer.set_result(" ".join(str(words).split())[:500])
         return True
 
+    async def repeat_question(self) -> None:
+        """The owner spoke over the question: ask it once more, then only
+        speech begun after the repeat answers it."""
+
+        if not self.waiting_for_answer() or self._repeated:
+            return
+        self._repeated = True
+        question = self.report.question
+        self.question_mark = None
+        asked = self._speech_position() if self._speech_position else None
+        spoken = await self._announce(f"Please answer after the question. {question}")
+        if self.waiting_for_answer() and spoken is not False and self._on_question:
+            self.question_mark = self._on_question(asked)
+
     async def _ask_owner(self, question: str) -> str | None:
         loop = asyncio.get_running_loop()
         self._answer = loop.create_future()
         self.report.state, self.report.question = "waiting", question
-        self.asked_at = time.time()
-        await self._announce(question)
+        self.question_mark, self._repeated = None, False
+        asked = self._speech_position() if self._speech_position else None
+        spoken = await self._announce(question)
+        if spoken is not False and self._on_question is not None:
+            self.question_mark = self._on_question(asked)
         try:
             return await asyncio.wait_for(self._answer, self._answer_wait)
         except TimeoutError:
             return None
         finally:
             self._answer = None
+            self.question_mark = None
             self.report.question = ""
             if not self.report.finished():
                 self.report.state = "running"

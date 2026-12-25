@@ -104,7 +104,7 @@ class OperatorAgentTools:
                 "status": "clarification_required",
                 "guidance": "Ask the user to say that again; the words were not heard clearly.",
             }
-        return (service, words), None
+        return (service, words, invocation.activity_epoch), None
 
     @function_tool()
     async def operator_start(self, context: RunContext, goal: str) -> dict[str, object]:
@@ -118,7 +118,7 @@ class OperatorAgentTools:
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, words = bound
+        service, words, _ = bound
         model_goal = " ".join(str(goal).split())[:600]
         full = (
             words
@@ -147,9 +147,14 @@ class OperatorAgentTools:
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, words = bound
+        service, words, epoch = bound
         extra = " ".join(str(note).split())[:300]
-        return service.steer(words if not extra else f"{words} (meaning: {extra})")
+        # The words answer an open question only if spoken after it.
+        return service.steer(
+            words if not extra else f"{words} (meaning: {extra})",
+            conversation=self._conversation,
+            epoch=epoch,
+        )
 
     @function_tool()
     async def operator_stop(self, context: RunContext) -> dict[str, object]:
@@ -158,7 +163,7 @@ class OperatorAgentTools:
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, _ = bound
+        service, _, _ = bound
         return service.stop()
 
     @function_tool()

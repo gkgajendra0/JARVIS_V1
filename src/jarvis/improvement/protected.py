@@ -14,6 +14,7 @@ pull request, so a code-owner rule would block every change here for good.
 PROTECTED_PATHS = (
     "evals/",
     "src/jarvis/improvement/scoreboard.py",
+    "src/jarvis/improvement/proposal.py",
     "src/jarvis/improvement/protected.py",
     "tools/ci/check_protected_paths.py",
     ".github/",

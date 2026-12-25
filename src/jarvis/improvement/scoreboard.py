@@ -231,13 +231,23 @@ def run_all(evals_dir: Path = EVALS_DIR) -> list[SuiteResult]:
 
 
 def regressions(results: list[SuiteResult], baseline: dict[str, Any]) -> list[str]:
-    """Suites whose score fell below the baseline, or cases newly failing."""
+    """Suites whose score fell below the baseline, cases newly failing, and
+    suites or cases that disappeared (a smaller scoreboard is never a pass)."""
 
     problems = []
+    present = {result.suite for result in results}
+    for suite in sorted(set(baseline) - present):
+        problems.append(f"{suite}: suite missing from the results")
     for result in results:
         recorded = baseline.get(result.suite)
         if recorded is None:
             continue
+        recorded_total = int(recorded.get("total", 0) or 0)
+        if result.total < recorded_total:
+            problems.append(
+                f"{result.suite}: {recorded_total - result.total} case(s) removed "
+                f"({result.total} < baseline {recorded_total})"
+            )
         if result.score < float(recorded["score"]):
             problems.append(
                 f"{result.suite}: score {result.score:.2%} < baseline "

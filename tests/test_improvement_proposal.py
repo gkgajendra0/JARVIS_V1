@@ -102,3 +102,53 @@ def test_cli_compares_with_the_baseline_on_the_base_branch(
     assert main(["--base", "main"]) == 0
     out = capsys.readouterr().out
     assert "20/22 | 22/22" in out and "Files changed: 1" in out
+
+
+def test_a_missing_suite_or_removed_cases_are_regressions():
+    from jarvis.improvement.scoreboard import SuiteResult, regressions
+
+    baseline = {
+        "a": {"score": 1.0, "passed": 3, "total": 3, "failures": []},
+        "b": {"score": 1.0, "passed": 2, "total": 2, "failures": []},
+    }
+    smaller = SuiteResult(suite="a", part="x", passed=2, total=2, failures=())
+    problems = regressions([smaller], baseline)
+    assert "b: suite missing from the results" in problems
+    assert any(p.startswith("a: 1 case(s) removed") for p in problems)
+
+
+def test_removed_skipped_or_weaker_tests_block_the_proposal():
+    from jarvis.improvement.proposal import compare, weakened_tests
+
+    base = {
+        "tests/test_x.py": (
+            "import pytest\n"
+            "def test_kept():\n    assert 1\n    assert 2\n"
+            "def test_gone():\n    assert 1\n"
+            "def test_skipped():\n    assert 1\n"
+            "class TestC:\n    def test_raises(self):\n"
+            "        with pytest.raises(ValueError):\n            int('x')\n"
+        )
+    }
+    head = {
+        "tests/test_x.py": (
+            "import pytest\n"
+            "def test_kept():\n    assert 1\n"
+            "@pytest.mark.skip\ndef test_skipped():\n    assert 1\n"
+            "class TestC:\n    def test_raises(self):\n        int('1')\n"
+            "def test_new():\n    assert 1\n"
+        )
+    }
+    problems = weakened_tests(base, head)
+    assert problems == [
+        "tests/test_x.py::TestC::test_raises has fewer checks (0 < 1)",
+        "tests/test_x.py::test_gone removed",
+        "tests/test_x.py::test_kept has fewer checks (1 < 2)",
+        "tests/test_x.py::test_skipped now skipped",
+    ]
+    assert weakened_tests(base, {"tests/test_x.py": None})  # file deleted
+    assert weakened_tests(base, base) == []
+    proposal = compare([], {}, ["tests/test_x.py"], problems)
+    assert not proposal.ready
+    assert "weakened an existing test" in proposal.sentence()
+    assert "REMOVED OR WEAKENED" in proposal.markdown()

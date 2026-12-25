@@ -18,6 +18,7 @@ A proposal is never a merge: the owner approves on GitHub, and the gates
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import subprocess
 from dataclasses import dataclass
@@ -57,12 +58,14 @@ class Proposal:
     regressions: tuple[str, ...]
     protected: tuple[str, ...]
     changed_files: tuple[str, ...]
+    weakened: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
-        """Ready to ask the owner: nothing got worse, protected core untouched."""
+        """Ready to ask the owner: nothing got worse, no existing test removed
+        or weakened, protected core untouched."""
 
-        return not self.regressions and not self.protected
+        return not self.regressions and not self.protected and not self.weakened
 
     def sentence(self) -> str:
         """One line JARVIS can say to the owner."""
@@ -71,6 +74,11 @@ class Proposal:
             return (
                 "I tried a change but it made something worse, so I am not "
                 f"proposing it ({self.regressions[0]})."
+            )
+        if self.weakened:
+            return (
+                "I tried a change but it removed or weakened an existing test, so "
+                f"I am not proposing it ({self.weakened[0]})."
             )
         improved = [c for c in self.changes if c.improved]
         if improved:
@@ -128,12 +136,23 @@ class Proposal:
                 else "CHANGED (owner label needed): " + ", ".join(self.protected)
             )
         )
+        lines.append(
+            "- Existing tests: "
+            + (
+                "none removed or weakened"
+                if not self.weakened
+                else "REMOVED OR WEAKENED: " + "; ".join(self.weakened)
+            )
+        )
         lines.append(f"- Files changed: {len(self.changed_files)}")
         return "\n".join(lines) + "\n"
 
 
 def compare(
-    results: list[SuiteResult], baseline: dict[str, Any], changed_files: list[str]
+    results: list[SuiteResult],
+    baseline: dict[str, Any],
+    changed_files: list[str],
+    weakened: list[str] | None = None,
 ) -> Proposal:
     changes = []
     for result in results:
@@ -156,7 +175,103 @@ def compare(
         regressions=tuple(regressions(results, baseline)),
         protected=tuple(protected_changes(changed_files)),
         changed_files=tuple(changed_files),
+        weakened=tuple(weakened or ()),
     )
+
+
+# -- tests that got weaker ------------------------------------------------------
+
+_SKIP_MARKS = {"skip", "skipif", "xfail"}
+
+
+def _test_facts(source: str) -> dict[str, tuple[int, bool]]:
+    """Each test function: (number of checks, skipped or expected to fail).
+
+    Checks are assert statements and pytest.raises / pytest.warns uses.
+    """
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    facts: dict[str, tuple[int, bool]] = {}
+
+    def visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                visit(child, f"{prefix}{child.name}::")
+            elif isinstance(
+                child, ast.FunctionDef | ast.AsyncFunctionDef
+            ) and child.name.startswith("test"):
+                checks = 0
+                for inner in ast.walk(child):
+                    if isinstance(inner, ast.Assert) or (
+                        isinstance(inner, ast.Attribute)
+                        and inner.attr in {"raises", "warns"}
+                        and isinstance(inner.value, ast.Name)
+                        and inner.value.id == "pytest"
+                    ):
+                        checks += 1
+                skipped = any(
+                    _SKIP_MARKS
+                    & {n.attr for n in ast.walk(d) if isinstance(n, ast.Attribute)}
+                    for d in child.decorator_list
+                )
+                facts[f"{prefix}{child.name}"] = (checks, skipped)
+
+    visit(tree, "")
+    return facts
+
+
+def weakened_tests(
+    base_sources: dict[str, str | None], head_sources: dict[str, str | None]
+) -> list[str]:
+    """Existing tests the change removed, skipped or gave fewer checks.
+
+    Keys are test file paths; None means the file does not exist on that side.
+    New tests are always fine; renaming a test counts as removing it.
+    """
+
+    problems = []
+    for path in sorted(base_sources):
+        before = _test_facts(base_sources[path] or "")
+        after = _test_facts(head_sources.get(path) or "")
+        for name, (checks, skipped) in sorted(before.items()):
+            if name not in after:
+                problems.append(f"{path}::{name} removed")
+                continue
+            now_checks, now_skipped = after[name]
+            if now_skipped and not skipped:
+                problems.append(f"{path}::{name} now skipped")
+            elif now_checks < checks:
+                problems.append(
+                    f"{path}::{name} has fewer checks ({now_checks} < {checks})"
+                )
+    return problems
+
+
+def _source_at(ref: str | None, path: str, cwd: Path | None) -> str | None:
+    if ref is None:
+        file = (cwd or Path.cwd()) / path
+        return file.read_text(encoding="utf-8") if file.is_file() else None
+    out = subprocess.run(
+        ["git", "show", f"{ref}:{path}"],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        check=False,
+    )
+    return out.stdout if out.returncode == 0 else None
+
+
+def weakened_against(
+    base: str, files: list[str], *, cwd: Path | None = None
+) -> list[str]:
+    tests = [f for f in files if f.startswith("tests/") and f.endswith(".py")]
+    base_sources = {f: _source_at(base, f, cwd) for f in tests}
+    base_sources = {f: src for f, src in base_sources.items() if src is not None}
+    head_sources = {f: _source_at(None, f, cwd) for f in base_sources}
+    return weakened_tests(base_sources, head_sources)
 
 
 def changed_files(base: str, *, cwd: Path | None = None) -> list[str]:
@@ -189,8 +304,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--evals", type=Path, default=EVALS_DIR)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    files = changed_files(args.base)
     proposal = compare(
-        run_all(args.evals), baseline_at(args.base), changed_files(args.base)
+        run_all(args.evals),
+        baseline_at(args.base),
+        files,
+        weakened_against(args.base, files),
     )
     text = proposal.markdown()
     if args.out:
