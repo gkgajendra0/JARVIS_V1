@@ -271,6 +271,10 @@ def blocked_control(element: EngineElement) -> str:
     return ""
 
 
+# How serious each consequence is (more serious needs more authorization).
+_RANK = {"": 0, "persistent_write": 1, "external_side_effect": 2, "destructive": 3}
+
+
 def control_consequence(name: str, description: str = "") -> str:
     """``blocked``, a consequence attribute name, or "" for an ordinary control."""
 
@@ -937,6 +941,8 @@ class DesktopInteractExecutor:
         u = x / 1000.0 * look.zoom.width
         v = y / 1000.0 * look.zoom.height
 
+        snapped_line = [""]  # the whole text line the label was found in
+
         def snap(candidate, near_u, near_v):
             matches = find_text(self._text(candidate) or (), label)
             if not matches:
@@ -950,6 +956,7 @@ class DesktopInteractExecutor:
                 len(matches),
                 candidate.refined,
             )
+            snapped_line[0] = best.line
             return best.center
 
         snapped = snap(look, u, v)
@@ -1009,7 +1016,15 @@ class DesktopInteractExecutor:
             )
         if step.get("mouse", "click") == "click":
             refused = self._check_point_target(
-                prepared, started, engine, binding, step, fx, fy, snapped is not None
+                prepared,
+                started,
+                engine,
+                binding,
+                step,
+                fx,
+                fy,
+                snapped is not None,
+                snapped_line[0],
             )
             if refused is not None:
                 return refused
@@ -1061,7 +1076,7 @@ class DesktopInteractExecutor:
         )
 
     def _check_point_target(
-        self, prepared, started, engine, binding, step, fx, fy, snapped
+        self, prepared, started, engine, binding, step, fx, fy, snapped, line=""
     ):
         """What is really at the point decides, not the label the model gave.
 
@@ -1100,13 +1115,7 @@ class DesktopInteractExecutor:
                     "blocked_target",
                     f"the control at that point ({target.name!r}) is outside desktop control",
                 )
-            rank = {
-                "": 0,
-                "persistent_write": 1,
-                "external_side_effect": 2,
-                "destructive": 3,
-            }
-            if rank.get(actual, 3) > rank.get(authorized, 0):
+            if _RANK.get(actual, 3) > _RANK.get(authorized, 0):
                 return self._failure(
                     prepared,
                     started,
@@ -1116,7 +1125,28 @@ class DesktopInteractExecutor:
                     "owner can confirm it",
                 )
             return None
-        if snapped or step.get("unverified"):
+        if snapped:
+            # No control identifies it: the whole text line the label matched
+            # decides (the label "account" inside "Delete account" is a delete).
+            actual = control_consequence(line)
+            if actual == "blocked":
+                return self._failure(
+                    prepared,
+                    started,
+                    "blocked_target",
+                    f"the text at that point ({line!r}) is outside desktop control",
+                )
+            if _RANK.get(actual, 3) > _RANK.get(authorized, 0):
+                return self._failure(
+                    prepared,
+                    started,
+                    "target_mismatch",
+                    f"the text at that point reads {line!r}, not "
+                    f"{step.get('target_name')!r}; click it with that label so the "
+                    "owner can confirm it",
+                )
+            return None
+        if step.get("unverified"):
             return None
         return self._failure(
             prepared,

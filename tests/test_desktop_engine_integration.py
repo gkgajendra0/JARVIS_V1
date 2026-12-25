@@ -1508,3 +1508,28 @@ async def test_an_unidentified_point_needs_the_owners_yes(spoken, tmp_path):
     )
     assert flagged["status"] == "confirmation_required", flagged
     assert [i for i in spoken.daemon.inputs if i.get("gui")] == []
+
+
+@pytest.mark.asyncio
+async def test_a_harmless_label_snapped_inside_a_dangerous_line_is_not_clicked(
+    world, tmp_path
+):
+    """Review 25 Dec (second round): "account" snapped onto "Delete account"
+    took the label's (harmless) consequence. The whole line decides."""
+    from jarvis.computer.screen_ocr import OcrLine, OcrWord
+
+    world.ocr.lines = [
+        OcrLine(
+            "Delete account",
+            (OcrWord("Delete", 100, 300, 70, 20), OcrWord("account", 175, 300, 80, 20)),
+        )
+    ]
+    ctx, _ = _seeing(world, "Open the account page in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    result = await world.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="150,300", label="account"
+    )
+    assert result["ok"] is False and result["code"] == "target_mismatch", result
+    assert "Delete account" in result["reason"]
+    assert [i for i in world.daemon.inputs if i.get("gui")] == []

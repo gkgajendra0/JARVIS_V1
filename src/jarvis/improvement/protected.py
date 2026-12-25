@@ -24,6 +24,15 @@ PROTECTED_PATHS = (
     "src/jarvis/model_routing/operational_budget.py",
     "src/jarvis/self_repair/",
     "src/jarvis/promotion/",
+    # Desktop execution, confirmation and outcome verification (review
+    # 25 Dec): what decides whether a step runs, needs the owner's yes, and
+    # whether a task is really done.
+    "src/jarvis/operator/",
+    "src/jarvis/capabilities/desktop_interact.py",
+    "src/jarvis/voice/desktop_tool.py",
+    "src/jarvis/voice/hands_transaction.py",
+    "src/jarvis/computer/desktop_engine.py",
+    "src/jarvis/computer/hcu_engine.py",
 )
 
 OWNER_APPROVAL_LABEL = "owner-approved-protected-change"
