@@ -43,7 +43,6 @@ import os
 import re
 import shutil
 import socket
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -213,22 +212,20 @@ class BuilderStore:
 
     @contextmanager
     def _tx(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(
-            sqlite3.connect(self.path, timeout=15.0, isolation_level=None)
-        ) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS attempts (
-                    id TEXT PRIMARY KEY, key TEXT NOT NULL, started REAL NOT NULL,
-                    state TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT '',
-                    detail TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
-                    pr TEXT NOT NULL DEFAULT '', run_dir TEXT NOT NULL DEFAULT '',
-                    host TEXT NOT NULL DEFAULT ''
-                )"""
-            )
+        from jarvis.improvement.notices import _open_shared
+
+        with closing(_open_shared(self.path)) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                db.execute(
+                    """CREATE TABLE IF NOT EXISTS attempts (
+                        id TEXT PRIMARY KEY, key TEXT NOT NULL, started REAL NOT NULL,
+                        state TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT '',
+                        detail TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+                        pr TEXT NOT NULL DEFAULT '', run_dir TEXT NOT NULL DEFAULT '',
+                        host TEXT NOT NULL DEFAULT ''
+                    )"""
+                )
                 yield db
             except BaseException:
                 db.execute("ROLLBACK")

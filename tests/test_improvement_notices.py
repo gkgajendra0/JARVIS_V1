@@ -54,22 +54,38 @@ def test_a_notice_not_spoken_is_never_lost(tmp_path):
     assert not notices.notify("critical", "rolled", "again", path=path, now=75)
 
 
+def _write_many(path, prefix, count):
+    for i in range(count):
+        assert notices.notify("review", f"{prefix}-{i}", "ready", path=path)
+
+
 def test_notices_survive_concurrent_writers(tmp_path):
+    """Review 25 Dec (CI): a writer must never fail on a busy database, in
+    threads or in separate processes (voice runtime, supervisor, builder)."""
+    import multiprocessing
     import threading
 
     path = tmp_path / "notices.db"
-    results = []
+    errors = []
 
     def writer(n):
-        for i in range(20):
-            results.append(notices.notify("review", f"k{n}-{i}", "ready", path=path))
+        try:
+            _write_many(path, f"t{n}", 20)
+        except Exception as exc:  # noqa: BLE001 - collected for the assert
+            errors.append(exc)
 
-    threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert all(results) and len(notices.pending(path=path)) == 80
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(6)]
+    context = multiprocessing.get_context("spawn")
+    processes = [
+        context.Process(target=_write_many, args=(path, f"p{n}", 20)) for n in range(3)
+    ]
+    for worker in (*threads, *processes):
+        worker.start()
+    for worker in (*threads, *processes):
+        worker.join(120)
+    assert errors == []
+    assert all(p.exitcode == 0 for p in processes)
+    assert len(notices.pending(path=path)) == 6 * 20 + 3 * 20
 
 
 @pytest.mark.asyncio

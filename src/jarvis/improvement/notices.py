@@ -50,6 +50,27 @@ class Claim:
     notices: list[Notice]
 
 
+def _open_shared(path: Path) -> sqlite3.Connection:
+    """A connection safe for several processes and threads: WAL is switched on
+    once (retrying while another writer holds the file), every write is one
+    BEGIN IMMEDIATE transaction that waits for its turn."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+    db.execute("PRAGMA busy_timeout=30000")
+    for attempt in range(200):
+        try:
+            if db.execute("PRAGMA journal_mode").fetchone()[0].casefold() != "wal":
+                db.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError:
+            if attempt == 199:
+                db.close()
+                raise
+            time.sleep(0.05)
+    return db
+
+
 def default_notices_path() -> Path:
     from jarvis.self_awareness import default_incident_store_path
 
@@ -58,27 +79,24 @@ def default_notices_path() -> Path:
 
 @contextmanager
 def _transaction(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=15.0, isolation_level=None)) as db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=15000")
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS notices (
-                id INTEGER PRIMARY KEY,
-                key TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                text TEXT NOT NULL,
-                created REAL NOT NULL,
-                state TEXT NOT NULL DEFAULT 'pending',
-                claim TEXT,
-                lease_until REAL,
-                delivered REAL NOT NULL DEFAULT 0,
-                attempts INTEGER NOT NULL DEFAULT 0
-            )"""
-        )
-        db.execute("CREATE INDEX IF NOT EXISTS notices_key ON notices(key)")
+    with closing(_open_shared(path)) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS notices (
+                    id INTEGER PRIMARY KEY,
+                    key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created REAL NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    claim TEXT,
+                    lease_until REAL,
+                    delivered REAL NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS notices_key ON notices(key)")
             yield db
         except BaseException:
             db.execute("ROLLBACK")
