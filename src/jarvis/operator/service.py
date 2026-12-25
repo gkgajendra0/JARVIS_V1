@@ -19,6 +19,10 @@ from jarvis.operator.task import OperatorReport, OperatorTask
 LOGGER = logging.getLogger(__name__)
 
 ENABLE_ENV = "JARVIS_OPERATOR"
+# Wall clocks on Windows can put an answer given right after the question in
+# the same tick or just before it (CI 24 Dec 2026); a turn accepted more than
+# this long before the question is still ignored.
+_CLOCK_TOLERANCE_SECONDS = 0.5
 _TRUE = {"1", "true", "on", "yes"}
 
 Speaker = Callable[[str], Awaitable[None]]
@@ -164,7 +168,7 @@ class OperatorService:
             return
         accepted = getattr(turn, "accepted_at", None)
         when = accepted.timestamp() if hasattr(accepted, "timestamp") else 0.0
-        if when and when < task.asked_at:
+        if when and when < task.asked_at - _CLOCK_TOLERANCE_SECONDS:
             return  # said before the question was asked
         if task.answer(text):
             LOGGER.info("Operator question answered by the owner's words")

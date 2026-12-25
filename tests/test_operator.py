@@ -605,3 +605,36 @@ def test_the_brain_client_is_made_once_with_the_shared_tls_context(monkeypatch):
     options = made[0]["http_options"]
     assert options.client_args["verify"] is shared_ssl_context()
     assert options.async_client_args["ssl"] is shared_ssl_context()
+
+
+def test_only_speech_well_before_the_question_is_ignored():
+    """A turn accepted in the same clock tick as the question still answers it;
+    one accepted seconds before the question does not."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    answered = []
+
+    class Task:
+        asked_at = 1_000.0
+
+        def waiting_for_answer(self):
+            return True
+
+        def answer(self, text):
+            answered.append(text)
+            return True
+
+    service = OperatorService(
+        runtime=None, brain_factory=lambda: None, steps_factory=lambda *a: None
+    )
+    service._task = Task()
+    service.busy = lambda: True
+    at = datetime.fromtimestamp(1_000.0, UTC)
+    for offset, text in ((-0.0001, "same tick"), (-3.0, "long before"), (0.2, "after")):
+        service.observe_turn(
+            SimpleNamespace(
+                role="user", text=text, accepted_at=at + timedelta(seconds=offset)
+            )
+        )
+    assert answered == ["same tick", "after"]
