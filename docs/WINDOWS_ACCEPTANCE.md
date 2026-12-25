@@ -14,13 +14,18 @@ $App = "E:\Jarvis\App"; $Py = "$App\.venv\Scripts\python.exe"; $env:PYTHONPATH =
 ## 0. GitHub settings (owner only; the assistant cannot change rules)
 
 1. Merge the trusted approval check first (it judges other PRs only once it is
-   on main): PR "CI: trusted owner approval bound to the reviewed commit".
+   on main): PR #381 "CI: trusted owner approval bound to the reviewed commit".
+   It is approved the old way, once: add the label
+   `owner-approved-protected-change` to #381.
 2. Settings → Rules → "Main safety gate" → required status checks: add
    `owner-approval / protected-core`, `windows-full-pytest`, `promotion-policy`
    (keep `ruff`, `pytest`). Remove `protected-paths` once the new check shows up.
 3. Approve a protected-core PR by commenting exactly
    `/approve-protected <full 40-character SHA of its current head>`.
-   A new push needs a new approval.
+   A new push needs a new approval. Write it yourself on GitHub. The
+   assistant's working session signs in with your GitHub account, so it could
+   technically post such a comment or add the label; it never does. Treat any
+   approval you did not write as a red flag and tell the assistant.
 4. Builder identity: create a separate GitHub account (not yours), invite it to
    the repository with Write access, and create a fine-grained token for it:
    this repository only; Contents and Pull requests read/write; nothing else.
@@ -158,7 +163,8 @@ stops the watch; deleting `active.json` and `recovery.json` in
    acceptance PASSED", `%LOCALAPPDATA%\JARVIS\builder\acceptance.json` with
    `"passed": true`, a closed acceptance PR on GitHub authored by the builder
    account, no leftover containers (`docker ps -a`).
-4. Activation is a separate decision:
+4. Activation is a separate decision, made only after you have sent the
+   results of parts 2 and 3 and approved them:
    `Register-JarvisImprovementBuilder.ps1 -Activate` (type ACTIVATE). Any later
    change to the builder, sandbox or scanner pauses it until step 3 is re-run.
 
