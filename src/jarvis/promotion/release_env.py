@@ -39,6 +39,14 @@ Runner = Callable[..., subprocess.CompletedProcess]
 MARKER = "jarvis-release-env.json"
 
 
+MANAGED_ATTEMPT_PREFIX = "promotion_owner_"
+
+
+class ReleaseEnvironmentMissing(OSError):
+    """A managed release's own environment is missing or broken: it is not
+    started at all - never on another interpreter (review 25 Dec)."""
+
+
 class ReleaseEnvError(RuntimeError):
     pass
 

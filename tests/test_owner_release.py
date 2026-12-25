@@ -397,3 +397,196 @@ def test_a_real_release_environment_is_built_checked_and_reused(tmp_path):
     assert env.python.is_file() and envs.healthy(env.path)
     assert envs.ensure(release).path == env.path  # same dependencies: reused
     assert envs.prune({env.digest}) == [] and envs.prune(set()) == [env.digest]
+
+
+# -- third review (25 Dec): no other interpreter for a managed release ------------------
+
+
+def _identity(root, sha="a" * 40, attempt="promotion_owner_x"):
+    from jarvis.dev_control import RuntimeReleaseIdentity
+
+    return RuntimeReleaseIdentity(
+        release_sha=sha,
+        release_root=str(root),
+        promotion_attempt_id=attempt,
+        config_digest="c" * 64,
+    )
+
+
+def _fake_popen(monkeypatch, sup):
+    started = []
+
+    class Process:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(
+        sup.subprocess, "Popen", lambda args, **kw: started.append(args) or Process()
+    )
+    monkeypatch.setattr(sup, "_attach_windows_runtime_job", lambda _p: None)
+    control = type(
+        "C",
+        (),
+        {
+            "child_environment": lambda self: {},
+            "watch_startup": lambda self, p: None,
+            "wait_for_child_ready": lambda self, **kw: None,
+        },
+    )()
+    return started, control
+
+
+def test_a_managed_release_with_a_missing_environment_is_never_started_elsewhere(
+    monkeypatch, tmp_path
+):
+    """Reproduced on 0665c917: an empty lookup started the supervisor's Python."""
+    from jarvis import dev_supervisor as sup
+    from jarvis.promotion.release_env import ReleaseEnvironmentMissing
+
+    started, control = _fake_popen(monkeypatch, sup)
+    release = tmp_path / "rel"
+    (release / "src").mkdir(parents=True)
+
+    class Missing:
+        def python_for(self, sha):
+            raise ReleaseEnvironmentMissing("gone")
+
+    class Broken:
+        def python_for(self, sha):
+            raise RuntimeError("store unreadable")
+
+    for releases in (Missing(), Broken()):
+        monkeypatch.setattr(sup, "_RELEASE_PYTHON", None)
+        sup._OwnerReleaseHooks(releases)
+        with pytest.raises(ReleaseEnvironmentMissing):
+            sup._start_jarvis(release, control, release_identity=_identity(release))
+    # Owner releases unavailable altogether: a managed release still fails closed.
+    monkeypatch.setattr(sup, "_RELEASE_PYTHON", None)
+    with pytest.raises(ReleaseEnvironmentMissing):
+        sup._start_jarvis(release, control, release_identity=_identity(release))
+    assert started == []
+    # A release the owner-release watch does not manage keeps the old behaviour.
+    sup._start_jarvis(
+        release,
+        control,
+        release_identity=_identity(release, attempt="promotion_legacy_x"),
+    )
+    assert started[-1][0] == sup.sys.executable
+
+
+def test_python_for_checks_the_environment_every_time(world):
+    from jarvis.promotion.release_env import ReleaseEnvironmentMissing
+
+    sha = _switch(world)
+    assert world.releases.python_for(sha)
+    world.unhealthy.add(f"env-{sha[:8]}")
+    with pytest.raises(ReleaseEnvironmentMissing):
+        world.releases.python_for(sha)
+    with pytest.raises(ReleaseEnvironmentMissing):
+        world.releases.python_for("f" * 40)  # no environment recorded at all
+
+
+def test_a_missing_environment_rolls_back_at_once_to_a_healthy_last_known_good(world):
+    first = _git("rev-parse", "HEAD", cwd=world.app)
+    sha = _merge(world, "v2")
+    world.releases.deploy()
+    assert world.releases.startup().release_sha == sha
+    world.unhealthy.add(f"env-{sha[:8]}")
+    target = world.releases.environment_missing()  # not after three tries
+    assert target is not None and target.release_sha == first
+    assert world.notes[-1][0] == "critical" and "environment" in world.notes[-1][2]
+    assert world.releases.python_for(first)
+    # The Last Known Good's environment breaks too: the owner is told, no loop.
+    world.unhealthy.add(f"env-{first[:8]}")
+    assert world.releases.startup().release_sha == first
+    assert world.releases.environment_missing() is None
+    assert "previous version's own environment" in world.notes[-1][2]
+
+
+def test_the_last_known_good_environment_is_checked_again_at_rollback(world):
+    """Healthy at deploy time is not enough: it is checked when it is needed."""
+    first = _git("rev-parse", "HEAD", cwd=world.app)
+    _switch(world)
+    world.unhealthy.add(f"env-{first[:8]}")
+    assert world.releases.scoreboard_result(False) is None  # no rollback into it
+    recovery = world.releases.metadata.recovery()
+    watch = world.releases.watches.get(recovery.candidate.release_sha)
+    assert watch.phase == "rollback_blocked"
+    assert world.notes[-1][0] == "critical"
+    assert "previous version's own environment" in world.notes[-1][2]
+
+
+def test_a_switch_to_a_release_without_its_environment_goes_to_the_last_known_good(
+    monkeypatch, tmp_path
+):
+    from jarvis import dev_supervisor as sup
+    from jarvis.promotion.release_env import ReleaseEnvironmentMissing
+
+    started, control = _fake_popen(monkeypatch, sup)
+    new, old = tmp_path / "new", tmp_path / "old"
+    for root in (new, old):
+        (root / "src").mkdir(parents=True)
+    target, lkg = _identity(new, "a" * 40), _identity(old, "b" * 40)
+    events = []
+
+    class Releases:
+        def python_for(self, sha):
+            if sha == "a" * 40:
+                raise ReleaseEnvironmentMissing("gone")
+            return "/envs/lkg/bin/python"
+
+        def environment_missing(self):
+            events.append("environment_missing")
+            return lkg
+
+        def started(self):
+            events.append("started")
+
+    monkeypatch.setattr(sup, "_RELEASE_PYTHON", None)
+    hooks = sup._OwnerReleaseHooks(Releases())
+    hooks._scoreboard["started"] = True
+    config = type(
+        "Cfg", (), {"startup_timeout_seconds": 1, "shutdown_timeout_seconds": 1}
+    )()
+    _process, identity = sup._switch_release(hooks, target, None, control, config)
+    assert identity == lkg and started == [
+        ["/envs/lkg/bin/python", "-m", "jarvis.voice.production_runtime"]
+    ]
+    assert events == ["environment_missing", "started"]
+
+
+def test_the_scoreboard_runs_on_the_releases_own_interpreter(monkeypatch, tmp_path):
+    from jarvis import dev_supervisor as sup
+
+    ran = []
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+
+    monkeypatch.setattr(
+        sup.subprocess, "run", lambda args, **kw: ran.append(args) or Done()
+    )
+
+    class Inline:
+        def __init__(self, target, **_):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(sup.threading, "Thread", Inline)
+
+    class Releases:
+        def started(self):
+            pass
+
+        def python_for(self, sha):
+            return "/envs/release/bin/python"
+
+    monkeypatch.setattr(sup, "_RELEASE_PYTHON", None)
+    hooks = sup._OwnerReleaseHooks(Releases())
+    hooks.started(_identity(tmp_path))
+    assert ran and ran[0][0] == "/envs/release/bin/python"
+    assert hooks._scoreboard.get("ok") is True

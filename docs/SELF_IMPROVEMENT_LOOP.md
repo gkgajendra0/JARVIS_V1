@@ -105,13 +105,18 @@ rules) under an honest `promotion_owner_<sha>` record instead of inventing it.
 `deploy` (replacing `git pull`): commit must be on origin/main; it runs on its
 own Python environment built from its own dependency list (`release_env`,
 shared by releases with the same dependencies), so updates never change what
-the Last Known Good runs on; every start path uses it. Watch: real
+the Last Known Good runs on; every start path uses it, and so does the
+scoreboard run on the release. A release whose own environment is missing or
+broken is never started on another interpreter: it goes straight back to the
+Last Known Good, whose environment is checked again at that moment (if that
+one is broken too, the owner is told). Watch: real
 exposure (runtime, spoken turns, tasks done/failed, failures, latency,
 stalls, crashes); no use is insufficient evidence (window extends to 14 days,
 then the owner is asked). Automatic rollback only for 3 failed starts, 3
 crashes in 30 minutes or a failing scoreboard on the release, and only when
 safe (same schema versions, unchanged machine configuration, the Last Known
-Good's environment present and healthy, once per release); otherwise the owner is told.
+Good's environment present and healthy - checked at deploy time and again at
+rollback time - once per release); otherwise the owner is told.
 The owner's procedure: `docs/WINDOWS_ACCEPTANCE.md`.
 
 ## Stage 4 pieces already in place

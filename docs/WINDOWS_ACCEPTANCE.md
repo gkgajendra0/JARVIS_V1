@@ -91,6 +91,16 @@ Expected after the third: "I went back to the previous version
 <old>" at your next conversation, `status` shows Active = the Last Known Good,
 the switch record is cleared. To run the new version again: `deploy` it again.
 
+### 2c-2. Missing environment drill
+
+After `deploy` of a new version (2b) and before restarting JARVIS: close
+JARVIS, then in `%LOCALAPPDATA%\JARVIS\deployment\envs` rename the NEW
+version's folder (the newest one; `status` names it) by adding `.off`. Start
+JARVIS. Expected: it does not start the new version on any other Python; the
+console says "Release not started: ... environment is missing or broken", it
+goes straight back to the previous version (no three tries) and tells you so.
+Rename the folder back and `deploy` again to retry the new version.
+
 ### 2d. The watch
 
 Use JARVIS normally. After 3 days with at least 4 hours of use and 20 spoken
@@ -105,8 +115,11 @@ stops the watch; deleting `active.json` and `recovery.json` in
 
 ## 2e. Operator reliability (after #385; use a fictional test contact)
 
-1. "Send <test contact> 'test'": JARVIS asks before sending and reports done
-   only once the message shows as sent (not while it sits in the box).
+1. "Send <test contact> 'test'": JARVIS asks before sending; the question
+   names the window it reads (`It happens in the window "..."`) and asks you to
+   check it is the right chat or recipient - answer "no" if the window is
+   wrong. After "yes" it reports done only once the message shows as sent (not
+   while it sits in the box), as `I sent "test" in "<window>"`.
 2. Start a longer task and say "stop": JARVIS stops without a word; the
    console log shows `Operator finished | state=stopped`.
 3. Start a task, then correct it ("no, the other chat"): it re-plans and does
@@ -114,7 +127,14 @@ stops the watch; deleting `active.json` and `recovery.json` in
 4. Ask it to click a chat app's send arrow: it always asks for your yes.
 5. Replace the contents of `operator_spend.json` with garbage: the operator
    refuses paid calls for the rest of the day, also in a new task (the lock is
-   saved); an `operator_spend.json.unreadable-*` copy is kept.
+   saved); an `operator_spend.json.unreadable-*` copy is kept. Restore the
+   file (or delete it) afterwards.
+6. Make `operator_spend.json` read-only (Properties → Read-only) and give the
+   operator a task: it refuses to make the paid call because the spending
+   cannot be recorded. Clear Read-only afterwards.
+7. (Not provoked by hand; by design.) If a send you approved ends with an
+   unknown outcome, JARVIS never sends it again; it says it is not sure
+   whether it went through in that window and asks you to check.
 
 ## 3. The isolated builder (only after parts 0-1; activation is separate)
 

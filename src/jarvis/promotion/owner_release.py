@@ -388,15 +388,20 @@ class OwnerReleases:
         return str(env.path)
 
     def python_for(self, sha: str) -> str:
-        """The interpreter of a release's own environment ("" if it has none)."""
+        """The interpreter of a managed release's own, checked environment.
 
-        from .release_env import python_in
+        Raises ReleaseEnvironmentMissing when it is missing or broken: a
+        managed release never falls back to another interpreter.
+        """
+
+        from .release_env import ReleaseEnvironmentMissing, python_in
 
         env = self.watches.env(sha)
-        if not env:
-            return ""
-        python = python_in(Path(env))
-        return str(python) if python.is_file() else ""
+        if not env or not self.environments.healthy(Path(env)):
+            raise ReleaseEnvironmentMissing(
+                f"release {sha[:10]}: its own environment is missing or broken"
+            )
+        return str(python_in(Path(env)))
 
     def bootstrap(self) -> ReleaseRecord:
         """First use: the revision production runs today becomes the first
@@ -554,6 +559,30 @@ class OwnerReleases:
             self.watches.put(watch)
         self._set_phase(recovery, RecoveryPhase.STARTUP_FAILED)
 
+    def environment_missing(self) -> RuntimeReleaseIdentity | None:
+        """The release could not start because its own environment is missing
+        or broken: straight back to the Last Known Good (if its environment is
+        healthy), or the owner is told."""
+
+        recovery = self._owned_recovery()
+        if recovery is None:
+            return None
+        if recovery.phase is RecoveryPhase.ROLLBACK_STARTED:
+            self._notify(
+                "critical",
+                f"lkg-env-broken-{recovery.lkg.release_sha[:12]}",
+                "I rolled back, but the previous version's own environment is "
+                "missing or broken, so I cannot start it. I need you.",
+            )
+            return None
+        watch = self.watches.get(recovery.candidate.release_sha)
+        if watch is None:
+            return None
+        self._set_phase(recovery, RecoveryPhase.STARTUP_FAILED)
+        return self._rollback(
+            recovery, watch, "could not start: its own environment is missing or broken"
+        )
+
     def exited(self) -> RuntimeReleaseIdentity | None:
         """JARVIS exited unexpectedly; the Last Known Good to start instead, or
         None to let the supervisor's own recovery restart the same release."""
@@ -592,7 +621,15 @@ class OwnerReleases:
         self, recovery: RecoveryRecord, watch: Watch, why: str
     ) -> RuntimeReleaseIdentity | None:
         sha = recovery.candidate.release_sha[:10]
+        blocked = ""
         if not watch.rollback_allowed or watch.phase == "rolled_back":
+            blocked = watch.rollback_reason or "it was already rolled back once"
+        else:
+            # Checked again now, not only at deploy time (review 25 Dec).
+            env = self.watches.env(recovery.lkg.release_sha)
+            if not env or not self.environments.healthy(Path(env)):
+                blocked = "the previous version's own environment is missing or broken"
+        if blocked:
             watch.phase = "rollback_blocked"
             watch.notes.append(why)
             self.watches.put(watch)
@@ -600,7 +637,7 @@ class OwnerReleases:
                 "critical",
                 f"release-critical-{sha}",
                 f"The new version {sha} {why}, and I cannot roll back automatically "
-                f"because {watch.rollback_reason or 'it was already rolled back once'}. I need you.",
+                f"because {blocked}. I need you.",
             )
             return None
         watch.phase = "rolled_back"
