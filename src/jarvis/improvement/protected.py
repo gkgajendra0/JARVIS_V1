@@ -17,6 +17,7 @@ PROTECTED_PATHS = (
     "src/jarvis/improvement/proposal.py",
     "src/jarvis/improvement/protected.py",
     "tools/ci/check_protected_paths.py",
+    "tools/ci/owner_approval.py",
     ".github/",
     "src/jarvis/authority/",
     "policies/",
