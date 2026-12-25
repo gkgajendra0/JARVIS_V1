@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,10 @@ from jarvis.promotion.release import (
     default_deployment_root,
     default_releases_root,
     load_active_release_for_startup,
+)
+from jarvis.promotion.release_env import (
+    MANAGED_ATTEMPT_PREFIX,
+    ReleaseEnvironmentMissing,
 )
 from jarvis.promotion.runtime_dependencies import (
     prepare_phase9_release_dependencies,
@@ -635,12 +640,37 @@ def _find_repo_root() -> Path:
     return Path(result.stdout.strip())
 
 
+# Set by the owner-release hooks: release -> its own interpreter ("" if none).
+_RELEASE_PYTHON: Callable[[RuntimeReleaseIdentity], str] | None = None
+
+
+def _managed_release(identity: RuntimeReleaseIdentity | None) -> bool:
+    return identity is not None and identity.promotion_attempt_id.startswith(
+        MANAGED_ATTEMPT_PREFIX
+    )
+
+
 def _start_jarvis(
     root: Path,
     control: VoiceControlServer,
     *,
     release_identity: RuntimeReleaseIdentity | None = None,
+    python: str = "",
 ) -> subprocess.Popen[bytes]:
+    """Start JARVIS. A release runs on its own environment's interpreter when
+    it has one (owner releases), on every start path: first start,
+    self-repair restarts and switches."""
+
+    if not python and release_identity is not None:
+        if _RELEASE_PYTHON is not None:
+            # Raises ReleaseEnvironmentMissing for a managed release: never
+            # started on another interpreter (review 25 Dec).
+            python = _RELEASE_PYTHON(release_identity)
+        elif _managed_release(release_identity):
+            raise ReleaseEnvironmentMissing(
+                "owner releases are unavailable, so this release's own "
+                "environment cannot be checked"
+            )
     child_env = os.environ.copy()
     child_env.update(control.child_environment())
     if release_identity is not None:
@@ -659,7 +689,7 @@ def _start_jarvis(
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     process = subprocess.Popen(
-        [sys.executable, "-m", "jarvis.voice.production_runtime"],
+        [python or sys.executable, "-m", "jarvis.voice.production_runtime"],
         **kwargs,
     )
     try:
@@ -1078,6 +1108,182 @@ def _refresh_improvement_briefs(store: SqliteIncidentStore) -> None:
         print(refresh_on_startup(store, default_incident_store_path()))
     except Exception as exc:  # noqa: BLE001 - advisory output only
         print(f"Improvement report unavailable: {type(exc).__name__}: {exc}")
+
+
+class _OwnerReleaseHooks:
+    """Owner releases in the production supervisor (owner decision 25 Dec
+    2026): start the pending release, watch it, return to the Last Known
+    Good on objective critical failure. Unavailable means unwatched, never a
+    failed start."""
+
+    EVALUATE_EVERY_SECONDS = 30 * 60
+
+    def __init__(self, releases) -> None:
+        global _RELEASE_PYTHON
+        self.releases = releases
+        _RELEASE_PYTHON = self.python_for
+        self._last_evaluation = 0.0
+        self._scoreboard: dict[str, object] = {}
+
+    @classmethod
+    def create(cls, root: Path, config: DevSupervisorConfig):
+        if config.git_updates_enabled or os.environ.get(
+            "JARVIS_OWNER_RELEASES", ""
+        ).strip().casefold() in {"0", "off", "false"}:
+            return None
+        try:
+            from jarvis.promotion.owner_release import OwnerReleases
+
+            return cls(OwnerReleases(root))
+        except Exception as exc:  # noqa: BLE001 - advisory
+            print(f"Owner release watch unavailable: {type(exc).__name__}: {exc}")
+            return None
+
+    def _safe(self, name: str, *args):
+        try:
+            return getattr(self.releases, name)(*args)
+        except Exception as exc:  # noqa: BLE001 - never stops JARVIS
+            print(f"Owner release {name} failed: {type(exc).__name__}: {exc}")
+            return None
+
+    def startup(self):
+        return self._safe("startup")
+
+    def start_failed(self) -> None:
+        self._safe("start_failed")
+
+    def started(self, identity: RuntimeReleaseIdentity | None) -> None:
+        self._safe("started")
+        if _managed_release(identity) and not self._scoreboard:
+            try:
+                python = self.python_for(identity)
+            except ReleaseEnvironmentMissing as exc:
+                print(f"Owner release scoreboard not run: {exc}")
+                return
+            self._start_scoreboard(Path(identity.release_root), python)
+
+    def exited(self):
+        return self._safe("exited")
+
+    def python_for(self, identity: RuntimeReleaseIdentity | None) -> str:
+        """A managed release's own interpreter, or ReleaseEnvironmentMissing;
+        "" (the supervisor's) only for releases owner releases do not manage."""
+
+        if not _managed_release(identity):
+            return ""
+        try:
+            return self.releases.python_for(identity.release_sha)
+        except ReleaseEnvironmentMissing:
+            raise
+        except Exception as exc:
+            raise ReleaseEnvironmentMissing(
+                f"release environment lookup failed: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def environment_missing(self) -> RuntimeReleaseIdentity | None:
+        return self._safe("environment_missing")
+
+    def _start_scoreboard(self, release_root: Path, python: str) -> None:
+        """The scoreboard on the release itself, with the release's own
+        interpreter (its dependencies), once, in the background."""
+
+        def run() -> None:
+            env = dict(os.environ, PYTHONPATH=str(release_root / "src"))
+            try:
+                done = subprocess.run(
+                    [python, "-m", "jarvis.improvement.scoreboard", "--check"],
+                    cwd=release_root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=1800,
+                    check=False,
+                )
+                output = (done.stdout or "") + (done.stderr or "")
+                self._scoreboard["ok"] = (
+                    True
+                    if done.returncode == 0
+                    else False
+                    if "regress" in output.casefold()
+                    else None
+                )
+            except (OSError, subprocess.SubprocessError):
+                self._scoreboard["ok"] = None
+
+        self._scoreboard["started"] = True
+        threading.Thread(
+            target=run, name="owner-release-scoreboard", daemon=True
+        ).start()
+
+    def healthy(self, seconds: float):
+        """One healthy poll; returns a release to switch to (rollback) or None."""
+
+        self._safe("tick", seconds)
+        now = time.time()
+        if now - self._last_evaluation >= self.EVALUATE_EVERY_SECONDS:
+            self._last_evaluation = now
+            try:
+                from jarvis.observability.logging import default_jsonl_log_path
+
+                store = SqliteIncidentStore(default_incident_store_path())
+                try:
+                    incidents = list(store.list_recent(limit=500))
+                finally:
+                    store.close()
+                result = self._safe("evaluate", default_jsonl_log_path(), incidents)
+                if result:
+                    print(f"Owner release watch: {result}")
+            except Exception as exc:  # noqa: BLE001 - advisory
+                print(f"Owner release watch unavailable: {type(exc).__name__}: {exc}")
+        if "ok" in self._scoreboard:
+            ok = self._scoreboard.pop("ok")
+            return self._safe("scoreboard_result", ok)
+        return None
+
+
+def _switch_release(
+    hooks: _OwnerReleaseHooks,
+    target: RuntimeReleaseIdentity,
+    process: subprocess.Popen[bytes] | None,
+    control: VoiceControlServer,
+    config: DevSupervisorConfig,
+) -> tuple[subprocess.Popen[bytes], RuntimeReleaseIdentity] | None:
+    """Stop what runs (if anything) and start ``target``; returns the process
+    and the release actually started, or None if nothing could start.
+
+    A target whose own environment is missing or broken is not started; the
+    owner-release watch then returns to the Last Known Good (checked again)
+    or tells the owner.
+    """
+
+    if process is not None and process.poll() is None:
+        _stop_jarvis(
+            process, timeout_seconds=config.shutdown_timeout_seconds, control=control
+        )
+    print(f"Starting release {target.release_sha[:10]} (owner release watch).")
+    try:
+        started = _start_jarvis(
+            Path(target.release_root).resolve(),
+            control,
+            release_identity=target,
+            python=hooks.python_for(target),
+        )
+    except ReleaseEnvironmentMissing as exc:
+        print(f"Release {target.release_sha[:10]} not started: {exc}")
+        fallback = hooks.environment_missing()
+        if fallback is None or fallback == target:
+            return None
+        return _switch_release(hooks, fallback, None, control, config)
+    try:
+        control.wait_for_child_ready(
+            timeout_seconds=config.startup_timeout_seconds, expected_release=target
+        )
+    except RuntimeError as exc:
+        print(f"Release {target.release_sha[:10]} failed startup readiness: {exc}")
+        hooks.start_failed()
+        return None
+    hooks.started(target)
+    return started, target
 
 
 def _build_supervisor_repair_controller(
@@ -1631,12 +1837,48 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
             runtime_root = Path(recovered_identity.release_root).resolve()
         if deployment_error is not None:
             print(f"Phase-7 deployment recovery: {deployment_error}")
+    owner_releases = _OwnerReleaseHooks.create(root, config)
+    if owner_releases is not None and process is None:
+        target = owner_releases.startup()
+        if target is not None:
+            release_identity = target
+            runtime_root = Path(target.release_root).resolve()
+            print(
+                f"Starting owner release {target.release_sha[:10]} from {runtime_root}."
+            )
     if process is None:
-        process = _start_jarvis(
-            runtime_root,
-            control,
-            release_identity=release_identity,
-        )
+        try:
+            process = _start_jarvis(
+                runtime_root,
+                control,
+                release_identity=release_identity,
+                python=owner_releases.python_for(release_identity)
+                if owner_releases is not None
+                else "",
+            )
+        except ReleaseEnvironmentMissing as exc:
+            # Never on another interpreter: back to the Last Known Good, once.
+            print(f"Release not started: {exc}")
+            fallback = (
+                owner_releases.environment_missing()
+                if owner_releases is not None
+                else None
+            )
+            if fallback is None or fallback == release_identity:
+                return _escalation_exit_code(config)
+            release_identity = fallback
+            runtime_root = Path(fallback.release_root).resolve()
+            try:
+                process = _start_jarvis(
+                    runtime_root,
+                    control,
+                    release_identity=release_identity,
+                    python=owner_releases.python_for(release_identity),
+                )
+            except ReleaseEnvironmentMissing as again:
+                print(f"Last Known Good not started: {again}")
+                owner_releases.environment_missing()
+                return _escalation_exit_code(config)
     update_poller = (
         RemoteUpdatePoller(root, config) if config.git_updates_enabled else None
     )
@@ -1652,7 +1894,11 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
             )
         except RuntimeError as exc:
             print(f"Initial JARVIS startup readiness failed: {exc}")
+            if owner_releases is not None:
+                owner_releases.start_failed()
             return _escalation_exit_code(config)
+        if owner_releases is not None:
+            owner_releases.started(release_identity)
 
         if update_poller is not None:
             update_poller.start()
@@ -1662,6 +1908,18 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
 
         while True:
             if process.poll() is not None:
+                fallback = (
+                    owner_releases.exited() if owner_releases is not None else None
+                )
+                if fallback is not None:
+                    switched = _switch_release(
+                        owner_releases, fallback, None, control, config
+                    )
+                    if switched is None:
+                        return _escalation_exit_code(config)
+                    process, release_identity = switched
+                    runtime_root = Path(release_identity.release_root).resolve()
+                    continue
                 if repair is None:
                     print(
                         f"JARVIS exited unexpectedly with code {process.returncode}; "
@@ -1734,6 +1992,17 @@ def run_supervisor(config: DevSupervisorConfig | None = None) -> int:
                 and liveness_failure_streak == 0
             ):
                 _record_phase7_healthy_observation()
+                if owner_releases is not None:
+                    fallback = owner_releases.healthy(config.poll_seconds)
+                    if fallback is not None:
+                        switched = _switch_release(
+                            owner_releases, fallback, process, control, config
+                        )
+                        if switched is None:
+                            return _escalation_exit_code(config)
+                        process, release_identity = switched
+                        runtime_root = Path(release_identity.release_root).resolve()
+                        continue
 
             if restart_required:
                 if process.poll() is not None:
