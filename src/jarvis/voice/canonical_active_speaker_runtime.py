@@ -573,6 +573,8 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     else config.initial_request_timeout_seconds
                 )
 
+            speech_watch = UnheardSpeechWatch()
+
             def track_user_activity(event: UserStateChangedEvent) -> None:
                 if self._live_session is not session or self._standby_requested:
                     return
@@ -582,6 +584,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     event.new_state,
                 )
                 if event.new_state == "speaking":
+                    speech_watch.start(
+                        _user_turn_count(bridge.conversation),
+                        echo_possible=self._agent_state == "speaking",
+                    )
                     if bridge.conversation.status is ConversationStatus.ACTIVE:
                         bridge.conversation.begin_user_activity()
                         if personal is not None:
@@ -596,6 +602,10 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                     return
 
                 self._user_is_speaking = False
+                speech_watch.stop(
+                    lambda: _user_turn_count(bridge.conversation),
+                    still_current=lambda: self._live_session is session,
+                )
                 if bridge.conversation.status is ConversationStatus.ACTIVE:
                     bridge.conversation.end_user_activity()
                 sync_interactive_brain_gate()
@@ -1538,3 +1548,60 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 audio_turn_id,
             )
         await asyncio.gather(*tasks)
+
+
+def _user_turn_count(conversation) -> int:
+    return sum(1 for turn in conversation.turns if turn.role is ConversationRole.USER)
+
+
+class UnheardSpeechWatch:
+    """Records a failure signal when the owner spoke and no transcript came.
+
+    Owner PC test 24 Dec 2026: a command was heard (user state speaking) but
+    Gemini Live never produced its words; the request vanished and the wake
+    simply timed out, leaving no record. A segment of at least
+    ``MIN_SECONDS`` with no new USER turn ``WAIT_SECONDS`` after it ends is
+    recorded (content-light). Speech that began while JARVIS itself was
+    speaking is skipped: it may be echo or a barge-in the model absorbed.
+    A signal never changes behaviour.
+    """
+
+    MIN_SECONDS = 1.0
+    WAIT_SECONDS = 8.0
+
+    def __init__(self, *, clock=None) -> None:
+        import time as _time
+
+        self._clock = clock or _time.monotonic
+        self._started: float | None = None
+        self._turns_before = 0
+        self._echo_possible = False
+
+    def start(self, turns_before: int, *, echo_possible: bool) -> None:
+        if self._started is None:
+            self._started = self._clock()
+            self._turns_before = turns_before
+            self._echo_possible = echo_possible
+
+    def stop(self, turn_count, *, still_current) -> None:
+        started, self._started = self._started, None
+        if started is None or self._echo_possible:
+            return
+        seconds = self._clock() - started
+        if seconds < self.MIN_SECONDS:
+            return
+        before = self._turns_before
+
+        def check() -> None:
+            if not still_current() or turn_count() > before:
+                return
+            from jarvis.improvement.signals import improvement_signals
+
+            signals = improvement_signals()
+            if signals is not None:
+                signals.observe_unheard_speech(seconds)
+
+        try:
+            asyncio.get_running_loop().call_later(self.WAIT_SECONDS, check)
+        except RuntimeError:
+            return

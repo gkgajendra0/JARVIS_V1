@@ -6,6 +6,9 @@ Three kinds, each content-light (no transcript text is stored):
   or could not be planned;
 - owner corrections: the owner says the last result was wrong shortly after
   JARVIS spoke ("गलत चैट ओपन करी है", "that's wrong");
+- speech without a transcript: the owner spoke but no words arrived, so the
+  request was silently lost (owner PC test 24 Dec 2026);
+- operator goals that failed or could not be confirmed on screen;
 - the same failure again counts up on one incident (IncidentService).
 
 Owner run 23 Dec 2026: Hands failures and corrections left no record, so
@@ -117,6 +120,29 @@ class ImprovementSignals:
             component="hands",
             kind=kind,
             summary=f"Hands {kind} via {path}",
+        )
+
+    def observe_unheard_speech(self, seconds: float) -> None:
+        """The owner spoke for ``seconds`` and no transcript followed."""
+
+        self.record(
+            component="conversation",
+            kind="speech without transcript",
+            summary=(
+                f"Owner speech of about {seconds:.1f} s produced no transcript; "
+                "the request was lost"
+            ),
+        )
+
+    def observe_operator_report(self, state: str, steps: int) -> None:
+        """An operator goal that did not end done (content-light)."""
+
+        if state not in {"failed", "unconfirmed"}:
+            return
+        self.record(
+            component="operator",
+            kind=f"goal {state}",
+            summary=f"Operator goal {state} after {steps} steps",
         )
 
     def observe_turn(self, turn: Any) -> None:

@@ -176,6 +176,39 @@ class SpendLedger:
                 LOGGER.warning("Operator spend ledger could not be saved")
 
 
+_CLIENTS: dict[str, Any] = {}
+_CLIENTS_LOCK = threading.Lock()
+
+
+def _shared_client(api_key: str):
+    """One client per key, with JARVIS's shared TLS context.
+
+    A new google-genai client builds its own TLS context from the certifi
+    bundle; made on the event loop for every goal it stalled JARVIS for
+    about 1 s (owner PC log 24 Dec: ``Event loop stall ... brain.py
+    __init__ > _ensure_httpx_ssl_ctx``), delaying the microphone with it.
+    """
+
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(api_key)
+        if client is None:
+            from google import genai
+            from google.genai import types
+
+            from jarvis.voice.gemini_tls import shared_ssl_context
+
+            context = shared_ssl_context()
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    client_args={"verify": context},
+                    async_client_args={"verify": context, "ssl": context},
+                ),
+            )
+            _CLIENTS[api_key] = client
+        return client
+
+
 class GeminiOperatorBrain:
     """Paid Gemini, JSON replies, one retry on overload, spend-limited."""
 
@@ -192,9 +225,7 @@ class GeminiOperatorBrain:
         self.model = model
         self._ledger = ledger
         if client is None:
-            from google import genai
-
-            client = genai.Client(api_key=api_key)
+            client = _shared_client(api_key)
         self._client = client
 
     def ask(

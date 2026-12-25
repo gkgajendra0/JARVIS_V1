@@ -41,7 +41,11 @@ A short-lived personal activity or yesterday's trip IS useful memory: keep it
 as an activity/event, not a permanent routine or preference. Use intent new
 for these observations even when importance is transient. Do not save every
 utterance: ordinary questions, general knowledge and unrelated chatter are not
-personal disclosures. Do not invent facts, reasons, relationships or dates.
+personal disclosures. A request for JARVIS to do something now (open, search,
+play, type or send something on the computer, look something up) is a task for
+JARVIS, not the user's goal, plan or activity: do not save it. Save only a
+personal fact the user states while asking.
+Do not invent facts, reasons, relationships or dates.
 Preserve who/what in a descriptive verbatim value; optional time_expression,
 location and reason must be exact substrings of the cited evidence, otherwise null.
 Capture reasons such as 'an interview' and date phrases such as 'yesterday'.

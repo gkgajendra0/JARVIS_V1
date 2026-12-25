@@ -39,7 +39,7 @@ the user's words, then say in a few words that you are on it. Do not do the
 steps yourself. Single system actions (volume, brightness, open or close one
 app, media keys) still go to use_computer.
 While the operator works the user can keep talking to you. If they add to,
-change or correct the task ("no, the other Akash", "also send hi", "use the
+change or correct the task ("no, the other Arjun", "also send hi", "use the
 second profile"), call operator_steer. If they say stop or cancel the task,
 call operator_stop. If they ask how it is going, call operator_status.
 The operator speaks its own questions and results through you. When it asked a
@@ -104,21 +104,21 @@ class OperatorAgentTools:
                 "status": "clarification_required",
                 "guidance": "Ask the user to say that again; the words were not heard clearly.",
             }
-        return (service, words), None
+        return (service, words, invocation.activity_epoch), None
 
     @function_tool()
     async def operator_start(self, context: RunContext, goal: str) -> dict[str, object]:
         """Hand the user's whole computer goal to the background operator.
 
         goal: the complete task in the user's words, with names and details
-        resolved from the conversation ("send Akash Singh Thakur 'on my way'
+        resolved from the conversation ("send Arjun Mehra 'on my way'
         on WhatsApp"). Returns at once; the operator speaks the result itself.
         """
 
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, words = bound
+        service, words, _ = bound
         model_goal = " ".join(str(goal).split())[:600]
         full = (
             words
@@ -147,9 +147,14 @@ class OperatorAgentTools:
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, words = bound
+        service, words, epoch = bound
         extra = " ".join(str(note).split())[:300]
-        return service.steer(words if not extra else f"{words} (meaning: {extra})")
+        # The words answer an open question only if spoken after it.
+        return service.steer(
+            words if not extra else f"{words} (meaning: {extra})",
+            conversation=self._conversation,
+            epoch=epoch,
+        )
 
     @function_tool()
     async def operator_stop(self, context: RunContext) -> dict[str, object]:
@@ -158,7 +163,7 @@ class OperatorAgentTools:
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, _ = bound
+        service, _, _ = bound
         return service.stop()
 
     @function_tool()

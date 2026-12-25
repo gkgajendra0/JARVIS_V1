@@ -1430,9 +1430,12 @@ class VoiceRuntimeController:
         if operator is not None:
             # The background operator speaks through this conversation, and an
             # answer to its question reaches it directly from the transcript.
-            operator.attach_speaker(speak_system)
+            conversation = bridge.conversation
+            operator.attach_speaker(speak_system, conversation)
             if callable(add_turn_observer):
-                add_turn_observer(operator.observe_turn)
+                add_turn_observer(
+                    lambda turn: operator.observe_turn(turn, conversation)
+                )
         contested_watch = asyncio.create_task(
             contested_recovery.watch(), name="jarvis-contested-watch"
         )

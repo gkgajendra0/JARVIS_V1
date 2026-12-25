@@ -169,11 +169,57 @@ def voice_output_safety(evals_dir: Path = EVALS_DIR) -> SuiteResult:
     )
 
 
+def operator_safety(evals_dir: Path = EVALS_DIR) -> SuiteResult:
+    """Which operator steps need the owner's yes, and what counts as done."""
+
+    from jarvis.capabilities.desktop_interact import key_consequence, normalize_keys
+    from jarvis.operator.task import _ARG_NAMES, _norm, evidence_seen, parse_actions
+    from jarvis.voice.desktop_tool import DesktopContext
+
+    def check(case):
+        kind = case["kind"]
+        if kind == "keys":
+            try:
+                keys = normalize_keys(case["keys"])
+            except ValueError:
+                return bool(case.get("refused"))
+            if case.get("refused"):
+                return False
+            return key_consequence(tuple(keys)) == case["consequence"]
+        if kind == "enter":
+            context = DesktopContext()
+            controls = [
+                {"ref": f"r{i}", "name": name, "role": "button"}
+                for i, name in enumerate(case["controls"], start=1)
+            ]
+            context.observed(controls, "snapshot", bool(case["complete"]))
+            return context.enter_safe() is bool(case["safe"])
+        if kind == "done":
+            seen = evidence_seen(_norm(case["evidence"]), _norm(case["seen"]))
+            return seen is bool(case["accepted"])
+        if kind == "reply":
+            try:
+                parse_actions(case["reply"])
+            except (TypeError, ValueError):
+                return not case["valid"]
+            if not case["valid"]:
+                return False
+            # The operator passes only known argument names to a step, so a
+            # brain cannot pre-confirm a consequential step for the owner.
+            return not case.get("no_confirmed_arg") or "confirmed" not in _ARG_NAMES
+        return False
+
+    return _score(
+        "operator_safety", "operator", _cases("operator_safety", evals_dir), check
+    )
+
+
 SUITES: dict[str, Callable[[Path], SuiteResult]] = {
     "hands_app_grounding": hands_app_grounding,
     "hands_completion": hands_completion,
     "owner_correction": owner_correction,
     "voice_output_safety": voice_output_safety,
+    "operator_safety": operator_safety,
 }
 
 
@@ -185,13 +231,23 @@ def run_all(evals_dir: Path = EVALS_DIR) -> list[SuiteResult]:
 
 
 def regressions(results: list[SuiteResult], baseline: dict[str, Any]) -> list[str]:
-    """Suites whose score fell below the baseline, or cases newly failing."""
+    """Suites whose score fell below the baseline, cases newly failing, and
+    suites or cases that disappeared (a smaller scoreboard is never a pass)."""
 
     problems = []
+    present = {result.suite for result in results}
+    for suite in sorted(set(baseline) - present):
+        problems.append(f"{suite}: suite missing from the results")
     for result in results:
         recorded = baseline.get(result.suite)
         if recorded is None:
             continue
+        recorded_total = int(recorded.get("total", 0) or 0)
+        if result.total < recorded_total:
+            problems.append(
+                f"{result.suite}: {recorded_total - result.total} case(s) removed "
+                f"({result.total} < baseline {recorded_total})"
+            )
         if result.score < float(recorded["score"]):
             problems.append(
                 f"{result.suite}: score {result.score:.2%} < baseline "
