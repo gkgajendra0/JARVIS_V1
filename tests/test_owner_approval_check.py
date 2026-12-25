@@ -13,34 +13,61 @@ approval = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = approval
 _spec.loader.exec_module(approval)
 
-LABEL = approval.LABEL
+HEAD = "a" * 40
+OTHER = "b" * 40
+PROTECTED = [{"filename": "evals/baseline.json"}]
 
 
-def _event(kind, actor):
-    return {"event": kind, "label": {"name": LABEL}, "actor": {"login": actor}}
+def _comment(body, *, user="o", assoc="OWNER", edited=False):
+    return {
+        "user": {"login": user},
+        "author_association": assoc,
+        "body": body,
+        "created_at": "2026-12-25T10:00:00Z",
+        "updated_at": "2026-12-25T10:05:00Z" if edited else "2026-12-25T10:00:00Z",
+    }
 
 
 def test_unprotected_changes_need_nothing():
-    decision = approval.decide(
-        [{"filename": "src/jarvis/voice/runtime.py"}], [], owner="o"
+    files = [{"filename": "src/jarvis/voice/runtime.py"}]
+    assert approval.decide(files, [], owner="o", head=HEAD).ok
+
+
+def test_approval_names_the_exact_head_commit():
+    assert not approval.decide(PROTECTED, [], owner="o", head=HEAD).ok
+    ok = approval.decide(
+        PROTECTED, [_comment(f"/approve-protected {HEAD}")], owner="O", head=HEAD
     )
-    assert decision.ok
+    assert ok.ok
+    # Approval of an earlier commit does not carry over to a new push.
+    old = [_comment(f"/approve-protected {OTHER}")]
+    assert not approval.decide(PROTECTED, old, owner="o", head=HEAD).ok
+    # A short or partial SHA is not an approval.
+    short = [_comment(f"/approve-protected {HEAD[:12]}")]
+    assert not approval.decide(PROTECTED, short, owner="o", head=HEAD).ok
 
 
-def test_protected_change_needs_the_owners_label():
-    files = [{"filename": "evals/baseline.json"}]
-    assert not approval.decide(files, [], owner="o").ok
-    assert approval.decide(files, [_event("labeled", "o")], owner="O").ok
+def test_only_the_owners_unedited_comment_counts():
+    body = f"/approve-protected {HEAD}"
+    for comment in (
+        _comment(body, user="jarvis-builder"),
+        _comment(body, assoc="COLLABORATOR"),
+        _comment(body, edited=True),
+        _comment(f"looks good /approve-protected {HEAD}"),
+    ):
+        assert not approval.decide(PROTECTED, [comment], owner="o", head=HEAD).ok
 
 
-def test_label_from_someone_else_or_removed_does_not_count():
-    files = [{"filename": "evals/baseline.json"}]
-    assert not approval.decide(files, [_event("labeled", "jarvis-bot")], owner="o").ok
-    # The workflow removes the label on a new push: approval does not carry over.
-    removed = [_event("labeled", "o"), _event("unlabeled", "github-actions[bot]")]
-    assert not approval.decide(files, removed, owner="o").ok
-    again = [*removed, _event("labeled", "o")]
-    assert approval.decide(files, again, owner="o").ok
+def test_a_moving_head_never_passes():
+    comments = [_comment(f"/approve-protected {HEAD}")]
+    moved = approval.decide(
+        PROTECTED, comments, owner="o", head=HEAD, live_heads=(HEAD, OTHER)
+    )
+    assert not moved.ok and "moved" in moved.reason
+    same = approval.decide(
+        PROTECTED, comments, owner="o", head=HEAD, live_heads=(HEAD, HEAD)
+    )
+    assert same.ok
 
 
 def test_moving_a_protected_file_away_counts_as_changing_it():
@@ -50,27 +77,31 @@ def test_moving_a_protected_file_away_counts_as_changing_it():
             "previous_filename": "src/jarvis/improvement/protected.py",
         }
     ]
-    decision = approval.decide(files, [], owner="o")
+    decision = approval.decide(files, [], owner="o", head=HEAD)
     assert not decision.ok
     assert "src/jarvis/improvement/protected.py" in decision.touched
 
 
 def test_cli_reads_paginated_api_output(tmp_path):
     files = tmp_path / "files.json"
-    events = tmp_path / "events.json"
+    comments = tmp_path / "comments.json"
     out = tmp_path / "decision.json"
     files.write_text(json.dumps([[{"filename": ".github/workflows/x.yml"}]]))
-    events.write_text(json.dumps([[_event("labeled", "o")]]))
+    comments.write_text(json.dumps([[_comment(f"/approve-protected {HEAD}")]]))
     code = approval.main(
         [
             "--files",
             str(files),
-            "--events",
-            str(events),
+            "--comments",
+            str(comments),
             "--owner",
             "o",
             "--head",
-            "a" * 40,
+            HEAD,
+            "--live",
+            HEAD,
+            "--live",
+            HEAD,
             "--out",
             str(out),
         ]
@@ -79,12 +110,13 @@ def test_cli_reads_paginated_api_output(tmp_path):
     assert json.loads(out.read_text())["ok"] is True
 
 
-def test_the_workflow_runs_mains_code_and_never_the_pull_requests():
+def test_the_workflow_runs_mains_code_and_reports_only_on_the_live_head():
     text = (
         Path(__file__).resolve().parents[1] / ".github/workflows/owner-approval.yml"
     ).read_text()
-    assert "pull_request_target:" in text
+    assert "pull_request_target:" in text and "issue_comment:" in text
     assert "ref: ${{ github.event.repository.default_branch }}" in text
     assert "persist-credentials: false" in text
     assert "head.ref" not in text and "head.repo" not in text
+    assert 'if [ "$live" != "$HEAD_SHA" ]' in text
     assert "statuses/$HEAD_SHA" in text
