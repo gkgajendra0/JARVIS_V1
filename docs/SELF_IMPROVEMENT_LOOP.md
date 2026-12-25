@@ -50,6 +50,64 @@ can say ("hands_app_grounding: 22 of 22 now pass (was 20). Nothing got
 worse. Should I add it to main?"). Exit status 0 only when nothing got worse
 and the protected core is untouched. A proposal is never a merge.
 
+## Owner boundaries (25 Dec 2026)
+
+1. The coding agent runs on the owner's Windows PC first; the design must let
+   it move to GitHub later without major changes.
+2. Three-day observation after every production merge: regressions,
+   performance, reliability, recurring failures.
+3. The agent may investigate, research, fix on separate branches, run tests and
+   open pull requests without waiting for approval.
+4. Security fixes are prepared and tested automatically, never merged without
+   the owner.
+5. Automatic rollback only for objectively verified critical regressions, with
+   safeguards and a notification.
+6. Notify only: a fix ready for review, a critical issue, the owner's
+   intervention needed.
+
+## Stage 3: the builder (`jarvis.improvement.builder`)
+
+`python -m jarvis.improvement.builder run [--security]`, scheduled daily at
+03:30 on the PC by `tools/windows/Register-JarvisImprovementBuilder.ps1`.
+
+1. Work: the top fix brief not tried in 7 days, or `pip-audit` advisories.
+2. A git worktree on `jarvis/fix/<slug>-<date>` (or `jarvis/security/...`)
+   from `origin/main`, under the improvement folder: never the running JARVIS
+   folder, never the owner's data.
+3. The `Executor` does the change. Today `ClaudeCodeExecutor`: `claude -p` in
+   the worktree, edits plus `pytest`/`ruff`/`git diff|status|log` only, web
+   research allowed, no credentials in its environment (so it uses the
+   owner's Claude sign-in, no API spend), told the repository is public.
+4. JARVIS's own gates: something changed; no protected path; ruff on changed
+   files; the changed and brief tests pass (a change without a test is not
+   proposed; security runs the whole suite); commit; `proposal` (nothing worse).
+5. Green: push, open a DRAFT pull request (public part of the brief only:
+   symptoms, evidence and personal folder names are stripped), one "review"
+   notice. Otherwise the worktree is removed and the attempt recorded quietly.
+   At most 2 attempts a day; `builder status` lists them.
+
+Moving to GitHub later: replace the executor with one that files the brief as
+an issue for a GitHub workflow running the same agent; the workflow then runs
+`builder` steps 4-5 (`proposal`, protected check, tests) in CI. Steps 1, 2, 4
+and 5 do not change.
+
+## Stage 3: version watch and rollback
+
+- `jarvis.improvement.deployments` + `guard` (called by the supervisor): each
+  started commit is a version, watched for 3 days with the previous one as
+  rollback target. Automatic rollback only when the new version fails
+  `scoreboard --check` on the PC, fails to start 3 times, or exits
+  unexpectedly 3 times in 30 minutes; only inside the window; only to a
+  version that started at least once; once per version; never with
+  uncommitted changes; an unknown scoreboard result is not proof. The owner
+  is told every time. `JARVIS_VERSION_WATCH=off` disables it.
+- `jarvis.improvement.watch`: failures a day, new recurring problems,
+  spoken-turn latency and event-loop stalls compared with the week before;
+  `watch.md` at every start; one notice if a version ends its window worse.
+- `jarvis.improvement.notices`: only critical, intervention and review;
+  deduplicated; spoken after the first answer of a conversation, critical
+  first, at most two per conversation.
+
 ## Stage 4 pieces already in place
 
 - Dependency scout: `.github/dependabot.yml`, weekly (Saturday 06:00 IST).
