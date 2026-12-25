@@ -66,10 +66,17 @@ not by the brain's prompt. Protected from autonomous change.
   owner authorized to have been delivered after the text was entered, that
   text gone from every input box, and the text showing as a new line that
   is not editable. This does not depend on the goal's language.
-- **Unknown outcomes.** An effect with an unknown outcome blocks "done", and
-  is repeated only if JARVIS observes no change on the screen since just
-  before it ran; otherwise it probably happened and is not repeated. The
-  brain's word is not evidence. A consequential repeat warns the owner.
+- **Unknown outcomes.** An effect with an unknown outcome blocks "done". A
+  step that needed the owner's yes (sending, deleting, paying...) is never
+  repeated when its outcome is unknown: an unchanged screen does not prove a
+  message did not reach a server. The task ends "unconfirmed" and JARVIS asks
+  the owner to check. Other steps are repeated only if JARVIS observes no
+  change on the screen since just before they ran. The brain's word is not
+  evidence.
+- **Recipient.** JARVIS cannot know who a chat belongs to, so it does not
+  claim to. The confirmation question names the window JARVIS reads (and, in
+  a window with a send control, asks the owner to check it is the right chat
+  or recipient); "done" says "sent ... in <window>", never "sent to <name>".
 - **Corrections.** Each owner correction is a new revision; a step decided
   under an older revision is never attempted, also when the correction
   arrives while the owner is being asked to confirm it.
@@ -81,7 +88,9 @@ not by the brain's prompt. Protected from autonomous change.
   and is refused if that could pass the daily limit; the real cost settles
   the reservation; a call whose billing is unknown stays counted. The total
   is shared by every task of the day. A damaged record locks paid calls for
-  the rest of the day, durably; the damaged file is kept.
+  the rest of the day, durably; the damaged file is kept. If a reservation
+  cannot be saved, no call is made; if a cost cannot be saved after a call,
+  that ledger makes no further calls (fail closed).
 - **Stopping** always ends a task as "stopped".
 
 Known limit: an incoming message with exactly the sent text, arriving in the

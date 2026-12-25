@@ -249,10 +249,15 @@ async def test_enter_waits_for_the_owners_spoken_yes(spoken):
     # The question says why, so Enter is not mistaken for something else.
     assert said[-1].endswith("I want to: Type the message and send it.")
     assert [a for a in spoken.daemon.inputs if a.get("keys")] == []
+    # The question names the window JARVIS read and asks to check the recipient.
+    assert 'in the window "Fictional Chat"' in said[-1]
+    assert "right chat or recipient" in said[-1]
     assert task.answer("Yes.")
     report = await runner
     assert [a["keys"] for a in spoken.daemon.inputs if a.get("keys")] == [["ENTER"]]
     assert report.state == "done", report
+    # Reported from JARVIS's record ("Sent." from the planner is not used).
+    assert report.summary == 'I sent "see you" in "Fictional Chat".', report.summary
 
 
 @pytest.mark.asyncio

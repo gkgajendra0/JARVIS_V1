@@ -133,6 +133,7 @@ class Screen:
     # Each readable line, marked when it is the content of an editable field.
     lines: tuple[ScreenLine, ...] = ()
     app: str = ""
+    window: str = ""  # the window's title as JARVIS read it
     # The window has a send/submit control: its text box holds a message to
     # be delivered (decided from the window, not from the goal's language).
     submit_window: bool = False
@@ -547,10 +548,19 @@ class OperatorTask:
             payload=args.get("text") or args.get("keys") or "",
             revision=self._revision if revision is None else revision,
             before=screen_fingerprint(screen.lines),
+            window=screen.window,
         )
         maybe_done = False
         earlier = self._log.unresolved_unknown(effect.identity)
         if earlier is not None:
+            if earlier.consequential:
+                # Never repeated: a server may have it even if the screen
+                # did not change. The owner decides (review 25 Dec).
+                self._notes.append(
+                    f"{name}: NOT DONE - this step needed the owner's yes and its outcome "
+                    "is UNKNOWN; JARVIS never repeats it"
+                )
+                return None
             if not retry_allowed(earlier, screen.lines):
                 self._notes.append(
                     f"{name}: NOT DONE - the same step before had an UNKNOWN outcome and the "
@@ -570,7 +580,7 @@ class OperatorTask:
             effect.consequential = True
             effect.move("requested")
             result = await self._confirm(
-                args, result, maybe_done=maybe_done, revision=revision
+                args, result, maybe_done=maybe_done, revision=revision, screen=screen
             )
             if result is None:
                 if effect.state == "requested":
@@ -582,6 +592,13 @@ class OperatorTask:
             or result.get("execution_outcome") == "unknown"
         ):
             effect.move("unknown")
+            if effect.consequential:
+                place = f' in "{effect.window}"' if effect.window else ""
+                await self._finish(
+                    "unconfirmed",
+                    f"I am not sure whether that went through{place}; please check. "
+                    "If it did not, ask me again.",
+                )
         elif result.get("ok") and result.get("execution_outcome") not in {
             "not_started",
             "no_effect",
@@ -598,11 +615,20 @@ class OperatorTask:
         *,
         maybe_done: bool = False,
         revision: int | None = None,
+        screen: Screen | None = None,
     ) -> dict[str, Any] | None:
         summary = str(result.get("confirm") or args["action"])
         why = self._thought.strip().rstrip(".")
         # Say why, so "press Enter" is not heard as "send" (owner PC test 24 Dec).
-        question = f"Should I {summary}?" + (f" I want to: {why}." if why else "")
+        question = f"Should I {summary}?"
+        if screen is not None:
+            # What JARVIS itself read, not the planner's description: the owner's
+            # yes is the check that it is the right chat or recipient.
+            if screen.window:
+                question += f' It happens in the window "{screen.window}".'
+            if screen.submit_window or self._submit_seen:
+                question += " Please check it is the right chat or recipient."
+        question += f" I want to: {why}." if why else ""
         if maybe_done:
             question += (
                 " My last attempt may already have gone through, so please check first."
@@ -662,7 +688,7 @@ class OperatorTask:
         parts: list[str] = []
         seen: list[str] = []
         lines: list[ScreenLine] = []
-        app, submit = "", False
+        app, submit, window = "", False, ""
         windows = await self._steps.step({"action": "list_windows"})
         if windows.get("ok"):
             parts.append("OPEN WINDOWS:")
@@ -687,6 +713,7 @@ class OperatorTask:
             seen.append(str(observed.get("window") or ""))
             lines.append(ScreenLine(str(observed.get("window") or "")))
             app = str(observed.get("app") or "")
+            window = str(observed.get("window") or "")
             parts.append(f"CONTROLS ({len(controls)} shown):")
             for item in controls[:MAX_CONTROLS_SHOWN]:
                 parts.append(json.dumps(item, ensure_ascii=False))
@@ -715,7 +742,7 @@ class OperatorTask:
         if submit:
             self._submit_seen = True  # the task touched a window that sends
         return Screen(
-            "\n".join(parts), image, " ".join(seen), tuple(lines), app, submit
+            "\n".join(parts), image, " ".join(seen), tuple(lines), app, window, submit
         )
 
     async def _done(self, action: dict[str, Any]) -> bool:
@@ -731,6 +758,13 @@ class OperatorTask:
             submit_window=self._submit_seen or screen.submit_window,
         )
         if accepted:
+            delivered, payload = self._log.delivery()
+            if delivered is not None and (self._submit_seen or screen.submit_window):
+                # Reported from JARVIS's own record: what was sent and where it
+                # was sent, never "to <name>" (the screen cannot prove that).
+                where = f' in "{delivered.window}"' if delivered.window else ""
+                what = f'"{payload}"' if payload else "it"
+                summary = f"I sent {what}{where}."
             await self._finish("done", summary)
             return False
         self._done_misses += 1

@@ -134,7 +134,7 @@ class _Steps:
 
     async def confirmed(self, args, words):
         self.confirmed_calls.append(args)
-        return {"ok": True, "status": "succeeded"}
+        return getattr(self, "confirmed_result", {"ok": True, "status": "succeeded"})
 
     def declined(self):
         self.declined_calls += 1
@@ -152,8 +152,10 @@ def _task(steps):
     )
 
 
-def _screen(*texts):
-    return Screen("", None, "", tuple(ScreenLine(t) for t in texts), "Chat")
+def _screen(*texts, window="Chat - Arjun", submit=False):
+    return Screen(
+        "", None, "", tuple(ScreenLine(t) for t in texts), "Chat", window, submit
+    )
 
 
 UNKNOWN = {"ok": False, "status": "outcome_unknown", "execution_outcome": "unknown"}
@@ -330,3 +332,124 @@ def test_the_execution_boundaries_are_protected():
 
 def test_asyncio_marker_available():
     assert asyncio.iscoroutinefunction(OperatorTask._effect)
+
+
+# -- third review (25 Dec): the four remaining failure paths --------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_approved_step_with_an_unknown_outcome_ends_the_task_and_is_never_repeated():
+    """An unchanged screen does not prove a message did not reach a server."""
+    steps = _Steps(
+        [
+            {"ok": False, "status": "confirmation_required", "confirm": "press ENTER"},
+        ]
+    )
+    steps.confirmed_result = UNKNOWN
+    task = _task(steps)
+    said = []
+
+    async def announce(text):
+        said.append(text)
+
+    task._announce = announce
+
+    async def yes(_question):
+        return "yes"
+
+    task._ask_owner = yes
+    screen = _screen("Chat", "Message", window="Chat - Arjun", submit=True)
+    await task._effect(
+        "press_keys", {"action": "press_keys", "keys": "ENTER"}, screen, 0
+    )
+    assert task.report.state == "unconfirmed"
+    assert (
+        "not sure whether that went through" in said[-1] and "Chat - Arjun" in said[-1]
+    )
+    # Reproduced on 32329c62: with the screen unchanged the same step was offered
+    # again. Now it is never repeated, whatever the screen shows.
+    task.report.state = "running"  # (as if the brain still tried)
+    again = await task._effect(
+        "press_keys", {"action": "press_keys", "keys": "ENTER"}, screen, 0
+    )
+    assert again is None and len(steps.calls) == 1 and len(steps.confirmed_calls) == 1
+    assert "never repeats" in task._notes[-1]
+
+
+@pytest.mark.asyncio
+async def test_the_confirmation_names_the_window_jarvis_read_and_asks_to_check_the_recipient():
+    steps = _Steps(
+        [{"ok": False, "status": "confirmation_required", "confirm": "press ENTER"}]
+    )
+    task = _task(steps)
+    asked = []
+
+    async def ask(question):
+        asked.append(question)
+        return "no"
+
+    task._ask_owner = ask
+    screen = _screen("Chat", window="Fictional Chat - Meena", submit=True)
+    await task._effect(
+        "press_keys", {"action": "press_keys", "keys": "ENTER"}, screen, 0
+    )
+    assert 'in the window "Fictional Chat - Meena"' in asked[0]
+    assert "check it is the right chat or recipient" in asked[0]
+
+
+def test_a_reservation_that_cannot_be_saved_stops_the_paid_call(tmp_path, monkeypatch):
+    from jarvis.operator import brain as brain_module
+    from jarvis.operator.brain import SpendNotRecorded
+
+    ledger = SpendLedger(
+        tmp_path / "s.json", limit_inr=50, today=lambda: date(2026, 12, 25)
+    )
+    real_replace = brain_module.os.replace
+
+    def disk_full(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(brain_module.os, "replace", disk_full)
+    # Reproduced on 32329c62: a token came back although nothing was saved.
+    with pytest.raises(SpendNotRecorded):
+        ledger.reserve(0.001)
+    calls = []
+
+    class Models:
+        def generate_content(self, **_):
+            calls.append(1)
+
+    brain = brain_module.GeminiOperatorBrain.__new__(brain_module.GeminiOperatorBrain)
+    brain.model, brain._ledger = "gemini-3.8-flash", ledger
+    brain._client = SimpleNamespace(models=Models())
+    with pytest.raises(SpendLimitReached):
+        brain.ask("system", "text", None)
+    assert calls == []  # the paid call never happened
+    # A cost that could not be saved after a call: no further calls either.
+    monkeypatch.setattr(brain_module.os, "replace", real_replace)
+    token = ledger.reserve(0.001)
+    monkeypatch.setattr(brain_module.os, "replace", disk_full)
+    ledger.settle(token, 0.0005)
+    monkeypatch.setattr(brain_module.os, "replace", real_replace)
+    with pytest.raises(SpendNotRecorded):
+        ledger.reserve(0.001)
+
+
+def test_a_lock_that_cannot_be_saved_leaves_the_damaged_record_in_place(
+    tmp_path, monkeypatch
+):
+    from jarvis.operator import brain as brain_module
+
+    path = tmp_path / "operator_spend.json"
+    path.write_text("{bad")
+    today = lambda: date(2026, 12, 25)
+    monkeypatch.setattr(
+        brain_module.os,
+        "replace",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("x")),
+    )
+    with pytest.raises(SpendLimitReached):
+        SpendLedger(path, limit_inr=50, today=today).check()
+    assert path.read_text() == "{bad"  # never a missing file that reads as zero
+    with pytest.raises(SpendLimitReached):
+        SpendLedger(path, limit_inr=50, today=today).check()

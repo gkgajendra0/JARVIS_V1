@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -51,6 +52,10 @@ class BrainError(RuntimeError):
 
 class SpendLimitReached(BrainError):
     """Today's operator spending limit is used up."""
+
+
+class SpendNotRecorded(SpendLimitReached):
+    """Spending could not be recorded, so no paid call is made (fail closed)."""
 
 
 @dataclass(slots=True)
@@ -146,6 +151,8 @@ class SpendLedger:
         self._today = today
         self._lock = threading.Lock()
         self._memory: dict[str, Any] = {}
+        # A cost that could not be saved: this ledger makes no further calls.
+        self._unrecorded = False
 
     @property
     def limit_inr(self) -> float:
@@ -189,14 +196,21 @@ class SpendLedger:
         return state
 
     def _lockout(self) -> dict[str, Any]:
-        """Damaged record: keep it, and lock paid calls for today - durably."""
+        """Damaged record: keep a copy, and lock paid calls for today - durably.
+
+        The damaged file is copied aside and only REPLACED by the lock record;
+        if the lock cannot be saved, the damaged file stays and every reader
+        locks again (it never becomes a missing file that reads as zero).
+        """
 
         if self._path is not None:
             try:
-                kept = self._path.with_name(
-                    f"{self._path.name}.unreadable-{int(time.time())}"
+                shutil.copy2(
+                    self._path,
+                    self._path.with_name(
+                        f"{self._path.name}.unreadable-{int(time.time())}"
+                    ),
                 )
-                self._path.replace(kept)
             except OSError:
                 pass
         state = {**self._fresh(), "spent_inr": self._limit, "locked": True}
@@ -204,10 +218,12 @@ class SpendLedger:
         LOGGER.warning("Operator spend ledger unreadable; no paid calls until tomorrow")
         return state
 
-    def _write(self, state: dict[str, Any]) -> None:
+    def _write(self, state: dict[str, Any]) -> bool:
+        """True only if the record is safely on disk (or in memory, pathless)."""
+
         if self._path is None:
             self._memory = state
-            return
+            return True
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self._path.with_name(self._path.name + ".tmp")
@@ -218,6 +234,8 @@ class SpendLedger:
             os.replace(temporary, self._path)
         except OSError:
             LOGGER.warning("Operator spend ledger could not be saved")
+            return False
+        return True
 
     @staticmethod
     def _committed(state: dict[str, Any]) -> float:
@@ -234,6 +252,8 @@ class SpendLedger:
                 raise SpendLimitReached(
                     f"today's operator limit of Rs {self._limit:.0f} is used up"
                 )
+            if self._unrecorded:
+                raise SpendNotRecorded("an earlier cost could not be recorded")
 
     def reserve(self, usd_bound: float) -> str:
         """Reserve a call's maximum cost; refused if it could pass the limit."""
@@ -245,9 +265,13 @@ class SpendLedger:
                 raise SpendLimitReached(
                     f"today's operator limit of Rs {self._limit:.0f} is used up"
                 )
+            if self._unrecorded:
+                raise SpendNotRecorded("an earlier cost could not be recorded")
             token = uuid.uuid4().hex[:12]
             state["reserved"][token] = amount
-            self._write(state)
+            if not self._write(state):
+                # Not on disk, not reserved: no paid call (review 25 Dec).
+                raise SpendNotRecorded("today's spending could not be recorded")
             return token
 
     def settle(self, token: str, usd: float | None) -> None:
@@ -262,7 +286,8 @@ class SpendLedger:
                 spent = max(0.0, usd) * USD_TO_INR
             state["spent_inr"] += spent
             state["calls"] += 1
-            self._write(state)
+            if not self._write(state):
+                self._unrecorded = True
 
     def add(self, usd: float) -> None:
         """A cost with no reservation (kept for callers that settle directly)."""
@@ -271,7 +296,8 @@ class SpendLedger:
             state = self._read()
             state["spent_inr"] += max(0.0, usd) * USD_TO_INR
             state["calls"] += 1
-            self._write(state)
+            if not self._write(state):
+                self._unrecorded = True
 
 
 _CLIENTS: dict[str, Any] = {}

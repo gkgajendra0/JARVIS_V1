@@ -28,9 +28,17 @@ Completion (``verify_completion``):
   line that is not editable. Text in an editable box never proves delivery,
   whatever language the goal was given in.
 
-Unknown outcomes (``retry_allowed``): an effect whose outcome is unknown is
-repeated only if JARVIS itself observed no change on the screen since just
-before it; the planning model's word is not evidence.
+Unknown outcomes: a consequential effect (one the owner had to approve) whose
+outcome is unknown is never repeated by JARVIS - an unchanged screen does not
+prove that a message or order did not reach a server; the task ends
+"unconfirmed" and the owner decides. Only a non-consequential (local) effect
+is repeated, and only if JARVIS itself observed no change on the screen since
+just before it (``retry_allowed``); the planning model's word is not evidence.
+
+Recipient: the screen cannot reliably tell which chat or account a message
+went to in every application, so the owner's approval is the recipient
+check: the confirmation question names the window JARVIS read, and a
+delivery is reported as "sent in <that window>", never as "sent to <name>".
 """
 
 from __future__ import annotations
@@ -164,6 +172,7 @@ class Effect:
     consequential: bool = False
     state: str = "requested"
     before: frozenset[str] = frozenset()  # screen lines just before it ran
+    window: str = ""  # the window title JARVIS read when it ran
 
     @property
     def identity(self) -> tuple[str, str, str, str]:
