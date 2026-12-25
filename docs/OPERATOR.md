@@ -47,3 +47,32 @@ Akash 'on my way'"). Gemini Live no longer clicks step by step: it calls
 
 Spend is kept in `operator_spend.json` next to `machine.json` (date, rupees,
 call count). Limits per goal: 30 steps, 5 minutes.
+
+## Reliability rules (review 25 Dec 2026)
+
+Generic for every application; enforced by JARVIS, not by the brain's prompt.
+
+- **Done means proven.** The brain's evidence must appear as a phrase on one
+  readable line, with no negation on that line ("not sent"), and it must be
+  new since the task began. For goals that send, submit, post or reply,
+  text still waiting in an input box is not proof; the words JARVIS typed
+  itself count only if JARVIS can see the input boxes and none still holds
+  them. Otherwise the task ends "unconfirmed", never "done".
+- **Every task ends in a final state.** Stopped or cancelled tasks are
+  recorded as "stopped" (silently), so reports, signals and the release
+  watch see them.
+- **Corrections invalidate stale plans.** Each owner correction is a new
+  revision; actions the brain decided before it are dropped, and it decides
+  again from the correction.
+- **Unknown outcomes are not repeated blindly.** A step whose outcome is
+  unknown may already have happened: the identical step is refused until
+  the brain has looked and explicitly retries; a consequential retry asks
+  the owner with "my last attempt may already have gone through".
+- **Picture clicks are judged by what is really there.** The actionable
+  control under the point decides the consequence, not the model's label;
+  a more consequential control is not clicked (the model is told its real
+  name, so the step returns through the owner's yes). A spot nothing
+  identifies is clicked only as an `unverified` step the owner approves.
+- **The spending limit fails closed.** An unreadable ledger means no paid
+  calls until the next day (the damaged file is kept); the ledger is written
+  whole and swapped in, so a crash cannot damage it.

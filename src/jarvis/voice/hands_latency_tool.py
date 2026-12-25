@@ -124,6 +124,7 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         point: str = "",
         label: str = "",
         mouse: Literal["click", "right_click", "hover"] = "click",
+        unverified: bool = False,
     ) -> dict[str, object] | ToolResult:
         """Do one step inside an application window; decide the next from the result.
 
@@ -138,7 +139,9 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
         observe/find do not show what is needed), click_point (click a spot in
         the latest picture: point "y,x" in 0-1000 of the picture and label =
         what you are clicking; mouse=right_click opens its context menu,
-        mouse=hover only moves the pointer there to reveal hover buttons).
+        mouse=hover only moves the pointer there to reveal hover buttons;
+        JARVIS checks what is really at the point, and unverified=true, for a
+        spot nothing identifies, asks the user first).
         step_number: 1, 2, 3... in order within one user request.
         app: only when the user names the application, else empty.
         element: a ref such as "r12" returned by observe or find in this app.
@@ -175,6 +178,9 @@ class LatencyOptimizedHandsGoalAgentTools(HandsGoalAgentTools):
             point=str(point),
             label=str(label),
             mouse=str(mouse),
+            unverified="true"
+            if unverified is True or str(unverified).casefold() == "true"
+            else "",
         )
         if result.get("image"):
             from jarvis.voice.desktop_vision import show_picture

@@ -819,3 +819,175 @@ async def test_a_later_conversation_still_needs_speech_evidence(world):
     service.observe_turn(spoken, later)
     assert await asyncio.wait_for(asker, 2) == "yes"
     service._runner.cancel()
+
+
+# -- review 25 Dec: operator reliability ------------------------------------------
+
+
+def _screen(*lines):
+    from jarvis.operator.task import Screen
+
+    return Screen("", None, "", tuple(lines))
+
+
+def test_done_evidence_must_be_real_new_proof():
+    from jarvis.operator.task import evidence_lines
+
+    def ok(evidence, screen, goal="Send hi to Arjun", baseline=None, typed=()):
+        from jarvis.operator.task import _norm
+
+        return evidence_lines(
+            _norm(evidence), screen, goal=goal, baseline=baseline or {}, typed=typed
+        )[0]
+
+    # A failure line with the same words is not success.
+    assert not ok(
+        "your message was sent", _screen(("Your message was not sent. Retry", False))
+    )
+    assert not ok(
+        "file saved successfully",
+        _screen(("File could not be saved successfully", False)),
+    )
+    # Words scattered over the screen are not a phrase.
+    assert not ok(
+        "meeting invite sent",
+        _screen(("Meeting", False), ("Invite", False), ("Sent items", False)),
+    )
+    # Text still waiting in the message box is not sent.
+    assert not ok("on my way", _screen(("on my way", True), ("Message", False)))
+    # Only the typed words, and JARVIS cannot see the boxes: unconfirmable.
+    assert not ok("on my way", _screen(("on my way", False)), typed=("on my way",))
+    # Already on screen before the task: proves nothing new.
+    assert not ok(
+        "on my way",
+        _screen(("on my way", False), ("", True)),
+        baseline={"on my way": 1},
+        typed=("on my way",),
+    )
+    # A new sent line, the box empty: proof.
+    assert ok(
+        "on my way",
+        _screen(("on my way", False), ("", True)),
+        baseline={"on my way": 0},
+        typed=("on my way",),
+    )
+    # One OCR misread in a 4+ word phrase is tolerated, an inserted word is not.
+    assert ok(
+        "report saved to documents",
+        _screen(("Report saved to Dacuments", False)),
+        goal="save the report",
+    )
+    assert not ok(
+        "report saved to documents",
+        _screen(("Report not saved to documents", False)),
+        goal="save the report",
+    )
+    # Typing goals (not sending): the text in the editor is the result.
+    assert ok("hello", _screen(("hello", True)), goal="Type hello in Notepad")
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_task_always_ends_in_a_final_state(world, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="jarvis.operator.task")
+    brain = ScriptedBrain([{"actions": [{"action": "pause", "seconds": 3}]}] * 3)
+    task, said, _ = _task(world, brain)
+    runner = asyncio.create_task(task.run())
+    await asyncio.sleep(0.2)
+    task.stop()
+    report = await asyncio.wait_for(runner, 5)
+    assert report.state == "stopped" and report.finished()
+    assert said == []  # stopping is silent
+    assert any("Operator finished | state=stopped" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_task_is_recorded_as_stopped(world):
+    brain = ScriptedBrain([{"actions": [{"action": "pause", "seconds": 5}]}])
+    task, _, _ = _task(world, brain)
+    runner = asyncio.create_task(task.run())
+    await asyncio.sleep(0.2)
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+    assert task.report.state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_actions_decided_before_a_correction_are_never_carried_out(world):
+    holder = {}
+
+    def corrected_while_deciding(_prompt):
+        holder["task"].steer("no, open Calculator instead")
+        return {
+            "actions": [
+                {"action": "open_app", "app": "Notepad"},
+                {"action": "type", "element": "r2", "text": "hello"},
+            ]
+        }
+
+    brain = ScriptedBrain([{"actions": [{"action": "look"}]}, corrected_while_deciding])
+    task, _, _ = _task(world, brain)
+    holder["task"] = task
+    report = await task.run()
+    assert world.daemon.inputs == []  # nothing typed from the stale decision
+    assert any("OWNER CORRECTED YOU" in p for p in brain.prompts)
+    assert any("OWNER SAID: no, open Calculator instead" in p for p in brain.prompts)
+    assert report.finished()
+
+
+@pytest.mark.asyncio
+async def test_a_step_with_an_unknown_outcome_is_not_repeated_blindly(world):
+    calls = []
+    unknown = {"ok": False, "status": "outcome_unknown", "execution_outcome": "unknown"}
+    brain = ScriptedBrain(
+        [
+            {"actions": [{"action": "type", "element": "r2", "text": "hi"}]},
+            {"actions": [{"action": "type", "element": "r2", "text": "hi"}]},
+            {
+                "actions": [
+                    {
+                        "action": "type",
+                        "element": "r2",
+                        "text": "hi",
+                        "retry_after_unknown": "true",
+                    }
+                ]
+            },
+        ]
+    )
+    task, _, steps = _task(world, brain)
+
+    async def step(args):
+        if args["action"] == "type":
+            calls.append(args)
+            return unknown if len(calls) == 1 else {"ok": True, "status": "succeeded"}
+        return {"ok": False, "status": "failed"}
+
+    steps.step = step
+    await task.run()
+    # First attempt unknown; the blind repeat was refused; the explicit retry ran.
+    assert len(calls) == 2
+    assert any("UNKNOWN outcome" in p for p in brain.prompts)
+
+
+def test_spend_ledger_fails_closed_and_survives_crashes(tmp_path):
+    from datetime import date
+
+    from jarvis.operator.brain import SpendLedger, SpendLimitReached
+
+    path = tmp_path / "operator_spend.json"
+    path.write_text("{not json")
+    ledger = SpendLedger(path, limit_inr=50, today=lambda: date(2026, 12, 25))
+    with pytest.raises(SpendLimitReached):
+        ledger.check()  # unreadable never means "nothing spent"
+    assert list(tmp_path.glob("operator_spend.json.unreadable-*"))
+    tomorrow = SpendLedger(path, limit_inr=50, today=lambda: date(2026, 12, 26))
+    tomorrow.check()  # a new day starts from zero as usual
+    tomorrow.add(0.01)
+    data = json.loads(path.read_text())
+    assert data["day"] == "2026-12-26" and data["spent_inr"] > 0
+    assert not list(tmp_path.glob("*.tmp"))  # written whole, then swapped in
+    again = SpendLedger(path, limit_inr=50, today=lambda: date(2026, 12, 26))
+    assert again.spent_today_inr() == data["spent_inr"]

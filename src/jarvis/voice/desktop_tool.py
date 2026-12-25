@@ -685,6 +685,8 @@ class DesktopSession:
             mouse = str(args.get("mouse") or "click")
             if mouse != "click":
                 parameters["mouse"] = mouse
+            if str(args.get("unverified") or "").casefold() in {"true", "1", "yes"}:
+                parameters["unverified"] = True
         if action in {"type", "replace_text"}:
             parameters["newline_safe"] = self.context.newline_safe()
         if action == "press_keys" and self.context.enter_safe():

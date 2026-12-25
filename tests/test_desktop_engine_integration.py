@@ -1041,8 +1041,27 @@ async def test_look_shows_only_the_window_then_zoom_and_point_clicks_precisely(
     zooms = [args for mode, args in world.daemon.calls if mode == "gui:zoom"]
     region = zooms[-1]["actions"][0]["region"]
     assert region[2] - region[0] < 600  # a part of the window, enlarged
-    clicked = await world.step(
+    # Nothing identifies that spot (no text, no control): not clicked on the
+    # label's word alone (review 25 Dec) ...
+    refused = await world.step(
         ctx, "click_point", 4, app="Fictional Chat", point="500,500", label="First chat"
+    )
+    assert refused["ok"] is False and refused["code"] == "unverified_target", refused
+    assert world.daemon.inputs == []
+    # ... only as an unverified click (which needs the owner's yes where
+    # confirmations are enforced; see test_an_unidentified_point_needs_the_owners_yes).
+    await world.step(ctx, "look", 5, app="Fictional Chat", last_step=False)
+    await world.step(
+        ctx, "click_point", 6, app="Fictional Chat", point="500,500", label="First chat"
+    )
+    clicked = await world.step(
+        ctx,
+        "click_point",
+        7,
+        app="Fictional Chat",
+        point="500,500",
+        label="First chat",
+        unverified=True,
     )
     assert clicked["status"] == "succeeded", clicked
     assert clicked["verification"] == "delivered"
@@ -1050,7 +1069,7 @@ async def test_look_shows_only_the_window_then_zoom_and_point_clicks_precisely(
     # Center of the enlarged view is the center of the original point.
     assert abs(click["x"] - 400) < 1.5 and abs(click["y"] - 250) < 1.5
     # The check: a picture of the window after the click was shown too.
-    assert len(rt.updates) == 3
+    assert len(rt.updates) >= 3
 
 
 @pytest.mark.asyncio
@@ -1439,3 +1458,53 @@ async def test_the_send_question_says_what_will_be_sent(spoken):
     assert asked["status"] == "confirmation_required", asked
     assert '"hello there"' in asked["confirm"]
     assert "hello there" in world.tools._desktop.pending_question()
+
+
+@pytest.mark.asyncio
+async def test_a_picture_click_is_judged_by_what_is_really_there(world, tmp_path):
+    """Review 25 Dec: the model's label alone never decides the consequence.
+    A send button under the point, called "arrow icon", is not clicked."""
+    from hcu_fake_daemon import el
+
+    world.daemon.windows["w3"].elements.append(
+        el("r22", "button", "Send", bounds=[300, 150, 200, 200])
+    )
+    ctx, _ = _seeing(world, "Click the arrow in Fictional Chat.", tmp_path)
+    world.daemon.active = "w3"
+    await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    first = await world.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="500,500", label="arrow icon"
+    )
+    assert first["status"] == "point_again"
+    second = await world.step(
+        ctx, "click_point", 3, app="Fictional Chat", point="500,500", label="arrow icon"
+    )
+    assert second["ok"] is False and second["code"] == "target_mismatch", second
+    assert "Send" in second["reason"]
+    assert [i for i in world.daemon.inputs if i.get("gui")] == []
+
+
+@pytest.mark.asyncio
+async def test_an_unidentified_point_needs_the_owners_yes(spoken, tmp_path):
+    ctx, _ = _seeing(spoken, "Click the icon in Fictional Chat.", tmp_path)
+    spoken.daemon.active = "w3"
+    await spoken.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
+    await spoken.step(
+        ctx, "click_point", 2, app="Fictional Chat", point="500,500", label="icon"
+    )
+    plain = await spoken.step(
+        ctx, "click_point", 3, app="Fictional Chat", point="500,500", label="icon"
+    )
+    assert plain["ok"] is False and plain["code"] == "unverified_target", plain
+    await spoken.step(ctx, "look", 4, app="Fictional Chat", last_step=False)
+    flagged = await spoken.step(
+        ctx,
+        "click_point",
+        5,
+        app="Fictional Chat",
+        point="500,500",
+        label="icon",
+        unverified="true",
+    )
+    assert flagged["status"] == "confirmation_required", flagged
+    assert [i for i in spoken.daemon.inputs if i.get("gui")] == []

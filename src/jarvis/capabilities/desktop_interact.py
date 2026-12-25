@@ -470,6 +470,11 @@ class DesktopInteractExecutor:
                 # A context menu or hover reveals options; it does not act.
                 step["mouse"] = mouse
                 consequence = ""
+            if params.get("unverified") is True and mouse == "click":
+                # Nothing on screen identifies the target: the owner decides
+                # (review 25 Dec: a label alone never proves what is clicked).
+                step["unverified"] = True
+                consequence = consequence or "external_side_effect"
             step["point"] = list(_point(params.get("point")))
             step["look_id"] = str(params.get("look_id") or "")[:64]
             if not re.fullmatch(r"[a-f0-9]{8,64}", step["look_id"]):
@@ -1002,6 +1007,12 @@ class DesktopInteractExecutor:
                 "outside_window",
                 "that point is outside the application window",
             )
+        if step.get("mouse", "click") == "click":
+            refused = self._check_point_target(
+                prepared, started, engine, binding, step, fx, fy, snapped is not None
+            )
+            if refused is not None:
+                return refused
         request_id = (
             "jarvis-"
             + hashlib.sha256(
@@ -1047,6 +1058,73 @@ class DesktopInteractExecutor:
                 "input_emitted": acted.input_emitted,
                 "verification_passed": False,
             },
+        )
+
+    def _check_point_target(
+        self, prepared, started, engine, binding, step, fx, fy, snapped
+    ):
+        """What is really at the point decides, not the label the model gave.
+
+        The window's controls that contain the point are read live: the
+        smallest named actionable control is the target. Its consequence may not exceed the
+        one that was authorized (otherwise nothing is clicked and the model is
+        told the real name, so the step comes back through the owner's yes).
+        A point that nothing identifies - no control, no matching text - is
+        clicked only as an ``unverified`` step the owner approved.
+        """
+
+        authorized = step.get("consequence", "")
+        try:
+            elements = engine.observe(binding["window_ref"]).elements
+        except (DesktopEngineError, AttributeError):
+            elements = ()
+        containing = [
+            e
+            for e in elements
+            if e.bounds is not None
+            and e.bounds[0] <= fx <= e.bounds[0] + e.bounds[2]
+            and e.bounds[1] <= fy <= e.bounds[1] + e.bounds[3]
+            and (e.name or e.description)
+            # Only an actionable control identifies a target; a named pane or
+            # group around an unnamed icon proves nothing about the icon.
+            and e.role.casefold() in _ITEM_ROLES | _INPUT_ROLES
+        ]
+        containing.sort(key=lambda e: (e.bounds[2] * e.bounds[3], -e.depth))
+        target = containing[0] if containing else None
+        if target is not None:
+            actual = control_consequence(target.name, target.description)
+            if actual == "blocked":
+                return self._failure(
+                    prepared,
+                    started,
+                    "blocked_target",
+                    f"the control at that point ({target.name!r}) is outside desktop control",
+                )
+            rank = {
+                "": 0,
+                "persistent_write": 1,
+                "external_side_effect": 2,
+                "destructive": 3,
+            }
+            if rank.get(actual, 3) > rank.get(authorized, 0):
+                return self._failure(
+                    prepared,
+                    started,
+                    "target_mismatch",
+                    f"the control at that point is {target.name!r}, not "
+                    f"{step.get('target_name')!r}; click it with that label so the "
+                    "owner can confirm it",
+                )
+            return None
+        if snapped or step.get("unverified"):
+            return None
+        return self._failure(
+            prepared,
+            started,
+            "unverified_target",
+            "nothing on the screen identifies what is at that point; use a listed "
+            "control, or click_point with unverified=true and the owner will be "
+            "asked first",
         )
 
     def _input(self, prepared, started, engine, binding, window, step):

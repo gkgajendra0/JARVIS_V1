@@ -381,6 +381,24 @@ class FakeHcuDaemon:
             self.selection = None
         elif kind == "click" and element is not None and window.app == "CalculatorApp":
             self._calculator(window, element["name"])
+        elif (
+            kind == "keypress"
+            and action.get("keys") == ["ENTER"]
+            and self.active in self.windows
+        ):
+            # A chat sends with Enter: the message box empties and the message
+            # appears in the conversation (like a real chat app).
+            chat = self.windows[self.active]
+            for box in chat.elements:
+                if (
+                    box["role"] == "textbox"
+                    and box["name"] == "Message"
+                    and box["value"]
+                ):
+                    chat.elements.append(
+                        el(f"r{900 + len(chat.elements)}", "listitem", box["value"], "")
+                    )
+                    box["value"] = ""
 
     def _calculator(self, window, name):
         display = window.elements[0]

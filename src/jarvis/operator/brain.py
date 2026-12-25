@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -125,11 +126,30 @@ class SpendLedger:
             return
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            self._day = str(data.get("day") or "")
-            self._spent_inr = float(data.get("spent_inr") or 0.0)
-            self._calls = int(data.get("calls") or 0)
-        except (OSError, ValueError, TypeError):
-            LOGGER.warning("Operator spend ledger unreadable; starting today at zero")
+            day = str(data["day"])
+            spent = float(data["spent_inr"])
+            calls = int(data.get("calls") or 0)
+            if not day or not math.isfinite(spent) or spent < 0:
+                raise ValueError("implausible ledger")
+            self._day, self._spent_inr, self._calls = day, spent, calls
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # Fail closed (review 25 Dec): an unreadable record never means
+            # "nothing spent". Today counts as used up; the damaged file is kept
+            # for inspection; a new day starts from zero as usual.
+            self._day = self._today().isoformat()
+            self._spent_inr = self._limit
+            self._calls = 0
+            try:
+                self._path.replace(
+                    self._path.with_name(
+                        f"{self._path.name}.unreadable-{int(time.time())}"
+                    )
+                )
+            except OSError:
+                pass
+            LOGGER.warning(
+                "Operator spend ledger unreadable; no paid calls until tomorrow"
+            )
 
     def _roll(self) -> None:
         day = self._today().isoformat()
@@ -162,16 +182,21 @@ class SpendLedger:
                 return
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
-                self._path.write_text(
-                    json.dumps(
+                # Crash-safe: a complete new file replaces the old one at once,
+                # so a crash mid-write can never leave a damaged record.
+                temporary = self._path.with_name(self._path.name + ".tmp")
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    json.dump(
                         {
                             "day": self._day,
                             "spent_inr": round(self._spent_inr, 4),
                             "calls": self._calls,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+                        },
+                        handle,
+                    )
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self._path)
             except OSError:
                 LOGGER.warning("Operator spend ledger could not be saved")
 
