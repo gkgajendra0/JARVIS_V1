@@ -721,6 +721,10 @@ class Builder:
                 f"core.hooksPath={self._no_hooks}",
                 "-c",
                 "core.fsmonitor=false",
+                # Exact bytes on every OS: Git for Windows would otherwise turn
+                # line endings into CRLF and the agent's patch would not apply.
+                "-c",
+                "core.autocrlf=false",
                 *args,
             ],
             cwd=cwd,
@@ -836,6 +840,8 @@ class Builder:
         cloned = self._git(
             "clone",
             "--quiet",
+            "--config",
+            "core.autocrlf=false",
             "--no-hardlinks",
             url,
             str(host),
@@ -854,6 +860,8 @@ class Builder:
         made = self._git(
             "clone",
             "--quiet",
+            "--config",
+            "core.autocrlf=false",
             "--no-local",
             "--no-hardlinks",
             str(host),
@@ -900,7 +908,9 @@ class Builder:
         if not patch.strip():
             return RunOutcome("no_change", "")
         patch_file = run_dir / "change.patch"
-        patch_file.write_text(patch, encoding="utf-8")
+        patch_file.write_bytes(
+            patch.encode("utf-8")
+        )  # byte for byte, no newline translation
         numstat = self._git(
             "apply", "--numstat", "-z", str(patch_file), cwd=host
         ).stdout
@@ -1041,6 +1051,8 @@ class Builder:
         made = self._git(
             "clone",
             "--quiet",
+            "--config",
+            "core.autocrlf=false",
             "--no-local",
             "--no-hardlinks",
             str(host),

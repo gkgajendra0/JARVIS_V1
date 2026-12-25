@@ -700,3 +700,18 @@ def test_privacy_canary_passes(tmp_path):
     from jarvis.improvement.builder import privacy_canary
 
     assert privacy_canary(tmp_path) == []
+
+
+def test_the_patch_survives_windows_newline_translation(origin, tmp_path, monkeypatch):
+    """CI on Windows, 25 Dec: writing the patch in text mode turned its "\\n"
+    into "\\r\\n" and the qualified change no longer applied. Text writes
+    behave like Windows here; the run must still succeed."""
+
+    real = Path.write_text
+
+    def windows_text(self, data, encoding=None, errors=None, newline=None):
+        return real(self, data.replace("\n", "\r\n"), encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "write_text", windows_text)
+    outcome = _builder(origin, tmp_path, FakeSandbox()).run([TASK])
+    assert outcome.outcome == "pr", outcome
