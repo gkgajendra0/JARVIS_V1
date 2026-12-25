@@ -1,0 +1,95 @@
+name: Owner Approval
+
+# Trusted check of the protected core. pull_request_target and issue_comment
+# run this file and the checking code as they are on main, never the pull
+# request's copies. The pull request's code is never checked out or run: its
+# files and comments are read from the GitHub API.
+#
+# Approval is bound to one commit: the owner comments
+#   /approve-protected <full SHA of the reviewed head commit>
+# The result is the commit status "owner-approval / protected-core" on that
+# exact head commit; make it the required check on main.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: write
+
+concurrency:
+  group: owner-approval-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  protected-core:
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main (trusted code only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Read the live pull request, its files and comments (data only)
+        id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          before=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha)
+          gh api --paginate --slurp "repos/$REPO/pulls/$NUMBER/files?per_page=100" > "$RUNNER_TEMP/files.json"
+          gh api --paginate --slurp "repos/$REPO/issues/$NUMBER/comments?per_page=100" > "$RUNNER_TEMP/comments.json"
+          after=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha)
+          # A comment event has no head in its payload: it judges the live head.
+          head="${EVENT_HEAD:-$before}"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "after=$after" >> "$GITHUB_OUTPUT"
+
+      - name: Decide with main's rules
+        id: decide
+        env:
+          OWNER: ${{ github.repository_owner }}
+          HEAD_SHA: ${{ steps.read.outputs.head }}
+          BEFORE: ${{ steps.read.outputs.before }}
+          AFTER: ${{ steps.read.outputs.after }}
+        run: |
+          set +e
+          python tools/ci/owner_approval.py --files "$RUNNER_TEMP/files.json" \
+            --comments "$RUNNER_TEMP/comments.json" --owner "$OWNER" --head "$HEAD_SHA" \
+            --live "$BEFORE" --live "$AFTER" --out "$RUNNER_TEMP/decision.json"
+          code=$?
+          echo "state=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
+          echo "reason=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["reason"])' "$RUNNER_TEMP/decision.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Report on the reviewed commit only if it is still the head
+        if: always() && steps.read.outputs.head != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          HEAD_SHA: ${{ steps.read.outputs.head }}
+          STATE: ${{ steps.decide.outputs.state || 'error' }}
+          REASON: ${{ steps.decide.outputs.reason || 'The approval check could not run.' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          live=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha)
+          if [ "$live" != "$HEAD_SHA" ]; then
+            echo "Head moved to $live; the run for that commit reports its own status."
+            exit 1
+          fi
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state="$STATE" -f context="owner-approval / protected-core" \
+            -f description="$REASON" -f target_url="$RUN_URL" >/dev/null
+          [ "$STATE" = "success" ]
