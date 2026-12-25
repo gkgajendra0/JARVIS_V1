@@ -42,7 +42,6 @@ import argparse
 import hashlib
 import json
 import re
-import sqlite3
 import statistics
 import subprocess
 import sys
@@ -193,16 +192,14 @@ class WatchStore:
 
     @contextmanager
     def _tx(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(
-            sqlite3.connect(self.path, timeout=15.0, isolation_level=None)
-        ) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS watches (sha TEXT PRIMARY KEY, body TEXT NOT NULL)"
-            )
+        from jarvis.improvement.notices import _open_shared
+
+        with closing(_open_shared(self.path)) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS watches (sha TEXT PRIMARY KEY, body TEXT NOT NULL)"
+                )
                 yield db
             except BaseException:
                 db.execute("ROLLBACK")
