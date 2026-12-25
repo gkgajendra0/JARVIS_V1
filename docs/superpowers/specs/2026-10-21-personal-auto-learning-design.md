@@ -407,7 +407,7 @@ technology/results and deferred closures at
 `677badddbba8d7739344d849f891158e6bd6f566`; October 19 native architecture.
 
 The detailed source inventory is also saved at
-`C:\Users\gkgaj\Documents\ChatGPT\Jarvis_V1\reports\JARVIS_PRIOR_MEMORY_TECH_EXPERIMENT_AUDIT_2026-10-21.md`.
+`C:\Users\<user>\Documents\ChatGPT\Jarvis_V1\reports\JARVIS_PRIOR_MEMORY_TECH_EXPERIMENT_AUDIT_2026-10-21.md`.
 Its historical evidence stays distinct from production state.
 
 Targeted primary-source check, 21 October:

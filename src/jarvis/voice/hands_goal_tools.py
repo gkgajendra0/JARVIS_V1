@@ -1265,7 +1265,7 @@ class HandsGoalAgentTools:
     async def _in_app_handoff(
         self, *, admission, parsed, turn, **kwargs: object
     ) -> dict[str, object] | None:
-        """Requests like "open WhatsApp, then search Akash and open his chat".
+        """Requests like "open WhatsApp, then search Arjun and open his chat".
 
         The leading clauses are app actions the realtime model proposed and the
         grammar corroborates; the rest are steps INSIDE an app, which the

@@ -13,7 +13,7 @@ The live run was prevented from reaching the architecture, Windows Hello, isolat
 - Repository: `gkgajendra0/JARVIS_V1`
 - PR: #108 — `feat: introduce governed EngineeringChange lifecycle`
 - Tested implementation head: `6af843cff7bf4a0b7f6091a85a991f410f8d0ec5`
-- Acceptance source worktree: `C:\Users\gkgaj\Desktop\jarvis_phase3_acceptance`
+- Acceptance source worktree: `C:\Users\<user>\Desktop\jarvis_phase3_acceptance`
 - Dependency/runtime substrate: protected-main `.venv`, read-only
 - Phase-3 source selected through process-local `PYTHONPATH`
 - Durable backend: DBOS 2.31.1 over PostgreSQL container `jarvis-work-postgres`

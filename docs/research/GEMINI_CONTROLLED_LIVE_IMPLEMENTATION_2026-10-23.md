@@ -21,7 +21,7 @@ The earlier structured Work/Hands/memory Free/Paid candidate is retained. Its ve
 
 ## Source, architecture and billing boundaries
 
-Actual checkout: C:/Users/gkgaj/Desktop/jarvis_v1, branch feat/gemini-free-paid-fallback-20261022. Amendment base is bbaa99d4; independent reviewer candidate is 2a1a993653e10098eb5da942462458a7e686b110. Review repairs were committed as ff7ae4257f735c1c84185172ec456a085d1bbfa1; the final verified source checkpoint is b663dbbefd31724fa372ffbd0b08deb5b7bad759. This report/entrypoint commit follows without product-code changes.
+Actual checkout: C:/Users/<user>/Desktop/jarvis_v1, branch feat/gemini-free-paid-fallback-20261022. Amendment base is bbaa99d4; independent reviewer candidate is 2a1a993653e10098eb5da942462458a7e686b110. Review repairs were committed as ff7ae4257f735c1c84185172ec456a085d1bbfa1; the final verified source checkpoint is b663dbbefd31724fa372ffbd0b08deb5b7bad759. This report/entrypoint commit follows without product-code changes.
 
 Pinned dependencies remain google-genai 2.22.0 and LiveKit agents 1.8.3. Reuse the existing Global Brain/Phase4 ModelRouter, RoutingRuntime, target health, cost store, PaidBudgetGovernor, canonical conversation, personal context and Authority owners. Optional PaidExposure.contract_ref binds reviewed Live envelope provenance while leaving legacy payloads unchanged. No competing router, memory authority or budget ledger.
 
@@ -73,7 +73,7 @@ Real provider pause handling, Hindi/Hinglish ASR/intent, paid invoice accounting
 Keep the whole normal app as the acceptance surface. No isolated microphone test substitutes for it. Before copying launch commands, inspect the final PR revision/checks and preserve local changes. In a clean checkout:
 
 ```powershell
-Set-Location C:\Users\gkgaj\Desktop\jarvis_v1
+Set-Location C:\Users\<user>\Desktop\jarvis_v1
 git fetch origin
 git switch feat/gemini-free-paid-fallback-20261022
 git pull --ff-only origin feat/gemini-free-paid-fallback-20261022

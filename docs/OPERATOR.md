@@ -6,7 +6,7 @@ results in the project doc `claude/operator-bench-20261224.md`).
 ## What it is
 
 One background agent that carries out a PC goal ("open WhatsApp and message
-Akash 'on my way'"). Gemini Live no longer clicks step by step: it calls
+Arjun 'on my way'"). Gemini Live no longer clicks step by step: it calls
 `operator_start` with the goal and answers at once. The operator loops:
 
 1. **Look**: open windows; the controls of the app it works in; a picture and

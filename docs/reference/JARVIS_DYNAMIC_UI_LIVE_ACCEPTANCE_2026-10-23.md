@@ -24,10 +24,10 @@ Future integration (not claimed working by this candidate): camera video streami
 
 **Important:** Do not run two live JARVIS voice processes simultaneously (microphone, camera and WorkStore ownership). Stop any old standalone UI process bound to `8765` first. Confirm the original Gemini development branch has its own clean commit/push before changing it; these commands do not touch that branch.
 
-Open a fresh PowerShell in `C:\Users\gkgaj\Desktop\jarvis_v1_ui_preview`:
+Open a fresh PowerShell in `C:\Users\<user>\Desktop\jarvis_v1_ui_preview`:
 
 ```powershell
-cd C:\Users\gkgaj\Desktop\jarvis_v1_ui_preview
+cd C:\Users\<user>\Desktop\jarvis_v1_ui_preview
 git status --short
 git fetch origin
 git switch --detach origin/feat/dynamic-context-ui-phase1-20261023

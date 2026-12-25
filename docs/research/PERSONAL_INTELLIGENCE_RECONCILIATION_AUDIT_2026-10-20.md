@@ -31,8 +31,8 @@ delivery/usefulness/privacy and owner-machine qualification.
 The attachment supplied on October 20 ends mid-sentence in section 13.3.
 Its earlier sections were read; later claims were checked against repository
 code and GitHub rather than guessed. The actual checkout is
-`C:\Users\gkgaj\Desktop\jarvis_v1`; the new app workspace
-`C:\Users\gkgaj\Documents\ChatGPT\Jarvis_V1` was empty at inspection.
+`C:\Users\<user>\Desktop\jarvis_v1`; the new app workspace
+`C:\Users\<user>\Documents\ChatGPT\Jarvis_V1` was empty at inspection.
 The repair branch uses the existing Desktop checkout. Production data,
 credentials, camera/microphone and real provider sessions were not accessed.
 The handover's hardware table, monthly preference and current machine-setting

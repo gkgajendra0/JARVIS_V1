@@ -956,13 +956,13 @@ async def test_open_then_in_app_steps_hand_back_to_live_without_planner(world):
     # chat." went to the planner and timed out.
     result = await _goal(
         world,
-        "Open Fictional Chat. Then search for Akash and then open the chat.",
+        "Open Fictional Chat. Then search for Arjun and then open the chat.",
         _open_only("Fictional Chat"),
     )
     assert result["ok"] is True, result
     assert result["completion_mode"] == "in_app_handoff"
     assert result["request_complete"] is False
-    assert result["remaining_steps"] == ["search for akash", "open the chat"]
+    assert result["remaining_steps"] == ["search for arjun", "open the chat"]
     assert "operate_app" in result["guidance"]
     assert world.planner.calls == 0
     # Live continues inside the app it just opened, without naming it again.
@@ -1064,16 +1064,16 @@ async def test_a_labelled_target_is_clicked_at_its_exact_text(world, tmp_path):
             (OcrWord("Another", 40, 100, 70, 20), OcrWord("Contact", 115, 100, 70, 20)),
         ),
         OcrLine(
-            "Akash Singh Thakur",
+            "Arjun Kumar Mehra",
             (
-                OcrWord("Akash", 40, 300, 60, 20),
-                OcrWord("Singh", 105, 300, 55, 20),
-                OcrWord("Thakur", 165, 300, 70, 20),
+                OcrWord("Arjun", 40, 300, 60, 20),
+                OcrWord("Kumar", 105, 300, 55, 20),
+                OcrWord("Mehra", 165, 300, 70, 20),
             ),
         ),
     ]
     ctx, _ = _seeing(
-        world, "Open Akash Singh Thakur's chat in Fictional Chat.", tmp_path
+        world, "Open Arjun Kumar Mehra's chat in Fictional Chat.", tmp_path
     )
     world.daemon.active = "w3"
     looked = await world.step(ctx, "look", 1, app="Fictional Chat", last_step=False)
@@ -1085,7 +1085,7 @@ async def test_a_labelled_target_is_clicked_at_its_exact_text(world, tmp_path):
         2,
         app="Fictional Chat",
         point="130,90",
-        label="Akash Singh Thakur",
+        label="Arjun Kumar Mehra",
     )
     assert clicked["status"] == "succeeded", clicked
     assert clicked["snapped_to_text"] is True
@@ -1231,11 +1231,11 @@ async def test_invented_in_app_operations_go_back_to_live_at_once(world):
     actions = json.dumps(
         [
             {"operation": "open_app", "parameters": {"app": "Fictional Chat"}},
-            {"operation": "search_contacts", "parameters": {"name": "Akash"}},
-            {"operation": "open_chat", "parameters": {"name": "Akash"}},
+            {"operation": "search_contacts", "parameters": {"name": "Arjun"}},
+            {"operation": "open_chat", "parameters": {"name": "Arjun"}},
         ]
     )
-    result = await _goal_raw(world, "Open chat of Akash Singh Thakur.", actions=actions)
+    result = await _goal_raw(world, "Open chat of Arjun Kumar Mehra.", actions=actions)
     assert result["status"] == "use_operate_app", result
     assert world.planner.calls == 0
 

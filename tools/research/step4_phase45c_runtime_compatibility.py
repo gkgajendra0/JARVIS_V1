@@ -48,7 +48,7 @@ DOCUMENTS = (
         "camera",
         "JARVIS vision camera is the DJI Osmo Pocket 3, used as the active visual sensor.",
     ),
-    ("bike", "Gajendra owns a BMW G 310 GS motorcycle."),
+    ("bike", "Ravi owns a BMW G 310 GS motorcycle."),
     (
         "research_rule",
         "Before implementing a feature or fixing a problem, JARVIS must research current mature existing technology and prefer integrating the best suitable proven solution over custom building.",

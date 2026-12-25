@@ -18,7 +18,7 @@ from jarvis.self_repair.windows_guardian import (
 def _spec() -> GuardianTaskSpec:
     return GuardianTaskSpec(
         task_name="JARVIS Runtime Supervisor",
-        principal=r"WORKSTATION\gajendra",
+        principal=r"WORKSTATION\owner",
         python_executable=Path(r"C:\jarvis\.venv\Scripts\python.exe"),
         repo_root=Path(r"C:\jarvis"),
         branch="fix/self-repair-phase1h-foundation-hardening",

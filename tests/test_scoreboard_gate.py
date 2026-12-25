@@ -7,6 +7,8 @@ pass (self-improvement stage 1).
 
 import json
 
+import pytest
+
 from jarvis.improvement.scoreboard import (
     EVALS_DIR,
     SuiteResult,
@@ -38,9 +40,30 @@ def test_an_improvement_is_not_a_regression():
     assert regressions(after, baseline_payload(before)) == []
 
 
+def _private_terms() -> list[str]:
+    """The owner's real names and contacts live only on the owner's PC (the
+    builder's private-terms.txt), never in this public repository."""
+
+    import os
+    from pathlib import Path
+
+    candidates = [os.environ.get("JARVIS_PRIVATE_TERMS_FILE", "")]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(str(Path(local) / "JARVIS" / "builder" / "private-terms.txt"))
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            lines = Path(candidate).read_text(encoding="utf-8").splitlines()
+            return [t.strip() for t in lines if t.strip() and not t.startswith("#")]
+    return []
+
+
 def test_suites_hold_no_owner_names():
+    terms = _private_terms()
+    if not terms:
+        pytest.skip("no local private-terms list on this machine")
     text = " ".join(
         path.read_text(encoding="utf-8") for path in EVALS_DIR.glob("*.jsonl")
-    )
-    for real_contact in ("Arpit", "Purwar", "Akash", "Gajendra"):
-        assert real_contact not in text
+    ).casefold()
+    for term in terms:
+        assert term.casefold() not in text

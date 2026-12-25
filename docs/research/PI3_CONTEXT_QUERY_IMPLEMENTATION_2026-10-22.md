@@ -74,7 +74,7 @@ Both paths were slower than the earlier run; the data do not isolate the contrib
 
 ## Whole normal-app acceptance protocol — pending, not executed
 
-Use the intended candidate checkout in `C:\Users\gkgaj\Desktop\jarvis_v1`. This report does not merge main, change a saved machine profile or start the microphone. The actual selected memory profile should be agreed before adding fictional data; do not replace, reset or delete an owner database to run this protocol. Fictional facts can coexist with prior authorized facts; absence of another item is not a complete-profile claim.
+Use the intended candidate checkout in `C:\Users\<user>\Desktop\jarvis_v1`. This report does not merge main, change a saved machine profile or start the microphone. The actual selected memory profile should be agreed before adding fictional data; do not replace, reset or delete an owner database to run this protocol. Fictional facts can coexist with prior authorized facts; absence of another item is not a complete-profile claim.
 
 Launch the complete app when the owner chooses to test:
 

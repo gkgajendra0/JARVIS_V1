@@ -835,7 +835,7 @@ Discovery Intelligence becomes credible when JARVIS can:
 
 The ultimate milestone is:
 
-> **Gajendra and JARVIS identify, validate, and independently reproduce a genuinely novel
+> **The owner and JARVIS identify, validate, and independently reproduce a genuinely novel
 > result that was not present in the knowledge used to generate it.**
 
 ---
@@ -885,6 +885,6 @@ implementing the technology ideas described here.
 
 > **JARVIS should become a governed intelligence that can learn from humanity's accessible
 > accumulated knowledge across domains, preserve and connect verified understanding,
-> recognize the boundary between known and unknown, and work with Gajendra to investigate
+> recognize the boundary between known and unknown, and work with the owner to investigate
 > that boundary through disciplined reasoning, falsification, simulation, and eventually
 > real experimentation.**

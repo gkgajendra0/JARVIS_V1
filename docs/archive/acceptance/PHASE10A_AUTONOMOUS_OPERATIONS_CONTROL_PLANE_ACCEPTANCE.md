@@ -135,7 +135,7 @@ Phase 10A is **DONE** because all of the following acceptance conditions are tru
 The command is intentionally exact-commit bound:
 
 ```powershell
-$repo = "C:\Users\gkgaj\Desktop\jarvis_v1"
+$repo = "C:\Users\<user>\Desktop\jarvis_v1"
 $python = "$repo\.venv\Scripts\python.exe"
 $expectedCommit = "4d1cb077cf3b0c5d9271edf05b47a5012ca14695"
 $acceptanceRepo = Join-Path $env:TEMP "jarvis-phase10a-owner-acceptance-$($expectedCommit.Substring(0,8))"

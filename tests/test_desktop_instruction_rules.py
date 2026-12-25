@@ -2,7 +2,7 @@
 
 - "Enter press karo" was refused as "against security restrictions" with no
   tool call: a "no" to one Enter question had become a standing refusal.
-- "Arpit Purwar ki chat open kar di" was said while another chat was open.
+- "Kabir Sethi ki chat open kar di" was said while another chat was open.
 """
 
 from jarvis.voice.desktop_tool import DESKTOP_INSTRUCTIONS

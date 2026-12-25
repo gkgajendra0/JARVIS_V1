@@ -23,7 +23,7 @@ Phase-8 implementation slices:
 
 Owner-machine evidence file:
 
-`C:\Users\gkgaj\AppData\Local\Temp\jarvis_phase8_owner_acceptance_1eda461\phase8-owner-acceptance.json`
+`C:\Users\<user>\AppData\Local\Temp\jarvis_phase8_owner_acceptance_1eda461\phase8-owner-acceptance.json`
 
 Owner-machine evidence digest:
 

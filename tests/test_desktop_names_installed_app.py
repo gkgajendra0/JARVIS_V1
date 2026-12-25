@@ -49,4 +49,4 @@ def test_short_name_the_resolver_accepts_is_an_app():
 
 
 def test_a_chat_name_is_not_an_app():
-    assert not _names("Arpit Purwar ki chat")
+    assert not _names("Kabir Sethi ki chat")

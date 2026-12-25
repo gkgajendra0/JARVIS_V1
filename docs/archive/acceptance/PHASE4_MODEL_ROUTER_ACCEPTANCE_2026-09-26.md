@@ -22,7 +22,7 @@ Accepted live fallback decision:
 
 Owner-machine evidence file:
 
-`C:\Users\gkgaj\AppData\Local\JARVIS\operations\acceptance\phase4-model-routing-work_b58f84dc9f344630.json`
+`C:\Users\<user>\AppData\Local\JARVIS\operations\acceptance\phase4-model-routing-work_b58f84dc9f344630.json`
 
 ## Final disposition
 

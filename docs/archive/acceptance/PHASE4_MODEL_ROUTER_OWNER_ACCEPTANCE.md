@@ -19,7 +19,7 @@ This document defines the final live gate that was executed for Phase 4. The com
 
 From the protected-main checkout:
 
-    cd C:\Users\gkgaj\Desktop\jarvis_v1
+    cd C:\Users\<user>\Desktop\jarvis_v1
     git fetch origin refs/pull/118/head
 
     # First creation only:
@@ -33,8 +33,8 @@ Record the SHA. It must match the final green PR #118 head used for acceptance.
 
 Use the protected-main Python environment without modifying it:
 
-    $mainPython = "C:\Users\gkgaj\Desktop\jarvis_v1\.venv\Scripts\python.exe"
-    $acceptanceRoot = "C:\Users\gkgaj\Desktop\jarvis_phase4_acceptance"
+    $mainPython = "C:\Users\<user>\Desktop\jarvis_v1\.venv\Scripts\python.exe"
+    $acceptanceRoot = "C:\Users\<user>\Desktop\jarvis_phase4_acceptance"
     $previousPythonPath = $env:PYTHONPATH
     $env:PYTHONPATH = "$acceptanceRoot\src"
 
@@ -119,7 +119,7 @@ Stop the acceptance supervisor, restore the previous Python path, then resume th
         $env:PYTHONPATH = $previousPythonPath
     }
 
-    Set-Location C:\Users\gkgaj\Desktop\jarvis_v1
+    Set-Location C:\Users\<user>\Desktop\jarvis_v1
 
 Do not merge PR #118 merely because automated CI is green. Phase 4 is complete only after the live evidence is reviewed and the final acceptance disposition is recorded in the project documentation.
 
