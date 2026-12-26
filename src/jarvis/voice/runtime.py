@@ -60,7 +60,7 @@ from jarvis.voice.livekit_session import (
     create_voice_session,
 )
 from jarvis.voice.observed_audio import ObservedSessionAudioInput
-from jarvis.voice.own_voice import OUTAGE, OwnVoice, StatusSpeech
+from jarvis.voice.own_voice import OUTAGE, WAKE_REPLY, OwnVoice, StatusSpeech
 from jarvis.voice.paired_audio import PairedAudioRuntime
 from jarvis.voice.scripted_speech import ScriptedSpeech
 from jarvis.voice.standby_tools import StandbyAgentTools
@@ -465,7 +465,10 @@ class VoiceRuntimeController:
         from jarvis.voice.contested_recovery import FIXED_SENTENCES
         from jarvis.voice.turn_guard import PHRASES
 
-        voice, wanted = self._own_voice, (*PHRASES, *FIXED_SENTENCES, OUTAGE)
+        voice, wanted = (
+            self._own_voice,
+            (WAKE_REPLY, *PHRASES, *FIXED_SENTENCES, OUTAGE),
+        )
         if (
             voice is None
             or self._prepare_tries >= 3
@@ -525,6 +528,10 @@ class VoiceRuntimeController:
                 and not service.pending_question()
             )
 
+        def question_open() -> bool:
+            service = operator_service()
+            return service is not None and bool(service.pending_question())
+
         return TurnGuard(
             say=say,
             played=played,
@@ -537,6 +544,7 @@ class VoiceRuntimeController:
                 closing() or getattr(conversation, "contested", False) is True
             ),
             no_answer=restart,
+            question_open=question_open,
         )
 
     @staticmethod
@@ -1281,6 +1289,20 @@ class VoiceRuntimeController:
                 ):
                     return
                 wake_ack_started = True
+                recording = (
+                    self._own_voice.ready(WAKE_REPLY)
+                    if self._own_voice is not None
+                    else None
+                )
+                if recording is not None:
+                    # Asked for this, the model once read its notes, called a
+                    # tool by itself and lost the owner's first request (26 Dec
+                    # 2026). The stored sentence cannot, and plays at once.
+                    from jarvis.voice.own_voice import play
+
+                    await play(output, recording)
+                    LOGGER.info("JARVIS wake reply played")
+                    return
                 LOGGER.info(
                     "Wake acknowledgement grace expired with no owner speech; "
                     "requesting one brief realtime acknowledgement"

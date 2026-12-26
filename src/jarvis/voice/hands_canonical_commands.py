@@ -352,6 +352,7 @@ _BRIGHTNESS_WORDS = (
 _UNIT = r"(?:\s*(?:%|percent|per\s+cent|pratishat|प्रतिशत))?"
 _NUMBER = r"(?P<num>\d{1,4}(?:\.\d{1,2})?)"
 _SET_VERB = r"(?:set|change|make|turn|put|adjust)"
+_LEVEL_VERB = r"(?:reduce|lower|decrease|drop|increase|raise|boost)"
 _HINGLISH_DO = (
     r"(?:pe|par|pr|tak|पर|पे|तक)?\s*"
     r"(?:set\s+)?(?:kar\s+do|kardo|karo|kar|kar\s+dijiye|karna|करो|कर\s+दो|कर)"
@@ -600,6 +601,10 @@ def _match_level(text: str, operation: str) -> CanonicalCommand | None:
     patterns = (
         rf"{_SET_VERB}\s+{words}\s+(?:to\s+|at\s+|on\s+)?{_NUMBER}{_UNIT}",
         rf"{words}\s+(?:to\s+|at\s+)?{_NUMBER}{_UNIT}",
+        # A direction with an end point ("bring it down TO 50"); "by 10" is not.
+        rf"(?:bring|turn|take|put)\s+(?:down|up)\s+{words}\s+to\s+{_NUMBER}{_UNIT}",
+        rf"(?:(?:bring|turn|take|put)\s+)?{words}\s+(?:down|up)\s+to\s+{_NUMBER}{_UNIT}",
+        rf"{_LEVEL_VERB}\s+{words}\s+to\s+{_NUMBER}{_UNIT}",
         rf"{words}\s+(?:ko\s+)?{_NUMBER}{_UNIT}\s+{_HINGLISH_DO}",
     )
     for pattern in patterns:

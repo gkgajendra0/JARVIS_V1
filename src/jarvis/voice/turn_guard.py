@@ -29,7 +29,8 @@ WORKING = "Still working on it."
 LONGER = "This is taking longer than usual. I am still on it."
 NO_ANSWER = "Sorry, I have no answer for that. Please say it again."
 NOT_HEARD = "Sorry, I didn't catch that."
-PHRASES = (MOMENT, WORKING, LONGER, NO_ANSWER, NOT_HEARD)
+ANSWER_AGAIN = "Sorry, I didn't catch that. Please say it again."
+PHRASES = (MOMENT, WORKING, LONGER, NO_ANSWER, NOT_HEARD, ANSWER_AGAIN)
 
 _PROGRESS = ((6.0, MOMENT), (18.0, WORKING), (40.0, LONGER), (70.0, WORKING))
 _IDLE_SECONDS = 6.0  # nothing running and nothing said for this long
@@ -39,6 +40,11 @@ _LEAST_WAIT = 10.0
 _BACKGROUND_SECONDS = 25.0  # quiet operator work after the first answer
 _UNHEARD_SECONDS = 5.0  # speech that never became words
 _LEAST_SPEECH = 1.0
+# While JARVIS waits for an answer, even a short "yes" counts. One that never
+# became words cost the owner a minute of silence (26 Dec 2026).
+_LEAST_ANSWER = 0.25
+_UNHEARD_ANSWER_SECONDS = 3.5
+_ANSWERS_AGAIN = 2  # times in one conversation, so noise cannot repeat it
 _POLL_SECONDS = 0.1
 
 
@@ -62,6 +68,7 @@ class TurnGuard:
         background: Callable[[], bool] = lambda: False,
         paused: Callable[[], bool] = lambda: False,
         no_answer: Callable[[], None] = lambda: None,
+        question_open: Callable[[], bool] = lambda: False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._say = say
@@ -71,6 +78,9 @@ class TurnGuard:
         self._background = background
         self._paused = paused
         self._no_answer = no_answer
+        self._question_open = question_open
+        self._answer_unheard: float | None = None
+        self._answers_again = 0
         self._clock = clock
         self._request: _Request | None = None
         self._own = 0  # playback segments that were this guard's own
@@ -89,11 +99,14 @@ class TurnGuard:
     def owner_started(self) -> None:
         self._owner_speaking = True
         self._speech_started = self._clock()
-        self._unheard_since = None
+        self._unheard_since = self._answer_unheard = None
 
     def owner_stopped(self) -> None:
         now = self._clock()
-        if self._owner_speaking and now - self._speech_started >= _LEAST_SPEECH:
+        spoke = now - self._speech_started if self._owner_speaking else 0.0
+        if spoke >= _LEAST_ANSWER and self._question_open():
+            self._answer_unheard = now
+        elif spoke >= _LEAST_SPEECH:
             self._unheard_since = now
         self._owner_speaking = False
         self._speech_ended = now
@@ -102,7 +115,7 @@ class TurnGuard:
         """The owner's words arrived; a reply may already have started."""
 
         now = self._clock()
-        self._unheard_since = None
+        self._unheard_since = self._answer_unheard = None
         self._heard_any = True
         self._background_said = 0
         if not reply_expected:
@@ -165,6 +178,12 @@ class TurnGuard:
         return NO_ANSWER
 
     def _quiet(self, now: float) -> str | None:
+        unheard = self._answer_unheard
+        if unheard is not None and now - unheard >= _UNHEARD_ANSWER_SECONDS:
+            self._answer_unheard = None
+            if self._question_open() and self._answers_again < _ANSWERS_AGAIN:
+                self._answers_again += 1
+                return ANSWER_AGAIN
         unheard = self._unheard_since
         if unheard is not None and now - unheard >= _UNHEARD_SECONDS:
             self._unheard_since = None

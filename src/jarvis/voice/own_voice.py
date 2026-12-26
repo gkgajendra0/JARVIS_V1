@@ -38,6 +38,8 @@ _REMEMBERED = 8
 
 # One recording: 16-bit mono PCM at 24 kHz, and the words the model reports.
 Recording = tuple[bytes, str]
+_WARM_UP = "Hello, I am checking that my voice works."
+WAKE_REPLY = "Yes, sir?"
 OUTAGE = "Sorry, I can't reach Google right now. Please try again in a moment."
 
 
@@ -113,14 +115,24 @@ class OwnVoice:
             pcm = await asyncio.to_thread(self._load, text)
             if pcm:
                 self._fixed[text] = pcm
-        for _ in range(_ATTEMPTS):
+        for attempt in range(_ATTEMPTS):
             wanted = self.missing(texts)
             if not wanted:
                 break
-            for text, recording in zip(
-                wanted, await self._record(wanted), strict=False
-            ):
-                if recording is None or not is_reading_of(text, recording, exact=True):
+            # The first short sentence of a connection came back without its
+            # transcript every time (owner PC, 26 Dec): start with another one.
+            recordings = await self._record([_WARM_UP, *wanted])
+            for text, recording in zip(wanted, recordings[1:], strict=False):
+                usable = recording is not None and (
+                    is_reading_of(text, recording, exact=True)
+                    # Still without one: the length has to be enough.
+                    or (
+                        attempt == _ATTEMPTS - 1
+                        and not recording[1].strip()
+                        and is_reading_of(text, recording, exact=False)
+                    )
+                )
+                if not usable:
                     _not_used(text, recording)
                     continue
                 self._fixed[text] = recording[0]

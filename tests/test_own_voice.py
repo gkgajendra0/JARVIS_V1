@@ -59,7 +59,7 @@ async def test_fixed_sentences_are_recorded_once_and_kept(tmp_path):
     # Another voice needs its own recordings.
     other = Recorder()
     await OwnVoice(other, folder=tmp_path, identity="live|Kore").prepare(("Done.",))
-    assert other.asked == [["Done."]]
+    assert [asked[1:] for asked in other.asked] == [["Done."]]
 
 
 def speaker(own, *, turns=lambda: 0, played=None, model=None):
@@ -267,3 +267,39 @@ async def test_an_empty_segment_is_not_a_spoken_sentence():
         await output.capture_frame(frame())
     assert output.started_segment_sequence == 2
     assert output.audible_segment_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_fixed_sentence_without_transcript_is_used_at_last():
+    # Owner PC, 26 Dec: "I am working on it." came back without words each time.
+    recorder = Recorder((pcm(1.5), ""), (pcm(1.5), ""))
+    voice = OwnVoice(recorder)
+    assert await voice.prepare(("I am working on it.",)) == 1
+    assert len(recorder.asked) == 2  # a transcript is wanted first
+    long = Recorder((pcm(9), ""), (pcm(9), ""))
+    assert await OwnVoice(long).prepare(("I am working on it.",)) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_wake_reply_never_asks_the_conversation(monkeypatch):
+    from tests.test_voice_runtime import ack_runtime
+
+    monkeypatch.setattr("jarvis.voice.runtime._WAKE_ACK_GRACE_SECONDS", 0.01)
+    played = []
+
+    async def play(_output, recording):
+        played.append(recording)
+
+    monkeypatch.setattr(own_voice, "play", play)
+    runtime, session, _audio = ack_runtime()
+    runtime._own_voice = OwnVoice(Recorder())
+    runtime._own_voice._fixed[own_voice.WAKE_REPLY] = b"yes"
+    task = asyncio.create_task(runtime._run_one_session(pre_roll_after_monotonic=1.0))
+    await asyncio.wait_for(session.started.wait(), 1)
+    try:
+        await asyncio.sleep(0.1)
+        assert played == [b"yes"]
+        assert session.generated_replies == []
+    finally:
+        runtime.request_shutdown()
+        await asyncio.wait_for(task, 2)

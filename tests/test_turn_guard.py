@@ -9,6 +9,7 @@ import pytest
 
 from jarvis.voice import turn_guard
 from jarvis.voice.turn_guard import (
+    ANSWER_AGAIN,
     LONGER,
     MOMENT,
     NO_ANSWER,
@@ -23,6 +24,7 @@ class World:
         self.now = 100.0
         self.played = 3
         self.thinking = self.speaking = self.background = self.paused = False
+        self.question = False
         self.guard = TurnGuard(
             say=None,
             played=lambda: self.played,
@@ -30,6 +32,7 @@ class World:
             speaking=lambda: self.speaking,
             background=lambda: self.background,
             paused=lambda: self.paused,
+            question_open=lambda: self.question,
             clock=lambda: self.now,
         )
 
@@ -148,6 +151,29 @@ def test_speech_that_never_became_words_is_mentioned_once():
     noise = World()
     noise.speak(seconds=0.3, text=None)
     assert noise.wait(30) == []
+
+
+def test_a_short_answer_that_never_became_words_is_asked_for_again():
+    # Owner PC, 26 Dec: "Should I close ...?" - "Yes" (0.5 s, no transcript),
+    # then 50 seconds of silence.
+    world = World()
+    world.speak()
+    world.played += 1
+    world.wait(1)
+    world.question = True
+    world.speak(seconds=0.5, text=None)
+    events = world.wait(20)
+    assert said(events) == [ANSWER_AGAIN]
+    assert events[0][0] <= 3
+    world.speak(seconds=0.5, text="yes")
+    world.question = False
+    world.played += 1
+    assert world.wait(20) == []
+    world.question = True
+    for _ in range(5):
+        world.speak(seconds=0.5, text=None)
+        world.wait(10)
+    assert world.guard._answers_again == 2  # noise cannot repeat it for ever
 
 
 def test_quiet_background_work_is_mentioned():

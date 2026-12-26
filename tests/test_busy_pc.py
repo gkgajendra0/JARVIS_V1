@@ -128,3 +128,27 @@ def test_it_is_part_of_the_startup_prewarm(name):
 
     tasks = dict(default_tasks(None))
     assert tasks[name]() == "not_selected"
+
+
+@pytest.mark.parametrize(
+    ("words", "level"),
+    [
+        ("Jarvis, bring down volume to 50%.", 50),
+        ("turn the volume down to 30", 30),
+        ("volume up to 80 percent", 80),
+        ("reduce the volume to 20", 20),
+        ("decrease the volume by 10", None),
+        ("volume down", None),
+        ("increase volume 10", None),
+    ],
+)
+def test_a_direction_with_an_end_point_needs_no_planner(words, level):
+    # Owner PC, 26 Dec: "bring down volume to 50%" took 12 s and failed.
+    from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+    command = parse_canonical_command(words)
+    if level is None:
+        assert command is None or command.kind != "action"
+    else:
+        assert command.operation == "set_master_volume"
+        assert command.parameters == {"percent": level}
