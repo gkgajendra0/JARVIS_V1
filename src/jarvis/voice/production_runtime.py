@@ -1131,6 +1131,9 @@ def main(argv: list[str] | None = None) -> int:
     from jarvis.voice.daily_defaults import apply_daily_defaults
 
     apply_daily_defaults()
+    from jarvis.performance.cpu_threads import apply_cpu_thread_defaults
+
+    apply_cpu_thread_defaults()  # before the vision stack first imports PyTorch
     if args.daily_driver_direct_audio and (
         args.personal_context != "off"
         or args.personal_learning != "off"

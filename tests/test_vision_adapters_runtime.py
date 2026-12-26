@@ -3,9 +3,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from jarvis.vision.camera import CapturedFrame
-from jarvis.vision.detector import RFDetrNanoDetector
+from jarvis.vision.detector import (
+    RFDetrNanoDetector,
+    build_device_image_preparer,
+)
 from jarvis.vision.follow import FollowController
 from jarvis.vision.models import BoundingBox, Detection, FollowCommand, Track
 from jarvis.vision.ptz import DuvcPtzController, PtzAxisRange
@@ -95,6 +99,49 @@ def test_rf_detr_adapter_uses_duplicate_suppressor_for_person_candidates():
     assert len(detections) == 1
     assert detections[0].confidence == 0.95
     assert detections[0].bounds == BoundingBox(0.1, 0.1, 0.9, 0.95)
+
+
+def test_device_image_preparer_matches_rfdetr_cpu_conversion():
+    torch = pytest.importorskip("torch")
+    # Every 8-bit value in every channel, in a non-contiguous (BGR-flipped) layout.
+    ramp = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    image = np.stack([ramp, ramp.T, ramp[::-1]], axis=-1)
+    prepared = build_device_image_preparer("cpu")(image)
+
+    # torchvision's to_tensor, which rfdetr applies to NumPy input.
+    expected = torch.from_numpy(image.transpose(2, 0, 1).copy()).float().div(255)
+    assert torch.equal(prepared, expected)
+    assert float(prepared.min()) == 0.0
+    assert float(prepared.max()) == 1.0
+
+
+def test_rfdetr_adapter_passes_prepared_image_to_model():
+    seen = []
+    prepared = object()
+
+    class Model:
+        def __init__(self, **kwargs):
+            pass
+
+        def predict(self, image, threshold, include_source_image=True):
+            seen.append(image)
+            return SimpleNamespace(
+                class_id=np.array([1]),
+                confidence=np.array([0.9]),
+                xyxy=np.array([[20, 10, 100, 90]], dtype=float),
+            )
+
+    detector = RFDetrNanoDetector(
+        model_factory=Model,
+        duplicate_suppressor=identity_suppressor,
+        image_preparer=lambda rgb: prepared,
+    )
+    frame = CapturedFrame(1, 1.0, np.zeros((100, 200, 3), dtype=np.uint8))
+    detections = detector.detect(frame)
+
+    assert seen == [prepared]
+    # Boxes still map to the original frame size.
+    assert detections[0].bounds.right == pytest.approx(0.5)
 
 
 class FakeExternalDetections:
