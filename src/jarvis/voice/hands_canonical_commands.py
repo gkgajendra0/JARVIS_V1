@@ -7,8 +7,8 @@ planner round trip.
 
 Design limits (deliberately conservative):
 
-* Normalisation is bounded. Only a fixed set of observed wake-name transcriptions
-  ("Jervis", "Jalves", "Jalvesh", "jueves", "jardín", ...) and fixed conversational
+* Normalisation is bounded. Only observed wake-name transcriptions ("Jervis",
+  "jueves", "jardín", ...), words that sound like the name and fixed conversational
   fillers ("okay", "achha", "theek hai", "please", ...) are removed, and only at the
   start (or the end) of the utterance. Nothing is ever replaced globally, and a
   command is recognised only if the whole remaining text matches one grammar rule.
@@ -63,6 +63,16 @@ WAKE_VOCATIVES = frozenset(
         "जार्वीस",
     }
 )
+
+# New spellings keep coming ("javers close FIFA", "jorvesh", "javes", "jeeves",
+# "javed"; owner PC, 26 Dec 2026), so the sound of the name counts too. "Javed"
+# is also a person: never alone, only beside other words.
+_WAKE_SOUND = re.compile(r"j[aeiou]{1,2}[rl]?[vwb][aeiou]{1,2}r?(?:s|ss|sh|d)")
+
+
+def sounds_like_wake_name(token: str) -> bool:
+    return token in WAKE_VOCATIVES or _WAKE_SOUND.fullmatch(token) is not None
+
 
 _LEADING_FILLERS = frozenset(
     {
@@ -492,7 +502,11 @@ def _strip_prefix(tokens: list[str]) -> list[str]:
             index += 2
             stripped += 1
             continue
-        if token in WAKE_VOCATIVES or token in _LEADING_FILLERS:
+        if (
+            token in WAKE_VOCATIVES
+            or token in _LEADING_FILLERS
+            or (index + 1 < len(tokens) and sounds_like_wake_name(token))
+        ):
             index += 1
             stripped += 1
             continue
@@ -506,7 +520,10 @@ def _strip_suffix(tokens: list[str]) -> list[str]:
         while result and result[-1] == ",":
             result.pop()
         if result and (
-            result[-1] in _TRAILING_PARTICLES or result[-1] in WAKE_VOCATIVES
+            result[-1] in _TRAILING_PARTICLES
+            or result[-1] in WAKE_VOCATIVES
+            # "open Javed" names something: the name needs a command before it.
+            or (len(result) > 2 and sounds_like_wake_name(result[-1]))
         ):
             result.pop()
             continue

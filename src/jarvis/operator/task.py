@@ -229,7 +229,9 @@ class OperatorTask:
         answer_wait_seconds: float = ANSWER_WAIT_SECONDS,
         handoff: Handoff | None = None,
         window_wait_seconds: float = 75.0,
+        expect: Callable[[list[str]], None] | None = None,
     ) -> None:
+        self._expect = expect or (lambda _sentences: None)
         self.goal = goal
         self.report = OperatorReport(goal=goal)
         self._brain = brain
@@ -468,6 +470,7 @@ class OperatorTask:
         if name == "close_app" and not await self._asked_to_close(app_id):
             # Closing can lose work: an app the owner did not clearly name is
             # closed only on their own yes.
+            self._expect([f"{display} is closed."])
             words = await self._ask_owner(f"Should I close {display}?")
             if self._stopped:
                 return False
@@ -602,6 +605,17 @@ class OperatorTask:
             return False
         if name == "open_app":
             result = await self._steps.open_app(str(action.get("app") or ""))
+            opened = result.get("opening") or result.get("started")
+            shown = opened[1] if opened else result.get("ok") and result.get("app")
+            if shown:
+                # Its window takes a while: time to record what comes next.
+                self._expect(
+                    [
+                        f"{shown} is open.",
+                        f"Should I close {shown}?",
+                        f"{shown} is closed.",
+                    ]
+                )
             if result.get("opening"):
                 app_id, display = result["opening"]
                 LOGGER.info("Operator waits for the opened app's window")

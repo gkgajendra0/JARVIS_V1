@@ -673,3 +673,82 @@ async def test_a_named_close_is_not_asked_about_after_a_rewording(store):
     assert runtime.ran == [("close_app", "Rocket League")]
     assert not any("Should I" in text for text in said)
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_what_comes_after_opening_is_recorded_meanwhile(store, monkeypatch):
+    # Owner PC, 26 Dec: "... is closed" was spoken 14 s after it had closed.
+    from jarvis.operator.service import OperatorService
+
+    async def open_app(self, name):
+        return {"ok": True, "status": "succeeded", "app": name, "app_id": GAME.app_id}
+
+    monkeypatch.setattr(GovernedSteps, "open_app", open_app)
+    expected = []
+    service = OperatorService(
+        runtime=Runtime(),
+        brain_factory=lambda: Brain(
+            {"action": "open_app", "app": "Rocket League"}, {"action": "done"}
+        ),
+        steps_factory=lambda rt, goal: GovernedSteps(
+            rt,
+            goal,
+            resolver_factory=lambda: AppEntityResolver(Catalog()),
+            desktop_factory=Desktop,
+        ),
+    )
+    service.expect_sentences(expected.append)
+    service.start("open Rocket League")
+    await asyncio.sleep(0.3)
+    assert expected == [
+        [
+            "Rocket League is open.",
+            "Should I close Rocket League?",
+            "Rocket League is closed.",
+        ]
+    ]
+    await service.aclose()
+
+
+@pytest.mark.parametrize(
+    "name", ["javers", "Jorvesh", "javes", "Jeeves", "Javed", "Jarvis", "llaves"]
+)
+def test_a_misheard_name_does_not_hide_the_command(name):
+    from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+    for text in (
+        f"{name} close FIFA",
+        f"Okay {name}, close FIFA.",
+        f"close FIFA {name}",
+    ):
+        command = parse_canonical_command(text)
+        assert command is not None, text
+        assert (command.operation, command.parameters) == ("close_app", {"app": "fifa"})
+
+
+def test_other_words_are_not_the_name():
+    from jarvis.voice.hands_canonical_commands import (
+        incomplete_request_question,
+        parse_canonical_command,
+        sounds_like_wake_name,
+    )
+
+    for word in ("java", "job", "jobs", "javascript", "jab", "jawab", "jabra"):
+        assert not sounds_like_wake_name(word)
+    # A person's name stays: it can be the answer to "Who?" or something to open.
+    assert incomplete_request_question("Javed") is None
+    assert parse_canonical_command("open Javed").parameters == {"app": "javed"}
+    # "Don't" is never lost behind the name.
+    refused = parse_canonical_command("javers don't close FIFA")
+    assert refused is None or refused.operation != "close_app"
+
+
+@pytest.mark.asyncio
+async def test_a_misheard_name_does_not_cause_a_question(store):
+    store.learn(
+        "car football", app_id=GAME.app_id, display_name="Rocket League", confirmed=True
+    )
+    runtime = Runtime()
+    _, said = await run(runtime, Brain(CLOSE_GAME), "javers close car football")
+    assert runtime.ran == [("close_app", "Rocket League")]
+    assert not any("Should I" in text for text in said)

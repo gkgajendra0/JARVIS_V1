@@ -1648,6 +1648,8 @@ class VoiceRuntimeController:
             # answer to its question reaches it directly from the transcript.
             operator_speaker = partial(speak_system, patient=True)
             operator.attach_speaker(operator_speaker)
+            if self._own_voice is not None:
+                operator.expect_sentences(self._own_voice.expect)
             if callable(add_turn_observer):
                 add_turn_observer(operator.observe_turn)
         if self._own_voice is not None and callable(add_turn_observer):

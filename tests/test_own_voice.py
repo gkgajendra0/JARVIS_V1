@@ -39,6 +39,38 @@ def test_joined_words_are_the_same_sentence():
     assert not is_reading_of(text, (pcm(4), "I cannot do that for you"), exact=False)
 
 
+def test_a_transcript_that_stops_early_is_not_a_wrong_reading():
+    text = "EA SPORTS FC™ 26 is closed."
+    assert is_reading_of(text, (pcm(3.2), " EA SPORTS F C ™"), exact=False)
+    assert not is_reading_of(text, (pcm(3.2), " EA SPORTS F C ™"), exact=True)
+    assert not is_reading_of(text, (pcm(1.2), " EA SPORTS F C ™"), exact=False)
+
+
+@pytest.mark.asyncio
+async def test_expected_sentences_are_ready_when_needed_and_kept(tmp_path):
+    first = Recorder()
+    voice = OwnVoice(first, folder=tmp_path, identity="live|Charon")
+    voice.expect(["VODKA is open.", "VODKA is closed."])
+    # Needed while it is being recorded: not recorded twice.
+    assert await voice.sentence("VODKA is open.") == pcm(1)
+    await asyncio.gather(*voice._expected)
+    assert voice.ready("VODKA is closed.") == pcm(1)
+    assert first.asked == [["VODKA is open."], ["VODKA is closed."]]
+    # After a restart nothing is recorded again.
+    again = Recorder()
+    voice = OwnVoice(again, folder=tmp_path, identity="live|Charon")
+    assert await voice.sentence("VODKA is closed.") == pcm(1)
+    assert again.asked == []
+
+
+@pytest.mark.asyncio
+async def test_an_uncertain_reading_is_not_kept_for_later_days(tmp_path):
+    text = "EA SPORTS FC 26 is closed."
+    voice = OwnVoice(Recorder((pcm(3), "EA SPORTS FC")), folder=tmp_path)
+    assert await voice.sentence(text) == pcm(3)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_only_the_sentence_itself_is_accepted():
     ok = "Okay, I left VODKA open."
     assert is_reading_of(ok, (pcm(1.8), "Okay, I left Vodka open."), exact=True)

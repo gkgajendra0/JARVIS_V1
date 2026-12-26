@@ -167,8 +167,12 @@ _ONLY_STOP = frozenset(
 def names_something_to_stop(words: str) -> bool:
     """Whether the owner named a thing to stop, not just "stop it"."""
 
+    from jarvis.voice.hands_canonical_commands import sounds_like_wake_name
+
     said = re.findall(r"[^\W\d_][\w\u0900-\u097f]*", words.casefold().replace("'", ""))
-    return any(word not in _ONLY_STOP for word in said)
+    return any(
+        word not in _ONLY_STOP and not sounds_like_wake_name(word) for word in said
+    )
 
 
 class OperatorAgentTools:

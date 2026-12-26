@@ -50,6 +50,7 @@ class OperatorService:
         self._runner: asyncio.Task | None = None
         self._speaker: Speaker | None = None
         self._unspoken: list[str] = []
+        self._expect: Callable[[list[str]], None] | None = None
         self.last: OperatorReport | None = None
 
     # -- speaking ----------------------------------------------------------------
@@ -60,6 +61,11 @@ class OperatorService:
             pending, self._unspoken = self._unspoken[-2:], []
             for text in pending:
                 asyncio.get_running_loop().create_task(self._say(text))
+
+    def expect_sentences(self, expect: Callable[[list[str]], None]) -> None:
+        """Where to announce sentences that will probably be spoken soon."""
+
+        self._expect = expect
 
     def detach_speaker(self, speaker: Speaker) -> None:
         if self._speaker is speaker:
@@ -128,7 +134,14 @@ class OperatorService:
             LOGGER.warning("Operator brain unavailable: %s", exc)
             return {"ok": False, "status": "unavailable", "reason": str(exc)[:200]}
         steps = self._steps_factory(self._runtime, goal)
-        task = OperatorTask(goal, brain, steps, announce=self._say, handoff=handoff)
+        task = OperatorTask(
+            goal,
+            brain,
+            steps,
+            announce=self._say,
+            handoff=handoff,
+            expect=self._expect,
+        )
         self._task = task
         self._runner = asyncio.get_running_loop().create_task(
             self._run(task), name="jarvis-operator"
