@@ -24,7 +24,11 @@ from livekit.agents.llm import ChatMessage
 from livekit.agents.voice.io import PlaybackFinishedEvent
 
 from jarvis.config import JarvisConfig
-from jarvis.conversation import ConversationSession, ConversationStatus
+from jarvis.conversation import (
+    ConversationRole,
+    ConversationSession,
+    ConversationStatus,
+)
 from jarvis.dev_control import DevControlClient, parse_explicit_update_decision
 from jarvis.identity.active_speaker import (
     ActiveSpeakerVisualBuffer,
@@ -1258,6 +1262,7 @@ class VoiceRuntimeController:
             return True
 
         speech_confirm_task: asyncio.Task[None] | None = None
+        system_speaker = None
 
         async def confirm_owner_speech() -> None:
             # A VAD "speaking" blip of a few ms (12 Dec: 9 ms right after the wake
@@ -1272,6 +1277,8 @@ class VoiceRuntimeController:
             if exit_in_progress:
                 return
             if event.new_state == "speaking":
+                if system_speaker is not None:
+                    system_speaker.owner_spoke()
                 if owner_activity.is_set() or wake_ack_started:
                     # Once the acknowledgement was requested, owner speech wins
                     # at once (it must never talk over the owner).
@@ -1390,21 +1397,37 @@ class VoiceRuntimeController:
         # restarts the session so the owner can say it again.
         from jarvis.voice.contested_recovery import ContestedRecovery
         from jarvis.voice.desktop_tool import desktop_session_for
+        from jarvis.voice.hands_goal_tools import plain_command_for
+        from jarvis.voice.system_speech import SystemSpeaker
 
-        async def speak_system(text: str) -> None:
-            try:
-                with _system_reply(bridge):
-                    handle = session.generate_reply(
-                        instructions=(
-                            "Say exactly this, briefly, in the language the user "
-                            f"is speaking, and nothing else: {text}"
-                        ),
-                        allow_interruptions=True,
-                        input_modality="text",
-                    )
-                await asyncio.wait_for(handle.wait_for_playout(), timeout=10.0)
-            except Exception:  # noqa: BLE001 - a missing sentence never blocks recovery
-                LOGGER.warning("Contested-session notice could not be spoken")
+        def request_sentence(text: str):
+            with _system_reply(bridge):
+                return session.generate_reply(
+                    instructions=(
+                        "Say exactly this, briefly, in the language the user "
+                        f"is speaking, and nothing else: {text}"
+                    ),
+                    allow_interruptions=True,
+                    input_modality="text",
+                )
+
+        async def say_locally(text: str) -> None:
+            await self._local_status_speech.speak(output, text)
+
+        speak_system = SystemSpeaker(
+            request=request_sentence,
+            played=played_segments,
+            busy=lambda: (
+                getattr(bridge.conversation, "user_speaking", False) is True
+                or getattr(session, "agent_state", "") in {"thinking", "speaking"}
+            ),
+            user_turns=lambda: sum(
+                turn.role is ConversationRole.USER
+                for turn in getattr(bridge.conversation, "turns", ())
+            ),
+            local=say_locally if self._local_status_speech is not None else None,
+        )
+        system_speaker = speak_system
 
         def restart_session() -> None:
             if self._active_end is active_end and not active_end.is_set():
@@ -1420,6 +1443,8 @@ class VoiceRuntimeController:
             speak=speak_system,
             restart=restart_session,
             answerer=desktop_session_for,
+            command=plain_command_for,
+            settled=speak_system.settled,
         )
         add_turn_observer = getattr(bridge, "add_accepted_turn_observer", None)
         if callable(add_turn_observer):

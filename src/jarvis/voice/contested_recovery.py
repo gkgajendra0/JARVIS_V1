@@ -9,6 +9,10 @@ That rule stays. What changes is what the owner experiences:
   silently, is asked aloud by JARVIS itself;
 * the owner's answer to that confirmation ("yes", "send it", "bhej do", "no")
   is carried out by JARVIS directly, through Authority, without the model;
+* a plain command in the owner's own words ("close Notepad") is carried out by
+  JARVIS directly, through Authority, without the model;
+* if the request that met the contest got no further words, the session just
+  restarts, so the next words are heard normally;
 * anything else gets one short spoken apology, and the session restarts
   (a provider-session boundary) so the owner can simply say it again,
   without the wake word.
@@ -25,6 +29,7 @@ from typing import Any
 LOGGER = logging.getLogger(__name__)
 
 _QUESTION_SETTLE_SECONDS = 1.5
+_RESTART_SETTLE_SECONDS = 2.5
 _POLL_SECONDS = 0.25
 
 
@@ -36,12 +41,16 @@ class ContestedRecovery:
         speak: Callable[[str], Awaitable[None]],
         restart: Callable[[], None],
         answerer: Callable[[str], Any],
+        command: Callable[[str], Any] | None = None,
+        settled: Callable[[], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._conversation = conversation
         self._speak = speak
         self._restart = restart
         self._answerer = answerer
+        self._command = command
+        self._settled = settled
         self._clock = clock
         self._handled = False
         self._asked: str | None = None
@@ -71,6 +80,18 @@ class ContestedRecovery:
                 session = self._answerer(self._conversation.session_id)
                 question = session.pending_question() if session is not None else None
                 ended = self._conversation.user_activity_ended_at
+                if question is None and self._settled is not None:
+                    if (
+                        self._conversation.user_speaking
+                        or ended is None
+                        or self._clock() - ended < _RESTART_SETTLE_SECONDS
+                    ):
+                        continue
+                    self._handled = True
+                    LOGGER.info("Contested conversation with no new words")
+                    await self._settled()
+                    self._restart()
+                    return
                 if (
                     question is None
                     or question == self._asked
@@ -107,6 +128,16 @@ class ContestedRecovery:
             )
             if outcome is not None:
                 reply = _spoken_outcome(outcome)
+            else:
+                run = (
+                    self._command(self._conversation.session_id)
+                    if self._command is not None
+                    else None
+                )
+                done = await run(turn) if run is not None else None
+                if done is not None:
+                    LOGGER.info("Plain command carried out while contested")
+                    reply = done
             LOGGER.info(
                 "Contested conversation recovered | answered_pending=%s",
                 outcome is not None,

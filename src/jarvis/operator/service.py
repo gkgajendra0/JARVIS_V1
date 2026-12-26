@@ -74,7 +74,12 @@ class OperatorService:
             LOGGER.info("Operator message kept until the next conversation")
             return
         try:
-            await speaker(text)
+            spoken = await speaker(text)
+            if spoken is False and self.pending_question() == text:
+                # A question nobody heard cannot be answered: ask it once more.
+                await asyncio.sleep(1.0)
+                if self.pending_question() == text:
+                    await speaker(text)
         except Exception:
             LOGGER.warning("Operator message could not be spoken", exc_info=True)
 

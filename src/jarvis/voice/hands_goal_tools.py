@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 
@@ -30,6 +31,7 @@ from jarvis.conversation import (
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
 from jarvis.operator.handoff import UNGROUNDED
+from jarvis.operator.lessons import name_in
 from jarvis.performance import stages as perf_timing
 from jarvis.voice.execution_context import (
     ExecutedAction,
@@ -470,6 +472,18 @@ def _names_this_action(proposal, clause: str) -> bool:
     return bool(set(words) & verbs) and all(w in words for w in wanted)
 
 
+_LIVE_TOOLS: weakref.WeakValueDictionary[str, HandsGoalAgentTools] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def plain_command_for(session_id: str):
+    """Runs a plain spoken command for this conversation without the model."""
+
+    tools = _LIVE_TOOLS.get(str(session_id or ""))
+    return tools.run_plain_command if tools is not None else None
+
+
 class HandsGoalAgentTools:
     """Hand one canonical USER goal at a time to the governed Hands orchestrator."""
 
@@ -506,6 +520,7 @@ class HandsGoalAgentTools:
         self._unavailable_activity_epoch: int | None = None
         self._execution_lock = asyncio.Lock()
         self._desktop = self._build_desktop_session()
+        _LIVE_TOOLS[conversation.session_id] = self
 
     def _build_desktop_session(self):
         """Typed desktop steps for Live, only when a desktop engine executes them."""
@@ -524,6 +539,36 @@ class HandsGoalAgentTools:
             app_resolver_factory=lambda: AppEntityResolver(WindowsAppsFolderCatalog()),
             transcript_wait_seconds=self._transcript_wait_seconds,
         )
+
+    async def run_plain_command(self, turn: ConversationTurn) -> str | None:
+        """Carry out the owner's newest words if they are one plain command.
+
+        Read from the canonical transcript by fixed rules, never from a model
+        response; grounding, Authority, permit and verification still apply.
+        Returns what to tell the owner, or None if it was not such a command.
+        """
+
+        command = parse_canonical_command(str(getattr(turn, "text", "") or ""))
+        users = [t for t in self._conversation.turns if t.role is ConversationRole.USER]
+        if (
+            command is None
+            or command.kind != "action"
+            or not users
+            or users[-1].turn_id != getattr(turn, "turn_id", None)
+        ):
+            return None
+        result = await self.execute_goal()
+        if result.get("ok") is True:
+            return "Done."
+        if result.get("status") == "handed_to_operator":
+            return "Let me try another way."
+        if result.get("status") in {"already_handled", "already_in_progress"}:
+            return None
+        question = result.get("clarification_question")
+        if question:
+            return str(question)
+        reason = str(result.get("reason") or "it did not work").rstrip(".")
+        return f"I couldn't do that: {reason}."
 
     @property
     def tools(self) -> list:
@@ -1652,6 +1697,10 @@ class HandsGoalAgentTools:
                 app = _decode_fast_parameters(parameters_json).get("app")
             except (TypeError, ValueError):
                 app = None
+            if not name_in(str(app or ""), said):
+                # The model's guess, not the owner's words: "kar rahe ho kya?"
+                # must never become "close an app" (owner PC, 26 Dec 2026).
+                return result
         else:
             return result
         handoff = handoff_for(
