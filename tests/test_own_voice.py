@@ -30,6 +30,15 @@ class Recorder:
         return [(pcm(1), text) if answer is None else answer for text in texts]
 
 
+def test_joined_words_are_the_same_sentence():
+    # Owner PC, 26 Dec: refused, and the question came 8 s later.
+    text = "Should I close EA SPORTS FC™ 26?"
+    heard = "Should I closeEA SPORTSFC™ 26?"
+    assert is_reading_of(text, (pcm(4), heard), exact=False)
+    assert is_reading_of(text, (pcm(4), heard), exact=True)
+    assert not is_reading_of(text, (pcm(4), "I cannot do that for you"), exact=False)
+
+
 def test_only_the_sentence_itself_is_accepted():
     ok = "Okay, I left VODKA open."
     assert is_reading_of(ok, (pcm(1.8), "Okay, I left Vodka open."), exact=True)

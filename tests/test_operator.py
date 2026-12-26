@@ -653,3 +653,35 @@ async def test_words_before_the_question_was_heard_do_not_answer_it(world):
     owner("GTSX")
     assert await asyncio.wait_for(asker, 2) == "GTSX"
     service._runner.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_plain_command_does_not_wait_for_the_operator(world, monkeypatch):
+    from jarvis.operator.service import configure_operator
+    from jarvis.voice import hands_goal_tools
+    from jarvis.voice.operator_tools import OperatorAgentTools
+
+    service = OperatorService(runtime=world.tools._runtime, brain_factory=lambda: None)
+    started, ran, answer = [], [], ["Done."]
+    monkeypatch.setattr(
+        service, "start", lambda goal: started.append(goal) or {"ok": True}
+    )
+
+    async def plain(turn):
+        ran.append(turn.text)
+        return answer[0]
+
+    monkeypatch.setattr(hands_goal_tools, "plain_command_for", lambda _sid: plain)
+    configure_operator(service)
+    try:
+        tools = OperatorAgentTools(world.conversation)
+        done = await tools.operator_start(world.utter("close Notepad"), "close it")
+        assert (done["status"], ran, started) == ("done", ["close Notepad"], [])
+        # Not possible that way, or not a plain command: the operator's work.
+        answer[0] = "I couldn't do that: no window."
+        await tools.operator_start(world.utter("close Notepad"), "close Notepad")
+        await tools.operator_start(world.utter("open Notepad"), "open Notepad")
+        await tools.operator_start(world.utter("play some music for me"), "music")
+        assert len(started) == 3 and len(ran) == 2
+    finally:
+        configure_operator(None)

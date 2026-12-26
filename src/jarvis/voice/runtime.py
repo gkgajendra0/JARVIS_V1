@@ -87,7 +87,9 @@ _REALTIME_LIFECYCLE_TIMEOUT_SECONDS = 12.0
 _STANDBY_ACK_TIMEOUT_SECONDS = 8.0
 _WAKE_ACK_GRACE_SECONDS = 0.85
 # Local VAD speech shorter than this does not cancel the wake acknowledgement.
-_OWNER_SPEECH_CONFIRM_SECONDS = 0.25
+# The end of the word "Jarvis" itself lasted 0.26 s and cost the owner the reply
+# (26 Dec 2026).
+_OWNER_SPEECH_CONFIRM_SECONDS = 0.45
 _WAKE_ZERO_TURN_DEGRADED_THRESHOLD = 3
 _WAKE_ACK_INSTRUCTIONS = (
     "The owner invoked you and then paused without giving a request. "

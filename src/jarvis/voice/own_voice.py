@@ -23,6 +23,7 @@ import wave
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -62,8 +63,12 @@ def is_reading_of(text: str, recording: Recording, *, exact: bool) -> bool:
     seconds = len(pcm) / 2 / SAMPLE_RATE
     if not wanted or not 0.25 <= seconds <= 2.5 + 0.7 * len(wanted):
         return False
+    # The transcript may join words ("closeEA SPORTSFC 26"): compare letters.
+    letters, heard_letters = "".join(wanted), "".join(said)
+    if letters == heard_letters:
+        return True
     if exact:
-        return said == wanted
+        return False
     if not said:
         # A short sentence sometimes comes without its transcript. The length
         # still tells it from the instructions read aloud.
@@ -72,10 +77,12 @@ def is_reading_of(text: str, recording: Recording, *, exact: bool) -> bool:
     common = sum(word in wanted for word in said)
     if said and common >= 0.6 * max(len(said), len(wanted)):
         return True
+    if said and SequenceMatcher(None, letters, heard_letters).ratio() >= 0.8:
+        return True
     # Hindi in Latin letters comes back in Devanagari: compare the length.
-    return "".join(wanted).isascii() != "".join(said).isascii() and 0.6 * len(
-        wanted
-    ) <= len(said) <= 1.5 * len(wanted)
+    return letters.isascii() != heard_letters.isascii() and 0.6 * len(wanted) <= len(
+        said
+    ) <= 1.5 * len(wanted)
 
 
 def _not_used(text: str, recording: Recording | None) -> None:

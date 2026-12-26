@@ -638,3 +638,38 @@ async def test_a_refused_button_is_named_honestly_and_not_worked_around(
     assert keys == ["DOWN"]
     assert "not about administrator rights" in brain.prompts[1]
     assert "press_keys: NOT DONE" in brain.prompts[3]
+
+
+@pytest.mark.asyncio
+async def test_a_named_close_is_not_asked_about_after_a_rewording(store):
+    # Owner PC, 26 Dec: "close FIFA", reworded by Gemini, was asked about and
+    # took 22 s. The service puts goal and rewording on one line.
+    from jarvis.operator.service import OperatorService
+
+    store.learn(
+        "car football", app_id=GAME.app_id, display_name="Rocket League", confirmed=True
+    )
+    runtime, said = Runtime(), []
+    service = OperatorService(
+        runtime=runtime,
+        brain_factory=lambda: Brain({"action": "close_app", "app": "Rocket League"}),
+        steps_factory=lambda rt, goal: GovernedSteps(
+            rt,
+            goal,
+            resolver_factory=lambda: AppEntityResolver(Catalog()),
+            desktop_factory=Desktop,
+        ),
+    )
+
+    async def speaker(text):
+        said.append(text)
+        return True
+
+    service.attach_speaker(speaker)
+    service.start(
+        "close car football\n(JARVIS understood this as: Close Rocket League)"
+    )
+    await asyncio.sleep(0.3)
+    assert runtime.ran == [("close_app", "Rocket League")]
+    assert not any("Should I" in text for text in said)
+    await service.aclose()

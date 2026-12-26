@@ -229,6 +229,51 @@ class OperatorAgentTools:
             }
         return (service, words), None
 
+    async def _quick_command(self, service, words: str) -> dict[str, object] | None:
+        """A plain command ("close FIFA") is done at once, without the operator.
+
+        The words are read by the same fixed rules as for ``use_computer``;
+        opening an app stays with the operator, which waits for its window.
+        """
+
+        from jarvis.voice.hands_canonical_commands import parse_canonical_command
+        from jarvis.voice.hands_goal_tools import plain_command_for
+
+        command = parse_canonical_command(words)
+        if (
+            command is None
+            or command.kind != "action"
+            or command.operation == "open_app"
+            or service.busy()
+        ):
+            return None
+        turn = next(
+            (
+                turn
+                for turn in reversed(self._conversation.turns)
+                if turn.role is ConversationRole.USER
+            ),
+            None,
+        )
+        run = plain_command_for(self._conversation.session_id)
+        if run is None or turn is None or turn.text != words:
+            return None
+        said = await run(turn)
+        LOGGER.info("Plain command instead of the operator | done=%s", said == "Done.")
+        if said == "Done.":
+            return {
+                "ok": True,
+                "status": "done",
+                "guidance": "It is done and checked. Say so in a few words.",
+            }
+        if service.busy():
+            return {
+                "ok": True,
+                "status": "started",
+                "guidance": "The operator is trying another way. Say you are on it.",
+            }
+        return None
+
     @function_tool()
     async def operator_start(self, context: RunContext, goal: str) -> dict[str, object]:
         """Hand the user's whole computer goal to the background operator.
@@ -242,6 +287,9 @@ class OperatorAgentTools:
         if refusal is not None:
             return refusal
         service, words = bound
+        quick = await self._quick_command(service, words)
+        if quick is not None:
+            return quick
         model_goal = " ".join(str(goal).split())[:600]
         full = (
             words

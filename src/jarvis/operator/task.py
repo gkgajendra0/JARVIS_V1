@@ -374,7 +374,8 @@ class OperatorTask:
 
         if self._handoff is not None:
             return self._handoff.said
-        return self.goal.split("\n(JARVIS understood", 1)[0]
+        # The service joins the goal into one line, so no line break is left.
+        return self.goal.split("(JARVIS understood", 1)[0].strip()
 
     async def _prepare(self) -> None:
         store = lesson_store()
