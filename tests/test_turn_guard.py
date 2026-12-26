@@ -66,6 +66,15 @@ def test_a_normal_answer_needs_no_word_from_the_guard():
     assert world.wait(60) == []
 
 
+def test_a_slow_answer_gets_no_apology_first():
+    # Owner PC, 26 Dec, game running: "Are you there?" - "Yes." after 7.7 s.
+    world = World()
+    world.speak(text="are you there")
+    assert world.wait(6.9) == []
+    world.played += 1
+    assert world.wait(60) == []
+
+
 def test_an_answer_before_the_transcript_counts():
     world = World()
     world.guard.owner_started()
@@ -84,7 +93,7 @@ def test_slow_work_is_announced_and_not_endlessly():
     world.thinking = True
     events = world.wait(300)
     assert said(events) == [MOMENT, WORKING, LONGER, WORKING]
-    assert events[0][0] <= 4
+    assert events[0][0] <= 6
 
 
 def test_silence_with_nothing_running_is_admitted_within_seconds():
@@ -92,7 +101,7 @@ def test_silence_with_nothing_running_is_admitted_within_seconds():
     world.speak()
     events = world.wait(60)
     assert said(events) == [NO_ANSWER]
-    assert events[0][0] <= 7
+    assert 8 <= events[0][0] <= 11
 
 
 def test_work_that_ends_without_a_reply_is_admitted_too():
@@ -190,14 +199,23 @@ async def test_wired_into_the_live_session(monkeypatch):
     from tests.test_voice_runtime import FakeLocalStatusSpeech, ack_runtime
 
     from jarvis.conversation import ConversationRole
+    from jarvis.voice import own_voice
 
     monkeypatch.setattr(turn_guard, "_POLL_SECONDS", 0.01)
     monkeypatch.setattr(turn_guard, "_PROGRESS", ((0.1, MOMENT), (9.0, WORKING)))
     monkeypatch.setattr(turn_guard, "_IDLE_SECONDS", 0.1)
     monkeypatch.setattr(turn_guard, "_LEAST_WAIT", 0.1)
     runtime, session, _audio = ack_runtime()
-    voice = FakeLocalStatusSpeech()
-    runtime._local_status_speech = voice
+    windows_voice = FakeLocalStatusSpeech()
+    runtime._local_status_speech = windows_voice
+    heard = []
+
+    async def play(_output, recording):
+        heard.append(recording.decode())
+
+    monkeypatch.setattr(own_voice, "play", play)
+    runtime._own_voice = own_voice.OwnVoice(None)
+    runtime._own_voice._fixed = {p: p.encode() for p in turn_guard.PHRASES}
     bridges = []
     factory = runtime._session_factory
     runtime._session_factory = lambda config: (
@@ -212,14 +230,15 @@ async def test_wired_into_the_live_session(monkeypatch):
         session.agent_state = "thinking"
         bridge._notify_accepted_turn(turn)
         await asyncio.sleep(0.3)
-        assert voice.spoken == [MOMENT]
+        assert heard == [MOMENT]
         assert not task.done()
         session.agent_state = "listening"  # the work ended without a word
         # Apologised, then a fresh session listens (the fake cannot be reused).
         with pytest.raises(RuntimeError, match="cannot start a closed"):
             await asyncio.wait_for(task, 2)
-        assert voice.spoken == [MOMENT, NO_ANSWER]
+        assert heard == [MOMENT, NO_ANSWER]
         assert len(bridges) == 2
+        assert windows_voice.spoken == []  # one voice
     finally:
         runtime.request_shutdown()
         await asyncio.gather(task, return_exceptions=True)

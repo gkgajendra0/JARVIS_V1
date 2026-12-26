@@ -67,24 +67,3 @@ async def test_local_status_speech_rejects_empty_text() -> None:
     speaker = WindowsLocalStatusSpeech()
     with pytest.raises(ValueError, match="must not be empty"):
         await speaker.speak(FakeOutput(), "   ")  # type: ignore[arg-type]
-
-
-@pytest.mark.asyncio
-async def test_prepared_sentences_play_without_new_synthesis(monkeypatch) -> None:
-    speaker = WindowsLocalStatusSpeech()
-    made: list[str] = []
-
-    async def fake_synthesize(path: Path, text: str) -> None:
-        made.append(text)
-        with wave.open(str(path), "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(24_000)
-            wav_file.writeframes(b"\1\0" * 2400)
-
-    monkeypatch.setattr(speaker, "_synthesize_to_wave", fake_synthesize)
-    assert await speaker.prepare(("One moment.", "One moment.", "Sorry.")) == 2
-    output = FakeOutput()
-    await speaker.speak(output, "One moment.")
-    assert made == ["One moment.", "Sorry."]
-    assert output.frames

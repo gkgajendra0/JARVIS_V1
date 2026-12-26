@@ -107,6 +107,8 @@ class MediaDevicesAudioOutput(io.AudioOutput):
         self._current_started_at_monotonic = 0.0
         self._current_segment_sequence = 0
         self._next_segment_sequence = 1
+        self._audible_segments = 0
+        self._current_audible = False
         self._current_peak_abs = 0
         self._current_sum_squares = 0.0
         self._current_energy_samples = 0
@@ -129,6 +131,11 @@ class MediaDevicesAudioOutput(io.AudioOutput):
     def started_segment_sequence(self) -> int:
         """Sequence of the most recent playback segment that STARTED (0: none)."""
         return self._next_segment_sequence - 1
+
+    @property
+    def audible_segment_count(self) -> int:
+        """Segments that carried at least a tenth of a second of sound."""
+        return self._audible_segments
 
     @property
     def last_completed_quality(self) -> PlaybackQualitySnapshot | None:
@@ -329,6 +336,7 @@ class MediaDevicesAudioOutput(io.AudioOutput):
                 self._current_segment_sequence = self._next_segment_sequence
                 self._next_segment_sequence += 1
                 self._reset_current_diagnostics()
+                self._current_audible = False
                 playback_started_at = self._current_started_at_wall
 
             peak_abs, sum_squares, sample_count = self._frame_energy(canonical)
@@ -361,6 +369,12 @@ class MediaDevicesAudioOutput(io.AudioOutput):
             if self._closed:
                 return
             self._current_samples += canonical.samples_per_channel
+            if (
+                not self._current_audible
+                and self._current_samples >= DEVICE_SAMPLE_RATE // 10
+            ):
+                self._current_audible = True
+                self._audible_segments += 1
             player_buffered, player_active, player_stopped = (
                 self._observe_player_state()
             )

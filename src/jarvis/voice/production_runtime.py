@@ -118,6 +118,7 @@ from jarvis.voice.media_devices_audio import (
     MediaDevicesAudioOutput,
     MediaDevicesConversationRuntime,
 )
+from jarvis.voice.own_voice import build_own_voice
 from jarvis.voice.provider_resilience import ProviderResilienceSessionObserver
 from jarvis.voice.silent_audio_recovery import SilentRealtimeAudioRecovery
 from jarvis.voice.wakeword import LiveKitWakeDetector, load_livekit_predictor
@@ -808,6 +809,12 @@ def build_production_voice_runtime(
             else {}
         ),
         local_status_speech=local_status_speech,
+        # Normal JARVIS only: isolated labs stay exactly as configured.
+        **(
+            {"own_voice": build_own_voice(config)}
+            if tool_allowlist is None and gemini_live_diagnostic_plan is None
+            else {}
+        ),
         startup_readiness_waiter=(
             tracking_observer.wait_for_startup_lock
             if tracking_observer is not None
@@ -1138,7 +1145,9 @@ def main(argv: list[str] | None = None) -> int:
 
     apply_daily_defaults()
     from jarvis.performance.cpu_threads import apply_cpu_thread_defaults
+    from jarvis.performance.priority import raise_process_priority
 
+    raise_process_priority()
     apply_cpu_thread_defaults()  # before the vision stack first imports PyTorch
     if args.daily_driver_direct_audio and (
         args.personal_context != "off"

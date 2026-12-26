@@ -7,8 +7,8 @@ conversation); what they had in common is that nothing watched the request.
 
 This guard watches only from the outside: was the owner's request followed by
 sound from JARVIS? It never reads, answers or repeats a request and calls no
-tool. It says one of a few fixed sentences with the Windows voice, which works
-while the realtime model is busy or silent:
+tool. It says one of a few fixed sentences, recorded earlier in JARVIS's own
+voice (``own_voice``), so they play while the realtime model is busy or silent:
 
 * work is still running: "One moment.", then "Still working on it.";
 * nothing is running and nothing was said: it says so and asks again.
@@ -31,9 +31,11 @@ NO_ANSWER = "Sorry, I have no answer for that. Please say it again."
 NOT_HEARD = "Sorry, I didn't catch that."
 PHRASES = (MOMENT, WORKING, LONGER, NO_ANSWER, NOT_HEARD)
 
-_PROGRESS = ((4.0, MOMENT), (15.0, WORKING), (35.0, LONGER), (65.0, WORKING))
-_IDLE_SECONDS = 4.0  # nothing running and nothing said for this long
-_LEAST_WAIT = 6.0  # a reply normally starts within about 2.5 s
+_PROGRESS = ((6.0, MOMENT), (18.0, WORKING), (40.0, LONGER), (70.0, WORKING))
+_IDLE_SECONDS = 6.0  # nothing running and nothing said for this long
+# A reply normally starts within about 2.5 s, but took 7.7 s on the owner's PC
+# with a game running; an apology before it was wrong (26 Dec 2026).
+_LEAST_WAIT = 10.0
 _BACKGROUND_SECONDS = 25.0  # quiet operator work after the first answer
 _UNHEARD_SECONDS = 5.0  # speech that never became words
 _LEAST_SPEECH = 1.0
@@ -193,7 +195,7 @@ class TurnGuard:
             if sentence is None:
                 continue
             LOGGER.info("Turn guard speaks | %s", sentence)
-            before = self._played()
+            before, answers = self._played(), self._sounds()
             try:
                 await self._say(sentence)
             except asyncio.CancelledError:
@@ -203,5 +205,10 @@ class TurnGuard:
             after = self._played()
             if before is not None and after is not None and after > before:
                 self._own += 1  # any further segment is a real answer
-            if sentence == NO_ANSWER:
+            if (
+                sentence == NO_ANSWER
+                and self._sounds() == answers
+                and not self._owner_speaking
+                and not self._thinking()
+            ):
                 self._no_answer()

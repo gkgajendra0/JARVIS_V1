@@ -32,6 +32,9 @@ _QUESTION_SETTLE_SECONDS = 1.5
 _RESTART_SETTLE_SECONDS = 2.5
 _POLL_SECONDS = 0.25
 _SAY_AGAIN = "Sorry, I lost track for a moment. Please say that again."
+_DECLINED = "Okay, I won't do that."
+_DONE = "Done."
+FIXED_SENTENCES = (_SAY_AGAIN, _DECLINED, _DONE)
 
 
 class ContestedRecovery:
@@ -160,9 +163,9 @@ class ContestedRecovery:
 
 def _spoken_outcome(outcome: dict[str, Any]) -> str:
     if outcome.get("declined"):
-        return "Okay, I won't do that."
+        return _DECLINED
     result = outcome.get("result") or {}
     if result.get("ok") is True:
-        return "Done."
+        return _DONE
     reason = str(result.get("reason") or "it did not work").rstrip(".")
     return f"I couldn't do that: {reason}."

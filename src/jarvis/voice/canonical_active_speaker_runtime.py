@@ -1100,6 +1100,13 @@ class CanonicalActiveSpeakerRuntimeController(VoiceRuntimeController):
                 return
             from jarvis.operator.service import operator_service
 
+            if self._sentence_in_progress():
+                # Never end the wake in the middle of JARVIS's own sentence
+                # (owner PC 26 Dec: a result was cut off and never heard).
+                self._timeout_handle = asyncio.get_running_loop().call_later(
+                    seconds, expire_inactivity
+                )
+                return
             operator = operator_service()
             if operator is not None and operator.busy():
                 # The background operator is still working: keep the wake open
