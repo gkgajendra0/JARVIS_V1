@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -261,7 +262,10 @@ class OperatorTask:
         loop = asyncio.get_running_loop()
         self._answer = loop.create_future()
         self.report.state, self.report.question = "waiting", question
-        self.asked_at = time.time()
+        # Same clock and microsecond rounding as a turn's ``accepted_at``: with
+        # time.time() an answer in the same clock tick could look older than the
+        # question on Windows and be ignored.
+        self.asked_at = datetime.now(UTC).timestamp()
         await self._announce(question)
         try:
             return await asyncio.wait_for(self._answer, self._answer_wait)

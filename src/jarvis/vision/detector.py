@@ -18,6 +18,9 @@ DuplicateSuppressor = Callable[
 ]
 
 
+ImagePreparer = Callable[[np.ndarray], object]
+
+
 class ObjectDetector(Protocol):
     def detect(self, frame: CapturedFrame) -> list[Detection]: ...
 
@@ -42,6 +45,28 @@ class RFDetrNanoConfig:
             raise ValueError("duplicate_ios_threshold must be in [0, 1]")
 
 
+def build_device_image_preparer(device: str) -> ImagePreparer:
+    """Convert an RGB frame to RF-DETR's input tensor on ``device``.
+
+    Given a NumPy image, ``rfdetr.predict`` converts and range-checks the whole
+    camera frame on the CPU (about 6.2 million values at 1080p) and only then moves
+    it to the GPU, where it is resized to the model resolution. Handing it a tensor
+    that is already on the device skips that CPU work. The pixels, their scaling and
+    the resize are unchanged, so detection quality is not traded away.
+    """
+    import torch
+
+    # A tensor divisor on the device forces true division. PyTorch may otherwise
+    # multiply by 1/255, which can round 255 to just above 1.0 and be rejected.
+    scale = torch.tensor(255.0, dtype=torch.float32, device=device)
+
+    def prepare(rgb: np.ndarray) -> object:
+        pixels = torch.from_numpy(rgb).to(device)
+        return pixels.permute(2, 0, 1).contiguous().to(torch.float32) / scale
+
+    return prepare
+
+
 class RFDetrNanoDetector:
     """Translate RF-DETR Nano outputs into canonical JARVIS detections."""
 
@@ -51,12 +76,16 @@ class RFDetrNanoDetector:
         *,
         model_factory: Callable[..., object] | None = None,
         duplicate_suppressor: DuplicateSuppressor | None = None,
+        image_preparer: ImagePreparer | None = None,
     ) -> None:
         self.config = config or RFDetrNanoConfig()
         if model_factory is None:
             from rfdetr import RFDETRNano
 
             model_factory = RFDETRNano
+            if image_preparer is None and self.config.device.startswith("cuda"):
+                image_preparer = build_device_image_preparer(self.config.device)
+        self._image_preparer = image_preparer
 
         self._duplicate_suppressor = (
             duplicate_suppressor or self._supervision_ios_suppressor
@@ -72,8 +101,9 @@ class RFDetrNanoDetector:
 
     def detect(self, frame: CapturedFrame) -> list[Detection]:
         rgb = cv2.cvtColor(frame.image, cv2.COLOR_BGR2RGB)
+        image = rgb if self._image_preparer is None else self._image_preparer(rgb)
         raw = self._model.predict(
-            rgb,
+            image,
             threshold=self.config.threshold,
             include_source_image=False,
         )
