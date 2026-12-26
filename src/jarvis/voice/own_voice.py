@@ -35,7 +35,7 @@ SAMPLE_RATE = 24_000
 _FRAME_SAMPLES = SAMPLE_RATE // 50
 _ATTEMPTS = 2
 _PLAYBACK_SECONDS = 25.0
-_REMEMBERED = 8
+_REMEMBERED = 24
 
 # One recording: 16-bit mono PCM at 24 kHz, and the words the model reports.
 Recording = tuple[bytes, str]
@@ -79,6 +79,14 @@ def is_reading_of(text: str, recording: Recording, *, exact: bool) -> bool:
         return True
     if said and SequenceMatcher(None, letters, heard_letters).ratio() >= 0.8:
         return True
+    # The transcript may stop early while the sound is complete ("EA SPORTS FC"
+    # for 3.2 s of "EA SPORTS FC 26 is closed", owner PC, 26 Dec 2026).
+    if (
+        letters.startswith(heard_letters)
+        and len(heard_letters) >= 0.4 * len(letters)
+        and seconds >= 0.1 * len(letters)
+    ):
+        return True
     # Hindi in Latin letters comes back in Devanagari: compare the length.
     return letters.isascii() != heard_letters.isascii() and 0.6 * len(wanted) <= len(
         said
@@ -106,6 +114,8 @@ class OwnVoice:
         self._identity = identity
         self._fixed: dict[str, bytes] = {}
         self._recent: OrderedDict[str, bytes] = OrderedDict()
+        self._making: dict[str, asyncio.Task[bytes | None]] = {}
+        self._expected: set[asyncio.Task[None]] = set()
 
     # -- fixed sentences ---------------------------------------------------------
 
@@ -193,6 +203,39 @@ class OwnVoice:
         known = self.ready(text)
         if known is not None:
             return known
+        making = self._making.get(text)
+        if making is None:
+            making = asyncio.create_task(self._make(text), name="jarvis-sentence")
+            self._making[text] = making
+            making.add_done_callback(lambda _: self._making.pop(text, None))
+        # Shared: one caller giving up does not end it for the other.
+        return await asyncio.shield(making)
+
+    def expect(self, texts: Sequence[str]) -> None:
+        """Record sentences that will probably be needed soon, one by one.
+
+        Made only when needed, "... is closed" came 14 s after the game had
+        closed (owner PC, 26 Dec 2026).
+        """
+
+        async def record_all() -> None:
+            for text in texts:
+                await self.sentence(text)
+
+        task = asyncio.create_task(record_all(), name="jarvis-expected-sentences")
+        self._expected.add(task)
+        task.add_done_callback(self._expected.discard)
+
+    def _remember(self, text: str, pcm: bytes) -> None:
+        self._recent[text] = pcm
+        while len(self._recent) > _REMEMBERED:
+            self._recent.popitem(last=False)
+
+    async def _make(self, text: str) -> bytes | None:
+        stored = await asyncio.to_thread(self._load, text)
+        if stored:
+            self._remember(text, stored)
+            return stored
         for _ in range(_ATTEMPTS):
             try:
                 (recording,) = await self._record([text])
@@ -202,9 +245,10 @@ class OwnVoice:
                 LOGGER.info("Sentence not recorded | %s", type(exc).__name__)
                 return None
             if recording is not None and is_reading_of(text, recording, exact=False):
-                self._recent[text] = recording[0]
-                while len(self._recent) > _REMEMBERED:
-                    self._recent.popitem(last=False)
+                self._remember(text, recording[0])
+                if is_reading_of(text, recording, exact=True):
+                    # Only a certain reading is kept for later days.
+                    await asyncio.to_thread(self._save, text, recording[0])
                 return recording[0]
             _not_used(text, recording)
         return None

@@ -673,3 +673,38 @@ async def test_a_named_close_is_not_asked_about_after_a_rewording(store):
     assert runtime.ran == [("close_app", "Rocket League")]
     assert not any("Should I" in text for text in said)
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_what_comes_after_opening_is_recorded_meanwhile(store, monkeypatch):
+    # Owner PC, 26 Dec: "... is closed" was spoken 14 s after it had closed.
+    from jarvis.operator.service import OperatorService
+
+    async def open_app(self, name):
+        return {"ok": True, "status": "succeeded", "app": name, "app_id": GAME.app_id}
+
+    monkeypatch.setattr(GovernedSteps, "open_app", open_app)
+    expected = []
+    service = OperatorService(
+        runtime=Runtime(),
+        brain_factory=lambda: Brain(
+            {"action": "open_app", "app": "Rocket League"}, {"action": "done"}
+        ),
+        steps_factory=lambda rt, goal: GovernedSteps(
+            rt,
+            goal,
+            resolver_factory=lambda: AppEntityResolver(Catalog()),
+            desktop_factory=Desktop,
+        ),
+    )
+    service.expect_sentences(expected.append)
+    service.start("open Rocket League")
+    await asyncio.sleep(0.3)
+    assert expected == [
+        [
+            "Rocket League is open.",
+            "Should I close Rocket League?",
+            "Rocket League is closed.",
+        ]
+    ]
+    await service.aclose()
