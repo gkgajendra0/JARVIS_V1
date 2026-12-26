@@ -198,9 +198,13 @@ class GeminiOperatorBrain:
 
             # A client without a context builds its own on the event loop:
             # 0.7-2.3 s in which JARVIS heard nothing (owner PC, 26 Dec 2026).
+            context = shared_ssl_context()
             client = genai.Client(
                 api_key=api_key,
-                http_options={"client_args": {"verify": shared_ssl_context()}},
+                http_options={
+                    "client_args": {"verify": context},
+                    "async_client_args": {"verify": context, "ssl": context},
+                },
             )
         self._client = client
 

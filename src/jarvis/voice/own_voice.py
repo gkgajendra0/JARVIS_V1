@@ -22,8 +22,9 @@ import re
 import wave
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from livekit import rtc
 
@@ -37,6 +38,13 @@ _REMEMBERED = 8
 
 # One recording: 16-bit mono PCM at 24 kHz, and the words the model reports.
 Recording = tuple[bytes, str]
+OUTAGE = "Sorry, I can't reach Google right now. Please try again in a moment."
+
+
+class StatusSpeech(Protocol):
+    async def speak(self, output: Any, text: str) -> None: ...
+
+
 Recorder = Callable[[Sequence[str]], Awaitable[list[Recording | None]]]
 
 
@@ -56,7 +64,24 @@ def is_reading_of(text: str, recording: Recording, *, exact: bool) -> bool:
         return said == wanted
     # Names and numbers may be written differently ("26" / "twenty six").
     common = sum(word in wanted for word in said)
-    return bool(said) and common >= 0.6 * max(len(said), len(wanted))
+    if said and common >= 0.6 * max(len(said), len(wanted)):
+        return True
+    # Hindi in Latin letters comes back in Devanagari: compare the length.
+    return "".join(wanted).isascii() != "".join(said).isascii() and 0.6 * len(
+        wanted
+    ) <= len(said) <= 1.5 * len(wanted)
+
+
+def _not_used(text: str, recording: Recording | None) -> None:
+    if recording is None:
+        LOGGER.info("Recording took too long | wanted=%s", text)
+        return
+    LOGGER.info(
+        "Recording not used | wanted=%s | heard=%s | seconds=%.1f",
+        text,
+        recording[1][:200],
+        len(recording[0]) / 2 / SAMPLE_RATE,
+    )
 
 
 class OwnVoice:
@@ -92,7 +117,7 @@ class OwnVoice:
                 wanted, await self._record(wanted), strict=False
             ):
                 if recording is None or not is_reading_of(text, recording, exact=True):
-                    LOGGER.info("Recording not used | wanted=%s", text)
+                    _not_used(text, recording)
                     continue
                 self._fixed[text] = recording[0]
                 await asyncio.to_thread(self._save, text, recording[0])
@@ -158,36 +183,63 @@ class OwnVoice:
                 while len(self._recent) > _REMEMBERED:
                     self._recent.popitem(last=False)
                 return recording[0]
-            LOGGER.info("Recording not used: other words were spoken")
+            _not_used(text, recording)
         return None
 
 
-async def play(output: Any, pcm: bytes) -> None:
-    """Play one recording on JARVIS's audio output and wait until it ended."""
+async def play(output: Any, pcm: bytes) -> bool:
+    """Play one recording and wait until it ended; False if it was cut off.
 
-    finished = asyncio.get_running_loop().create_future()
+    The output is JARVIS's alone meanwhile: a reply of the model that starts
+    now waits for the end. Mixed frame by frame, the two were only noise
+    (owner PC, 26 Dec 2026).
+    """
 
-    def on_finished(_event: object) -> None:
-        if not finished.done():
-            finished.set_result(None)
+    exclusive = getattr(output, "exclusive", None)
+    async with exclusive() if callable(exclusive) else nullcontext():
+        finished = asyncio.get_running_loop().create_future()
 
-    output.on("playback_finished", on_finished)
-    try:
-        step = _FRAME_SAMPLES * 2
-        for start in range(0, len(pcm), step):
-            data = pcm[start : start + step]
-            await output.capture_frame(
-                rtc.AudioFrame(
-                    data=data,
-                    sample_rate=SAMPLE_RATE,
-                    num_channels=1,
-                    samples_per_channel=len(data) // 2,
+        def on_finished(event: object) -> None:
+            if not finished.done():
+                finished.set_result(getattr(event, "interrupted", False) is not True)
+
+        output.on("playback_finished", on_finished)
+        try:
+            step = _FRAME_SAMPLES * 2
+            for start in range(0, len(pcm), step):
+                if finished.done():
+                    return False  # cleared: the owner spoke
+                data = pcm[start : start + step]
+                await output.capture_frame(
+                    rtc.AudioFrame(
+                        data=data,
+                        sample_rate=SAMPLE_RATE,
+                        num_channels=1,
+                        samples_per_channel=len(data) // 2,
+                    )
                 )
-            )
-        output.flush()
-        await asyncio.wait_for(finished, _PLAYBACK_SECONDS)
-    finally:
-        output.off("playback_finished", on_finished)
+            output.flush()
+            return await asyncio.wait_for(finished, _PLAYBACK_SECONDS)
+        finally:
+            output.off("playback_finished", on_finished)
+
+
+class OwnVoiceStatus:
+    """Notices outside a conversation, in JARVIS's own voice or not at all."""
+
+    def __init__(self, voice: OwnVoice, *, offline: bool = False) -> None:
+        self._voice = voice
+        # When Google itself failed, only a stored sentence can be spoken.
+        self._offline = offline
+
+    async def speak(self, output: Any, text: str) -> None:
+        if self._offline:
+            recording = self._voice.ready(text) or self._voice.ready(OUTAGE)
+        else:
+            recording = await self._voice.sentence(text)
+        if recording is None:
+            raise RuntimeError("no recording of this sentence")
+        await play(output, recording)
 
 
 def build_own_voice(config: Any) -> OwnVoice | None:

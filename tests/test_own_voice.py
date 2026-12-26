@@ -62,7 +62,7 @@ async def test_fixed_sentences_are_recorded_once_and_kept(tmp_path):
     assert other.asked == [["Done."]]
 
 
-def speaker(own, *, turns=lambda: 0, played=None, model=None, local=None):
+def speaker(own, *, turns=lambda: 0, played=None, model=None):
     async def play(recording):
         played.append(recording)
 
@@ -73,7 +73,6 @@ def speaker(own, *, turns=lambda: 0, played=None, model=None, local=None):
         played=lambda: 0,
         busy=lambda: False,
         user_turns=turns,
-        local=local,
         start_seconds=0.05,
     )
 
@@ -101,19 +100,90 @@ async def test_a_result_is_still_told_after_the_owner_spoke_but_not_a_question()
 
 
 @pytest.mark.asyncio
-async def test_the_windows_voice_only_when_google_cannot_be_reached():
-    windows = []
+async def test_there_is_no_other_voice():
+    # Owner, 26 Dec: "the local voice of jarvis is noise remove it".
+    import importlib.util
 
-    async def local(text):
-        windows.append(text)
+    assert importlib.util.find_spec("jarvis.voice.local_status_speech") is None
+    played = []
+    say = speaker(OwnVoice(Recorder(OSError("offline"))), played=played)
+    assert await say("The game is stopped.") is False
+    assert played == []
 
-    def model(_text):
-        raise RuntimeError("closed")
 
+@pytest.mark.asyncio
+async def test_google_failing_is_told_with_the_stored_sentence(monkeypatch):
+    played = []
+
+    async def play(_output, recording):
+        played.append(recording)
+
+    monkeypatch.setattr(own_voice, "play", play)
     voice = OwnVoice(Recorder(OSError("offline")))
-    say = speaker(voice, played=[], model=model, local=local)
+    offline = own_voice.OwnVoiceStatus(voice, offline=True)
+    with pytest.raises(RuntimeError):
+        await offline.speak(None, "Sir, Gemini is down.")
+    voice._fixed[own_voice.OUTAGE] = b"outage"
+    await offline.speak(None, "Sir, Gemini is down.")
+    assert played == [b"outage"]
+
+
+@pytest.mark.asyncio
+async def test_a_result_waits_for_the_reply_to_the_owner():
+    # Owner PC, 26 Dec: a sentence was played over the reply to a question.
+    played, state = [], {"unanswered": True}
+    say = speaker(OwnVoice(Recorder()), played=played)
+    say._awaiting_reply = lambda: state["unanswered"]
+    task = asyncio.create_task(say("The game is stopped.", patient=True))
+    await asyncio.sleep(0.2)
+    assert played == []
+    state["unanswered"] = False
+    assert await asyncio.wait_for(task, 1) is True
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_result_is_repeated():
+    plays = []
+
+    async def play(recording):
+        plays.append(recording)
+        return len(plays) > 1
+
+    say = speaker(OwnVoice(Recorder()), played=[])
+    say._play = play
     assert await say("The game is stopped.") is True
-    assert windows == ["The game is stopped."]
+    assert len(plays) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reply_never_mixes_into_a_playing_sentence():
+    from tests.test_audio_segment_settlement import Source, frame, media_output
+
+    order = []
+
+    class Recording(Source):
+        async def capture_frame(self, frame):
+            order.append(int(frame.data[0]))
+            await asyncio.sleep(0.001)
+
+    output = media_output(Recording())
+    loud = b"\x10\x10" * (own_voice.SAMPLE_RATE // 5)
+    sentence = asyncio.create_task(own_voice.play(output, loud))
+    await asyncio.sleep(0.005)
+    for _ in range(5):
+        await output.capture_frame(frame(value=0x2020))
+    assert sentence.done() and await sentence is True
+    # The resampled sentence first and whole, then the reply.
+    first = order.index(0x2020)
+    assert first > 1 and set(order[first:]) == {0x2020}
+
+
+@pytest.mark.asyncio
+async def test_hindi_in_latin_letters_is_recognised():
+    said = "क्या मैं वोडका बंद कर दूँ"
+    text = "Kya main VODKA band kar doon?"
+    assert is_reading_of(text, (pcm(2), said), exact=False)
+    assert not is_reading_of(text, (pcm(2), "हाँ"), exact=False)
 
 
 def message(*, audio=None, text=None, done=False):

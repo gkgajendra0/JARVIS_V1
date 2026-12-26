@@ -113,12 +113,11 @@ from jarvis.voice.canonical_active_speaker_runtime import (
     CanonicalActiveSpeakerRuntimeController,
 )
 from jarvis.voice.livekit_session import create_voice_session
-from jarvis.voice.local_status_speech import build_local_status_speech
 from jarvis.voice.media_devices_audio import (
     MediaDevicesAudioOutput,
     MediaDevicesConversationRuntime,
 )
-from jarvis.voice.own_voice import build_own_voice
+from jarvis.voice.own_voice import OwnVoiceStatus, build_own_voice
 from jarvis.voice.provider_resilience import ProviderResilienceSessionObserver
 from jarvis.voice.silent_audio_recovery import SilentRealtimeAudioRecovery
 from jarvis.voice.wakeword import LiveKitWakeDetector, load_livekit_predictor
@@ -658,12 +657,17 @@ def build_production_voice_runtime(
             provider_migration_rollback_trigger.set()
             provider_lifecycle_trigger.set()
 
-    local_status_speech = build_local_status_speech()
+    # Normal JARVIS only: isolated labs stay exactly as configured.
+    own_voice = (
+        build_own_voice(config)
+        if tool_allowlist is None and gemini_live_diagnostic_plan is None
+        else None
+    )
     LOGGER.info(
         "Step-5 minimal provider resilience is configured: provider=%s "
         "terminal_error_diagnosis=True local_status_speech=%s automatic_failover=False",
         config.ai_provider,
-        local_status_speech is not None,
+        own_voice is not None,
     )
 
     def media_output():
@@ -712,7 +716,9 @@ def build_production_voice_runtime(
             session,
             provider=session_config.ai_provider,
             state=provider_resilience_state,
-            status_speech=local_status_speech,
+            status_speech=(
+                OwnVoiceStatus(own_voice, offline=True) if own_voice else None
+            ),
             output_getter=lambda: audio.output,
             health_observer=provider_health_observer,
             failure_observer=observe_provider_failure,
@@ -808,13 +814,8 @@ def build_production_voice_runtime(
             if session_audio_tap is not None
             else {}
         ),
-        local_status_speech=local_status_speech,
-        # Normal JARVIS only: isolated labs stay exactly as configured.
-        **(
-            {"own_voice": build_own_voice(config)}
-            if tool_allowlist is None and gemini_live_diagnostic_plan is None
-            else {}
-        ),
+        local_status_speech=OwnVoiceStatus(own_voice) if own_voice else None,
+        own_voice=own_voice,
         startup_readiness_waiter=(
             tracking_observer.wait_for_startup_lock
             if tracking_observer is not None

@@ -196,7 +196,7 @@ async def test_its_own_sentence_is_not_the_answer(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_wired_into_the_live_session(monkeypatch):
-    from tests.test_voice_runtime import FakeLocalStatusSpeech, ack_runtime
+    from tests.test_voice_runtime import ack_runtime
 
     from jarvis.conversation import ConversationRole
     from jarvis.voice import own_voice
@@ -206,8 +206,6 @@ async def test_wired_into_the_live_session(monkeypatch):
     monkeypatch.setattr(turn_guard, "_IDLE_SECONDS", 0.1)
     monkeypatch.setattr(turn_guard, "_LEAST_WAIT", 0.1)
     runtime, session, _audio = ack_runtime()
-    windows_voice = FakeLocalStatusSpeech()
-    runtime._local_status_speech = windows_voice
     heard = []
 
     async def play(_output, recording):
@@ -238,7 +236,6 @@ async def test_wired_into_the_live_session(monkeypatch):
             await asyncio.wait_for(task, 2)
         assert heard == [MOMENT, NO_ANSWER]
         assert len(bridges) == 2
-        assert windows_voice.spoken == []  # one voice
     finally:
         runtime.request_shutdown()
         await asyncio.gather(task, return_exceptions=True)

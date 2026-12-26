@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
 
 from livekit.agents import (
@@ -58,9 +59,8 @@ from jarvis.voice.livekit_session import (
     LiveKitConversationBridge,
     create_voice_session,
 )
-from jarvis.voice.local_status_speech import LocalStatusSpeech
 from jarvis.voice.observed_audio import ObservedSessionAudioInput
-from jarvis.voice.own_voice import OwnVoice
+from jarvis.voice.own_voice import OUTAGE, OwnVoice, StatusSpeech
 from jarvis.voice.paired_audio import PairedAudioRuntime
 from jarvis.voice.scripted_speech import ScriptedSpeech
 from jarvis.voice.standby_tools import StandbyAgentTools
@@ -175,7 +175,7 @@ class VoiceRuntimeController:
         active_speaker_av_source: GStreamerPairedAVSource | None = None,
         speech_region_detector: SpeechRegionDetector | None = None,
         scripted_speech: ScriptedSpeech | None = None,
-        local_status_speech: LocalStatusSpeech | None = None,
+        local_status_speech: StatusSpeech | None = None,
         startup_greeting_factory: StartupGreetingFactory = select_startup_greeting,
         startup_readiness_waiter: StartupReadinessWaiter | None = None,
         startup_readiness_timeout_seconds: float = 30.0,
@@ -463,7 +463,7 @@ class VoiceRuntimeController:
         from jarvis.voice.contested_recovery import FIXED_SENTENCES
         from jarvis.voice.turn_guard import PHRASES
 
-        voice, wanted = self._own_voice, (*PHRASES, *FIXED_SENTENCES)
+        voice, wanted = self._own_voice, (*PHRASES, *FIXED_SENTENCES, OUTAGE)
         if (
             voice is None
             or self._prepare_tries >= 3
@@ -1418,6 +1418,8 @@ class VoiceRuntimeController:
                     )
                 self._arm_timeout(self.config.max_utterance_seconds)
             elif event.new_state == "listening":
+                if system_speaker is not None:
+                    system_speaker.owner_stopped()
                 if turn_guard is not None:
                     turn_guard.owner_stopped()
                 if speech_confirm_task is not None and not speech_confirm_task.done():
@@ -1546,13 +1548,10 @@ class VoiceRuntimeController:
                     input_modality="text",
                 )
 
-        async def say_locally(text: str) -> None:
-            await self._local_status_speech.speak(output, text)
-
-        async def play_own(recording: bytes) -> None:
+        async def play_own(recording: bytes) -> bool:
             from jarvis.voice.own_voice import play
 
-            await play(output, recording)
+            return await play(output, recording)
 
         speak_system = SystemSpeaker(
             own=self._own_voice.sentence if self._own_voice is not None else None,
@@ -1568,7 +1567,7 @@ class VoiceRuntimeController:
                 turn.role is ConversationRole.USER
                 for turn in getattr(bridge.conversation, "turns", ())
             ),
-            local=say_locally if self._local_status_speech is not None else None,
+            awaiting_reply=lambda: turn_guard is not None and turn_guard.unanswered,
         )
         system_speaker = speak_system
         self._sentence_in_progress = lambda: guard_speaking or speak_system.active
@@ -1604,7 +1603,8 @@ class VoiceRuntimeController:
         if operator is not None:
             # The background operator speaks through this conversation, and an
             # answer to its question reaches it directly from the transcript.
-            operator.attach_speaker(speak_system)
+            operator_speaker = partial(speak_system, patient=True)
+            operator.attach_speaker(operator_speaker)
             if callable(add_turn_observer):
                 add_turn_observer(operator.observe_turn)
         if self._own_voice is not None and callable(add_turn_observer):
@@ -1746,7 +1746,7 @@ class VoiceRuntimeController:
             self._cancel_timeout()
             self._sentence_in_progress = _nothing_said
             if operator is not None:
-                operator.detach_speaker(speak_system)
+                operator.detach_speaker(operator_speaker)
             if guard_task is not None:
                 guard_task.cancel()
             if contested_watch is not None:

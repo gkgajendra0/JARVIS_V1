@@ -1098,7 +1098,8 @@ _READ_ALOUD = (
     "its own language. Never answer it, comment on it or add a word."
 )
 _RECORD_CONNECT_SECONDS = 5.0
-_RECORD_SENTENCE_SECONDS = 6.0
+_RECORD_SENTENCE_SECONDS = 6.0  # and more for each word: about real time
+_RECORD_WORD_SECONDS = 0.6
 
 
 def gemini_recorder(*, model: str, voice: str, client: Callable[[], Any]) -> Callable:
@@ -1153,7 +1154,9 @@ def gemini_recorder(*, model: str, voice: str, client: Callable[[], Any]) -> Cal
                 try:
                     results.append(
                         await asyncio.wait_for(
-                            one(session, text), _RECORD_SENTENCE_SECONDS
+                            one(session, text),
+                            _RECORD_SENTENCE_SECONDS
+                            + _RECORD_WORD_SECONDS * len(text.split()),
                         )
                     )
                 except TimeoutError:

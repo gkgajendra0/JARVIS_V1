@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from livekit.agents import RunContext, function_tool
 
@@ -48,7 +49,8 @@ app, media keys) still go to use_computer.
 While the operator works the user can keep talking to you. If they add to,
 change or correct the task ("no, the other Akash", "also send hi", "use the
 second profile"), call operator_steer. If they say stop or cancel the task,
-call operator_stop. If they ask how it is going, call operator_status.
+call operator_stop. Stopping a game, video or app is not that: it is a new goal
+for operator_start. If they ask how it is going, call operator_status.
 The operator speaks its own questions and results through you. When it asked a
 question (for example "Should I send ...?"), JARVIS passes the user's answer to
 it itself: do not call a tool for that, just acknowledge in one word. Never
@@ -57,6 +59,111 @@ The operator remembers which app the user means by a name. If the user says a
 name was understood as the wrong app, or asks to forget one, call
 operator_forget_name with that name.
 """.strip()
+
+
+_ONLY_STOP = frozenset(
+    [
+        "stop",
+        "cancel",
+        "quit",
+        "end",
+        "abort",
+        "halt",
+        "leave",
+        "forget",
+        "it",
+        "that",
+        "this",
+        "there",
+        "the",
+        "a",
+        "an",
+        "task",
+        "job",
+        "work",
+        "working",
+        "doing",
+        "everything",
+        "all",
+        "operator",
+        "background",
+        "jarvis",
+        "please",
+        "okay",
+        "ok",
+        "now",
+        "then",
+        "just",
+        "yes",
+        "no",
+        "and",
+        "so",
+        "you",
+        "your",
+        "what",
+        "whatever",
+        "on",
+        "to",
+        "of",
+        "i",
+        "im",
+        "want",
+        "said",
+        "say",
+        "can",
+        "could",
+        "right",
+        "wait",
+        "enough",
+        "talking",
+        "speaking",
+        "listening",
+        "never",
+        "mind",
+        "रुको",
+        "रुक",
+        "रोको",
+        "रोक",
+        "दो",
+        "बंद",
+        "करो",
+        "कर",
+        "बस",
+        "काम",
+        "को",
+        "यह",
+        "ये",
+        "वो",
+        "सब",
+        "जार्विस",
+        "अभी",
+        "मत",
+        "ruko",
+        "ruk",
+        "roko",
+        "rok",
+        "do",
+        "band",
+        "karo",
+        "kar",
+        "bas",
+        "kaam",
+        "ko",
+        "yeh",
+        "ye",
+        "wo",
+        "sab",
+        "abhi",
+        "mat",
+    ]
+)
+
+
+def names_something_to_stop(words: str) -> bool:
+    """Whether the owner named a thing to stop, not just "stop it"."""
+
+    said = re.findall(r"[^\W\d_][\w\u0900-\u097f]*", words.casefold().replace("'", ""))
+    return any(word not in _ONLY_STOP for word in said)
 
 
 class OperatorAgentTools:
@@ -164,13 +271,37 @@ class OperatorAgentTools:
 
     @function_tool()
     async def operator_stop(self, context: RunContext) -> dict[str, object]:
-        """Stop the operator's task now (the user said stop or cancel)."""
+        """Cancel the operator's own running task (the user said stop or cancel).
+
+        Not for stopping a game, video or app on the computer: that is a new
+        goal for operator_start.
+        """
 
         bound, refusal = await self._bound(context)
         if refusal is not None:
             return refusal
-        service, _ = bound
-        return service.stop()
+        service, words = bound
+        if service.busy():
+            return service.stop()
+        if names_something_to_stop(words):
+            # "Stop the game in VODKA" with no task running is work to do, not
+            # a task to cancel (owner PC, 26 Dec: "the background task has been
+            # stopped", twice, while the game kept running).
+            result = service.start(words)
+            if result.get("ok"):
+                result["guidance"] = (
+                    "Nothing is stopped yet: the operator is doing it now. Say in a "
+                    "few words that you are on it."
+                )
+            return result
+        return {
+            "ok": False,
+            "status": "nothing_running",
+            "guidance": (
+                "The operator had no task, so nothing was stopped. Say that nothing "
+                "was running."
+            ),
+        }
 
     @function_tool()
     async def operator_status(self, context: RunContext) -> dict[str, object]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import types
 
 import pytest
@@ -34,16 +35,13 @@ class Handle:
 class Voice:
     def __init__(self, speaks):
         self.speaks = list(speaks)
-        self.handles, self.local, self.segments, self.turns = [], [], 0, 0
+        self.handles, self.segments, self.turns = [], 0, 0
 
     def request(self, _text):
         speaks = self.speaks.pop(0) if self.speaks else False
         self.segments += bool(speaks)
         self.handles.append(Handle(speaks))
         return self.handles[-1]
-
-    async def say(self, text):
-        self.local.append(text)
 
     def speaker(self, **kwargs):
         # ``played`` is read before the request, so it must lag by one look.
@@ -52,7 +50,6 @@ class Voice:
             played=lambda: self.segments,
             busy=lambda: False,
             user_turns=lambda: self.turns,
-            local=self.say,
             start_seconds=0.12,
             **kwargs,
         )
@@ -62,15 +59,13 @@ class Voice:
 async def test_the_model_speaks_it():
     voice = Voice([True])
     assert await voice.speaker()("Notepad is open.") is True
-    assert voice.local == []
 
 
 @pytest.mark.asyncio
-async def test_a_silent_model_is_released_and_the_windows_voice_says_it():
+async def test_a_silent_model_is_released():
     voice = Voice([])
-    assert await voice.speaker()("Notepad is open.") is True
+    assert await voice.speaker()("Notepad is open.") is False
     assert [h.interrupted for h in voice.handles] == [True, True]
-    assert voice.local == ["Notepad is open."]
 
 
 @pytest.mark.asyncio
@@ -84,7 +79,6 @@ async def test_owner_speech_releases_an_unspoken_request_at_once():
     voice.turns += 1  # and what they said was a new request
     assert await task is False
     assert len(voice.handles) == 1
-    assert voice.local == []
 
 
 @pytest.mark.asyncio
@@ -187,7 +181,7 @@ async def test_a_model_guess_is_never_handed_to_the_operator(world, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_the_operator_speaks_through_the_live_session(monkeypatch):
-    from tests.test_voice_runtime import FakeLocalStatusSpeech, ack_runtime
+    from tests.test_voice_runtime import ack_runtime
 
     from jarvis.operator import service as operator_module
     from jarvis.voice import system_speech
@@ -204,16 +198,17 @@ async def test_the_operator_speaks_through_the_live_session(monkeypatch):
     )
     monkeypatch.setattr(operator_module, "_SERVICE", operator)
     runtime, session, audio = ack_runtime()
-    windows_voice = FakeLocalStatusSpeech()
-    runtime._local_status_speech = windows_voice
+    runtime.config = dataclasses.replace(
+        runtime.config, initial_request_timeout_seconds=20
+    )
     task = asyncio.create_task(runtime._run_one_session())
     await asyncio.wait_for(session.started.wait(), 1)
     try:
-        # The model stays silent: released twice, then the Windows voice.
-        await asyncio.wait_for(operator._say("Notepad is open."), 3)
-        assert windows_voice.spoken == ["Notepad is open."]
+        # The model stays silent: released, and the message is kept.
+        assert await asyncio.wait_for(operator._say("Notepad is open."), 5) is False
+        assert operator._unspoken == ["Notepad is open."]
         # (The fake ends every later reply at once after the first release.)
-        assert len(session.handles) == 2
+        assert len(session.handles) == 4
         assert session.handles[0].interrupt_calls == 1
         assert "Notepad is open." in session.generated_replies[0]["instructions"]
 
@@ -232,7 +227,7 @@ async def test_the_operator_speaks_through_the_live_session(monkeypatch):
         audio.output.started_segment_sequence += 1
         session.reply_release.set()
         await asyncio.wait_for(says, 3)
-        assert windows_voice.spoken == ["Notepad is open."]
+        assert says.result() is True
     finally:
         runtime.request_shutdown()
         await asyncio.wait_for(task, 2)

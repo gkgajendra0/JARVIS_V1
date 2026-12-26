@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -32,6 +33,7 @@ MAX_STEPS = 30
 MAX_SECONDS = 300.0
 MAX_ACTIONS_PER_REPLY = 4
 ANSWER_WAIT_SECONDS = 60.0
+OPENING_WAIT_SECONDS = 20.0  # an opened app that shows no window yet
 MAX_CONTROLS_SHOWN = 80
 FEW_CONTROLS = 5  # fewer: the app hides itself, so JARVIS also looks
 MAX_DONE_RETRIES = 2
@@ -118,6 +120,7 @@ Rules:
   OWNER SAID TO JARVIS lines may be about something else that JARVIS handles itself (closing an app,
   a question): do not undo it. If the goal is already achieved, finish with done; never reopen an
   app the owner asked to close.
+- The summary, reason and question are spoken aloud: one plain sentence of at most 15 words.
 - Say done only when the screen shows the goal is achieved; "evidence" must be words JARVIS can find on screen
   (a window title, a chat name, the typed text), not your own description."""
 
@@ -145,7 +148,8 @@ class OperatorReport:
         return self.state in {"done", "unconfirmed", "failed", "stopped"}
 
 
-Announce = Callable[[str], Awaitable[None]]
+# Says it to the owner; False: they did not hear it.
+Announce = Callable[[str], Awaitable[bool | None]]
 
 
 def parse_actions(text: str) -> tuple[str, list[dict[str, Any]]]:
@@ -233,6 +237,9 @@ class OperatorTask:
         self._heard: list[str] = []
         self._thought = ""
         self._answer: asyncio.Future | None = None
+        # Until the owner heard the question, nothing they say answers it (owner
+        # PC, 26 Dec: "are you working on something?" was taken as the answer).
+        self._question_heard = False
         self.asked_at = 0.0  # wall clock of the open question
         self._stopped = False
         self._done_misses = 0
@@ -273,7 +280,16 @@ class OperatorTask:
             self._answer.set_result(None)
 
     def waiting_for_answer(self) -> bool:
-        return self._answer is not None and not self._answer.done()
+        """A question the owner heard is open."""
+
+        return (
+            self._answer is not None
+            and not self._answer.done()
+            and self._question_heard
+        )
+
+    def question_heard(self) -> None:
+        self._question_heard = True
 
     def answer(self, words: str) -> bool:
         """The owner's reply to the operator's question; False if none was asked."""
@@ -291,7 +307,9 @@ class OperatorTask:
         # time.time() an answer in the same clock tick could look older than the
         # question on Windows and be ignored.
         self.asked_at = datetime.now(UTC).timestamp()
-        await self._announce(question)
+        self._question_heard = False
+        if await self._announce(question) is not False:
+            self._question_heard = True
         try:
             return await asyncio.wait_for(self._answer, self._answer_wait)
         except TimeoutError:
@@ -409,16 +427,19 @@ class OperatorTask:
                 return True
         return False
 
-    async def _wait_shown(self, app_id: str, display: str) -> bool:
+    async def _wait_shown(
+        self, app_id: str, display: str, longest: float = math.inf
+    ) -> bool:
         """Watch for a started app's window without asking the brain each time."""
 
-        deadline = time.monotonic() + self._window_wait
+        limit = min(self._window_wait, longest)
+        deadline = time.monotonic() + limit
         while not self._stopped and not self._owner_said:
             if await self._steps.shown(app_id, display):
                 return True
             if time.monotonic() >= deadline:
                 return False
-            await asyncio.sleep(min(2.0, self._window_wait))
+            await asyncio.sleep(min(1.0, limit))
         return False
 
     async def _window(self, name: str, action: dict[str, Any]) -> bool:
@@ -573,6 +594,15 @@ class OperatorTask:
             return False
         if name == "open_app":
             result = await self._steps.open_app(str(action.get("app") or ""))
+            if result.get("opening"):
+                app_id, display = result["opening"]
+                LOGGER.info("Operator waits for the opened app's window")
+                if await self._wait_shown(app_id, display, OPENING_WAIT_SECONDS):
+                    front = await self._steps.step(
+                        {"action": "activate", "app": display}
+                    )
+                    if front.get("ok"):
+                        result.pop("note", None)
             if result.get("started"):
                 app_id, display = result["started"]
                 LOGGER.info("Operator waits for the started app's window")

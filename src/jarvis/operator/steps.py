@@ -271,6 +271,9 @@ class GovernedSteps:
             }
             if not front.get("ok"):
                 out["note"] = str(front.get("reason") or front.get("status"))[:200]
+                if front.get("status") == "app_not_running":
+                    # Started, but its window is not there yet.
+                    out["opening"] = (out["app_id"], display)
             return out
         reason = str(result.reason or "the app could not be opened")[:300]
         out = {

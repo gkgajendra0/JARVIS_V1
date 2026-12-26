@@ -101,8 +101,8 @@ async def run(runtime, brain, goal, handoff=None, answer=None):
 
     async def announce(text):
         said.append(text)
-        if answer is not None and task.waiting_for_answer():
-            task.answer(answer)
+        if answer is not None and task.report.state == "waiting":
+            asyncio.get_running_loop().call_soon(task.answer, answer)
 
     task = OperatorTask(
         goal,
@@ -567,3 +567,37 @@ def test_language_hint_is_off_by_default_and_checked(monkeypatch):
     monkeypatch.setenv(LANGUAGES_ENV, "English please")
     with pytest.raises(ValueError, match=LANGUAGES_ENV):
         spoken_languages()
+
+
+@pytest.mark.asyncio
+async def test_an_opened_app_is_given_time_to_show_its_window(store, monkeypatch):
+    # Owner PC, 26 Dec: VODKA was starting, and JARVIS asked what "Vodka" is.
+    order = []
+
+    async def open_app(self, name):
+        order.append("open")
+        return {
+            "ok": True,
+            "status": "succeeded",
+            "app": "Steam",
+            "app_id": "steam",
+            "note": "app_not_running",
+            "opening": ("steam", "Steam"),
+        }
+
+    async def shown(self, app_id, display):
+        order.append("look")
+        return order.count("look") > 1
+
+    async def step(self, args):
+        if args["action"] == "activate":
+            order.append("front")
+        return {"ok": True, "status": "succeeded"}
+
+    monkeypatch.setattr(GovernedSteps, "open_app", open_app)
+    monkeypatch.setattr(GovernedSteps, "shown", shown)
+    monkeypatch.setattr(GovernedSteps, "step", step)
+    brain = Brain({"action": "open_app", "app": "Steam"})
+    await run(Runtime(), brain, "start a game in steam")
+    assert order[:4] == ["open", "look", "look", "front"]
+    assert "app_not_running" not in brain.prompts[1]
