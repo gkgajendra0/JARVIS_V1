@@ -23,11 +23,15 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.authority.spoken_confirmation import is_spoken_no, is_spoken_yes
+from jarvis.capabilities.desktop_interact import blocked_term, blocked_terms
 from jarvis.operator.brain import BrainError, OperatorBrain, SpendLimitReached
 from jarvis.operator.handoff import APP_OPERATIONS, Handoff
 from jarvis.operator.lessons import lesson_store, name_in, usable_name
 
 LOGGER = logging.getLogger(__name__)
+
+_REFUSED_CONTROL = "is outside interactive desktop control"
+_PRESSES_A_BUTTON = re.compile(r"\b(enter|return|space)\b", re.IGNORECASE)
 
 MAX_STEPS = 30
 MAX_SECONDS = 300.0
@@ -114,7 +118,9 @@ Rules:
   message, so never press ENTER to pick a search result there; ENTER only to send the goal's message.
 - Sending, saving, deleting and closing tabs need the owner's yes: JARVIS asks them itself when you do it.
   Never ask for that yourself, and never send or post anything the goal did not ask for.
-- Never type passwords, never pay, sign in, install or change settings.
+- Never type passwords, never pay, sign in, install or change settings. If the goal is one of these, fail and
+  say it is JARVIS's own safety rule. Never blame the PC, Windows or administrator rights unless the screen
+  says so. Never try another way to a button JARVIS refused.
 - If an action failed, read why and try another way; after 3 failed ways, fail with the reason.
 - OWNER SAID lines are the owner speaking during the task: follow them; they change or narrow the goal.
   OWNER SAID TO JARVIS lines may be about something else that JARVIS handles itself (closing an app,
@@ -252,6 +258,7 @@ class OperatorTask:
         self._window_wait = window_wait_seconds
         self._shown_app = ""  # the app opened last, its window verified
         self._steered: list[str] = []
+        self._refused_control = ""  # the button JARVIS's rule last refused
         self._worked_in_app = False  # clicked or typed: needs its own evidence
 
     # -- owner input ---------------------------------------------------------
@@ -634,7 +641,22 @@ class OperatorTask:
             value = action.get(key)
             if value not in (None, ""):
                 args[key] = str(value)
+        if self._refused_control and (
+            name == "click_point"
+            or (name == "press_keys" and _PRESSES_A_BUTTON.search(args.get("keys", "")))
+        ):
+            # A refused button must not be pressed with the keyboard instead
+            # (owner PC, 26 Dec: DOWN, ENTER opened the "Uninstall" question).
+            self._notes.append(
+                f"{name}: NOT DONE - JARVIS's safety rule refused "
+                f"{self._refused_control!r}; no other way to it is allowed"
+            )
+            return False
         result = await self._steps.step(args)
+        if _REFUSED_CONTROL in str(result.get("reason") or ""):
+            return await self._refused(result)
+        if result.get("ok") and name in {"click", "open_app"}:
+            self._refused_control = ""
         if result.get("status") == "confirmation_required":
             result = await self._confirm(args, result)
             if result is None:
@@ -645,6 +667,26 @@ class OperatorTask:
         if name == "click_point" and result.get("image"):
             return self._screen_from_look(result)
         return bool(result.get("ok"))
+
+    async def _refused(self, result: dict[str, Any]) -> bool:
+        """JARVIS's own rule keeps this button for the owner: say exactly that."""
+
+        reason = str(result["reason"])
+        control = reason.split(_REFUSED_CONTROL)[0].rsplit(":", 1)[-1].strip(" '\"")
+        self._refused_control = control[:60] or "this button"
+        self._notes.append(
+            f"REFUSED: JARVIS's own safety rule keeps {self._refused_control!r} for "
+            "the owner. It is not a PC setting and not about administrator rights"
+        )
+        LOGGER.info("Operator refused by JARVIS's rule | %s", self._refused_control)
+        if blocked_term(self._refused_control) in blocked_terms(self.goal):
+            # The refused button is the goal itself: nothing else can help.
+            await self._finish(
+                "failed",
+                f"My own safety rule does not let me press {self._refused_control}. "
+                "Please press it yourself.",
+            )
+        return False
 
     async def _confirm(
         self, args: dict[str, Any], result: dict[str, Any]

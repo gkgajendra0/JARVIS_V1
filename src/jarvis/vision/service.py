@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import queue
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -25,6 +26,20 @@ _TRACK_LOSS_SECONDS = 2.0
 _TRACKER_REFERENCE_FPS = 30.0
 FramePairTap = Callable[[CapturedFrame, VisionSnapshot], None]
 PerceptionFpsProvider = Callable[[], float]
+
+
+_CAMERA_RETRY_SECONDS = 5.0
+
+
+def _release_unused_gpu_memory() -> None:
+    """Give cached graphics memory back to the game (the models stay loaded)."""
+
+    torch = sys.modules.get("torch")
+    try:
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        LOGGER.debug("Unused graphics memory could not be released", exc_info=True)
 
 
 class VisionService:
@@ -65,6 +80,10 @@ class VisionService:
         self._snapshot_lock = RLock()
         self._lifecycle_lock = RLock()
         self._stop_requested = Event()
+        self._pause_requested = Event()
+        self._pause_program = ""
+        # Told True when the camera pauses and False when it works again.
+        self.pause_observer: Callable[[bool, str], None] | None = None
         self._thread: Thread | None = None
         self._observer_thread: Thread | None = None
         self._evidence_thread: Thread | None = None
@@ -78,6 +97,21 @@ class VisionService:
     def running(self) -> bool:
         thread = self._thread
         return bool(thread is not None and thread.is_alive())
+
+    @property
+    def paused(self) -> bool:
+        """The camera is off on purpose, until ``resume``."""
+
+        return self._pause_requested.is_set()
+
+    def pause(self, program: str = "") -> None:
+        """Switch the camera and all image work off; returns at once."""
+
+        self._pause_program = program
+        self._pause_requested.set()
+
+    def resume(self) -> None:
+        self._pause_requested.clear()
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -165,6 +199,9 @@ class VisionService:
             "active_source": self.runtime.active_camera_source_name,
             "available_sources": list(self.runtime.available_camera_sources),
         }
+        report["paused"] = self.paused
+        if self.paused:
+            report["paused_for"] = self._pause_program
         return report
 
     def switch_camera_source(self, source_name: str) -> dict[str, object]:
@@ -248,6 +285,9 @@ class VisionService:
     def _run_loop(self) -> None:
         try:
             while not self._stop_requested.is_set():
+                if self._pause_requested.is_set():
+                    self._stay_paused()
+                    continue
                 cycle_started = time.monotonic()
                 with self._runtime_lock:
                     snapshot = self.runtime.process_once(
@@ -282,6 +322,49 @@ class VisionService:
             finally:
                 self.diagnostics.set_running(False)
                 self._stop_requested.set()
+
+    def _stay_paused(self) -> None:
+        """Camera off until ``resume``; then on again, however long that takes."""
+
+        with self._runtime_lock:
+            self.runtime.suspend()
+        with self._snapshot_lock:
+            self._latest_snapshot = None
+        self._clear_evidence_queue()
+        _release_unused_gpu_memory()
+        self._tell_pause(True)
+        reported = False
+        while not self._stop_requested.is_set():
+            if self._pause_requested.is_set():
+                self._stop_requested.wait(0.2)
+                continue
+            try:
+                with self._runtime_lock:
+                    self.runtime.start()
+            except RuntimeError as exc:
+                # Another program may be using the camera now.
+                if not reported:
+                    LOGGER.warning("Camera cannot return yet; trying again | %s", exc)
+                    reported = True
+                self._stop_requested.wait(_CAMERA_RETRY_SECONDS)
+                continue
+            self._tell_pause(False)
+            return
+
+    def _tell_pause(self, paused: bool) -> None:
+        self.diagnostics.record_action(
+            code="vision_paused" if paused else "vision_resumed",
+            message=(
+                "Vision is paused while a heavy program uses the PC."
+                if paused
+                else "Vision is working again."
+            ),
+        )
+        if self.pause_observer is not None:
+            try:
+                self.pause_observer(paused, self._pause_program)
+            except Exception:
+                LOGGER.exception("Vision pause observer failed")
 
     def _current_minimum_process_interval_seconds(self) -> float:
         provider = self._perception_fps_provider
@@ -330,6 +413,9 @@ class VisionService:
         last_frame_id: int | None = None
         try:
             while not self._stop_requested.is_set():
+                if self._pause_requested.is_set():
+                    self._stop_requested.wait(0.1)
+                    continue
                 frame = self.runtime.latest_camera_frame(
                     after_frame_id=last_frame_id,
                     timeout_seconds=0.05,
@@ -369,6 +455,9 @@ class VisionService:
         last_frame_id: int | None = None
         try:
             while not self._stop_requested.is_set():
+                if self._pause_requested.is_set():
+                    self._stop_requested.wait(0.1)
+                    continue
                 frame = self.runtime.latest_camera_frame(
                     after_frame_id=last_frame_id,
                     timeout_seconds=0.05,

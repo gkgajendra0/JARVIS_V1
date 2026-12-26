@@ -123,7 +123,7 @@ def attach_diagnostics_projection(
             if not isinstance(camera, dict):
                 camera = {}
             return {
-                "running": vision_service.running,
+                "running": vision_service.running and not report.get("paused"),
                 "active_source": camera.get("active_source"),
                 "available_sources": camera.get("available_sources", []),
             }

@@ -265,10 +265,19 @@ def blocked_control(element: EngineElement) -> str:
     label = " ".join(
         part for part in (element.name, element.description) if part
     ).casefold()
-    for term in BLOCKED_CONTROL_TERMS:
-        if _named(term, label):
-            return term
-    return ""
+    return blocked_term(label)
+
+
+def blocked_term(label: str) -> str:
+    return next(
+        (term for term in BLOCKED_CONTROL_TERMS if _named(term, label.casefold())), ""
+    )
+
+
+def blocked_terms(text: str) -> set[str]:
+    """Every never-allowed term these words name."""
+
+    return {term for term in BLOCKED_CONTROL_TERMS if _named(term, text.casefold())}
 
 
 def control_consequence(name: str, description: str = "") -> str:

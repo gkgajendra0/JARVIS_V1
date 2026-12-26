@@ -215,6 +215,29 @@ class VisionRuntime:
         self._camera.start()
         self._started = True
 
+    def suspend(self) -> None:
+        """Release the camera and forget what was seen; the models stay loaded.
+
+        ``start`` opens the camera again. (``close`` is final: it also ends the
+        head detector.)
+        """
+
+        if not self._started:
+            return
+        self.clear_target()
+        try:
+            self._camera.close()
+        finally:
+            self._started = False
+            self._last_frame_id = None
+            self._latest_frame = None
+            self._latest_tracks = []
+            self._latest_heads = []
+            if self._head_confirmation_gate is not None:
+                self._head_confirmation_gate.reset()
+            if self._tracker_factory is not None:
+                self._tracker = self._tracker_factory()
+
     def lock(self, track_id: int) -> TargetState:
         track = next(
             (

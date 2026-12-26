@@ -601,3 +601,40 @@ async def test_an_opened_app_is_given_time_to_show_its_window(store, monkeypatch
     await run(Runtime(), brain, "start a game in steam")
     assert order[:4] == ["open", "look", "look", "front"]
     assert "app_not_running" not in brain.prompts[1]
+
+
+UNINSTALL = "'Uninstall' is outside interactive desktop control"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_button_is_named_honestly_and_not_worked_around(
+    store, monkeypatch
+):
+    # Owner PC, 26 Dec: "Uninstall" was refused, then opened with DOWN + ENTER,
+    # and the owner was told about "administrator permissions".
+    keys = []
+
+    async def step(self, args):
+        if args["action"] == "click":
+            return {"ok": False, "status": "invalid", "reason": UNINSTALL}
+        if args["action"] == "press_keys":
+            keys.append(args["keys"])
+        return {"ok": True, "status": "succeeded"}
+
+    monkeypatch.setattr(GovernedSteps, "step", step)
+    click = {"action": "click", "element": "r1"}
+    enter = {"action": "press_keys", "keys": "ENTER"}
+    report, _ = await run(Runtime(), Brain(click, enter), "uninstall BlueStacks")
+    assert report.state == "failed"
+    assert report.summary == (
+        "My own safety rule does not let me press Uninstall. Please press it yourself."
+    )
+    assert keys == []
+
+    # Another goal goes on, but not through that button.
+    down = {"action": "press_keys", "keys": "DOWN"}
+    brain = Brain(click, down, enter)
+    await run(Runtime(), brain, "find BlueStacks")
+    assert keys == ["DOWN"]
+    assert "not about administrator rights" in brain.prompts[1]
+    assert "press_keys: NOT DONE" in brain.prompts[3]

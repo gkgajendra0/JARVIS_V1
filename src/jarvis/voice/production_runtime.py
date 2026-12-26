@@ -103,6 +103,7 @@ from jarvis.vision.health_observers import (
     NativeTrackingHealthObserver,
     VisionFrameHealthTap,
     compose_frame_pair_taps,
+    vision_pause_health,
 )
 from jarvis.vision.native_owner_tracking import (
     SourceGatedNativeTrackingObserver,
@@ -357,6 +358,9 @@ def build_production_voice_runtime(
         if config.vision_enabled
         else None
     )
+
+    if vision_service is not None and self_awareness is not None:
+        vision_service.pause_observer = vision_pause_health(self_awareness)
 
     routing_runtime = (
         build_production_routing_runtime(config)
@@ -816,6 +820,7 @@ def build_production_voice_runtime(
         ),
         local_status_speech=OwnVoiceStatus(own_voice) if own_voice else None,
         own_voice=own_voice,
+        auto_pause_vision=tool_allowlist is None,
         startup_readiness_waiter=(
             tracking_observer.wait_for_startup_lock
             if tracking_observer is not None

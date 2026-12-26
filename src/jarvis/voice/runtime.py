@@ -184,7 +184,9 @@ class VoiceRuntimeController:
         tool_allowlist: frozenset[str] | None = None,
         session_audio_tap: Callable | None = None,
         own_voice: OwnVoice | None = None,
+        auto_pause_vision: bool = False,
     ) -> None:
+        self._auto_pause_vision = auto_pause_vision
         # JARVIS's own sentences in JARVIS's own voice; None: only the
         # conversation's model (and the Windows voice) can speak them.
         self._own_voice = own_voice
@@ -788,6 +790,7 @@ class VoiceRuntimeController:
     async def run(self) -> None:
         self.audio.set_overflow_handler(self._on_audio_overflow)
         vision_started = False
+        load_guard = None
         control_task: asyncio.Task[None] | None = None
         try:
             if self._dev_control is not None:
@@ -806,6 +809,17 @@ class VoiceRuntimeController:
                 await asyncio.to_thread(self._vision_service.start)
                 vision_started = True
                 LOGGER.info("JARVIS integrated vision is active in SAFE mode")
+                if self._auto_pause_vision:
+                    from jarvis.performance.load_guard import build_load_guard
+
+                    load_guard = await asyncio.to_thread(
+                        build_load_guard, self._vision_service
+                    )
+                    if load_guard is not None:
+                        load_guard.start()
+                        LOGGER.info(
+                            "The camera pauses while the PC is under heavy load"
+                        )
                 paired_source = self._active_speaker_av_source
                 if paired_source is not None:
                     if paired_source.pipeline_clock_name != "GstAudioSrcClock":
@@ -941,6 +955,8 @@ class VoiceRuntimeController:
                 except Exception:
                     LOGGER.exception("JARVIS scripted speech did not shut down cleanly")
             await self.audio.aclose()
+            if load_guard is not None:
+                await asyncio.to_thread(load_guard.stop)
             if vision_started and self._vision_service is not None:
                 try:
                     await asyncio.to_thread(self._vision_service.stop)
