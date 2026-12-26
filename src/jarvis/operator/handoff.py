@@ -49,7 +49,7 @@ def handoff_for(
 
     if operation not in APP_OPERATIONS or result.get("ok") or not said.strip():
         return None
-    if result.get("planning_failure") or result.get("superseded_by_newer_request"):
+    if result.get("superseded_by_newer_request"):
         return None
     if list(ledger):
         return None  # something ran, or may have
@@ -64,7 +64,11 @@ def handoff_for(
     if status == "clarification_required":
         if tried or not str(result.get("reason") or "").startswith(UNGROUNDED):
             return None
-    elif status not in {"failed", "unavailable", "incomplete"} or not tried:
+    elif status not in {"failed", "unavailable", "incomplete"}:
+        return None
+    elif not tried and not result.get("planning_failure"):
+        # Nothing was even tried: only a planner that was down or too slow is
+        # a reason for the operator, which plans with another model.
         return None
     name = str(app or "")
     return Handoff(

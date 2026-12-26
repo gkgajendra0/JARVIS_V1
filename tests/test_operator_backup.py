@@ -111,7 +111,9 @@ async def run(runtime, brain, goal, handoff=None, answer=None):
         announce=announce,
         handoff=handoff,
         answer_wait_seconds=0.05,
+        window_wait_seconds=0.02,
     )
+    runtime.task = task
     report = await asyncio.wait_for(task.run(), 5)
     return report, said
 
@@ -267,7 +269,7 @@ def test_only_not_found_is_handed_over():
     assert hand("failed", MISSING, ran=[object()]) is None
     assert hand("failed") is None
     assert hand("denied", MISSING) is None
-    assert hand("failed", MISSING, planning_failure="timeout") is None
+    assert hand("failed", planning_failure="timeout").name == "fifa"
     assert hand("clarification_required", reason="other") is None
     assert hand("failed", MISSING, operation="send_message") is None
 
@@ -414,3 +416,154 @@ async def test_a_busy_operator_is_not_given_a_second_job(world, service):
     service._busy = True
     assert (await world.say("close notepad"))["status"] == "failed"
     assert service.goals == []
+
+
+# --- owner PC run, 26 Dec 2026 --------------------------------------------------
+
+
+def started_then_shown(title="FC26"):
+    runtime = Runtime(
+        open_app=SimpleNamespace(
+            ok=False,
+            status=CapabilityStatus.UNAVAILABLE,
+            reason=f"Rocket League {STARTED} appeared yet; wait for it",
+            data={},
+        )
+    )
+    looks = iter([[], [{"title": title, "pid": 7}]])
+    execute = runtime.execute_operation
+
+    def run_operation(*, operation, parameters, **kwargs):
+        if operation == "list_windows":
+            return SimpleNamespace(
+                ok=True, data={"windows": next(looks, [{"title": title, "pid": 7}])}
+            )
+        return execute(operation=operation, parameters=parameters, **kwargs)
+
+    runtime.execute_operation = run_operation
+    return runtime
+
+
+@pytest.mark.asyncio
+async def test_a_slow_game_is_watched_without_asking_the_brain_again(
+    store, monkeypatch
+):
+    monkeypatch.setattr(
+        "jarvis.capabilities.windows_native._owned_by",
+        lambda app_id, pid, _title: (app_id, pid) == (GAME.app_id, 7),
+    )
+    brain = Brain(
+        {"action": "open_app", "app": "Rocket League"},
+        {"action": "done", "summary": "Playing.", "evidence": "Rocket League"},
+    )
+    report, said = await run(started_then_shown(), brain, "let's play car football")
+    assert report.state == "done"
+    assert said == ["Rocket League is open."]
+    assert report.brain_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_an_open_app_is_no_proof_of_anything_else(store):
+    opened = SimpleNamespace(
+        ok=True,
+        status=CapabilityStatus.SUCCEEDED,
+        reason=None,
+        data={"app": {"display_name": "Steam", "app_id": "steam"}},
+    )
+    claim = {"action": "done", "summary": "Sent.", "evidence": "message delivered"}
+    brain = Brain({"action": "open_app", "app": "Steam"}, claim, claim, claim)
+    report, _ = await run(Runtime(open_app=opened), brain, "message Ravi on Steam")
+    assert report.state == "unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_close_said_while_finishing_is_not_lost_and_not_asked_twice(store):
+    opened = SimpleNamespace(
+        ok=True,
+        status=CapabilityStatus.SUCCEEDED,
+        reason=None,
+        data={"app": {"display_name": "Rocket League", "app_id": GAME.app_id}},
+    )
+    runtime = Runtime(open_app=opened)
+    done = {"action": "done", "summary": "Open.", "evidence": "Rocket League"}
+    brain = Brain(
+        {"action": "open_app", "app": "Rocket League"},
+        done,
+        {"action": "close_app", "app": "Rocket League"},
+        done,
+    )
+    ask = brain.ask
+
+    def speak_during_done(system, text, image):
+        reply = ask(system, text, image)
+        if len(brain.prompts) == 2:
+            runtime.task.steer("Okay, then close Rocket League.")
+        return reply
+
+    brain.ask = speak_during_done
+    _, said = await run(runtime, brain, "play Rocket League")
+    assert runtime.ran == [
+        ("open_app", "Rocket League"),
+        ("close_app", "Rocket League"),
+    ]
+    assert said == ["Rocket League is closed."]
+
+
+@pytest.mark.asyncio
+async def test_a_plain_close_given_to_the_operator_is_not_asked_again(store):
+    runtime = Runtime()
+    close = {"action": "close_app", "app": "Steam"}
+    _, said = await run(
+        runtime, Brain(close, {"action": "done"}), "Jarvis, close Steam"
+    )
+    assert runtime.ran == [("close_app", "Steam")]
+    assert said == ["Steam is closed."]
+    runtime = Runtime()
+    _, said = await run(runtime, Brain(close), "don't close Steam", answer="no")
+    assert said[0] == "Should I close Steam?"
+    assert runtime.ran == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_name_skips_the_slow_planner(world, service):
+    # world.planner fails the test if the cloud planner is called.
+    result = await world.say("close my number machine")
+    assert result["status"] == "handed_to_operator"
+    assert service.goals[0][1].name == "number machine"
+    assert world.planner.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "operation"),
+    [
+        ("Maximize Notepad.", "maximize_window"),
+        ("Jarvis, minimise notepad please", "minimize_window"),
+        ("notepad maximize kar do", "maximize_window"),
+        ("restore Notepad", "restore_window"),
+    ],
+)
+def test_window_commands_need_no_planner(text, operation):
+    from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+    command = parse_canonical_command(text)
+    assert (command.operation, command.parameters) == (operation, {"app": "notepad"})
+
+
+def test_not_a_window_command():
+    from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+    for text in ("don't maximize notepad", "maximize it", "maximize"):
+        command = parse_canonical_command(text)
+        assert command is None or command.kind != "action"
+
+
+def test_language_hint_is_off_by_default_and_checked(monkeypatch):
+    from jarvis.voice.livekit_session import LANGUAGES_ENV, spoken_languages
+
+    monkeypatch.delenv(LANGUAGES_ENV, raising=False)
+    assert spoken_languages() == []
+    monkeypatch.setenv(LANGUAGES_ENV, "en-IN, hi-IN")
+    assert spoken_languages() == ["en-IN", "hi-IN"]
+    monkeypatch.setenv(LANGUAGES_ENV, "English please")
+    with pytest.raises(ValueError, match=LANGUAGES_ENV):
+        spoken_languages()

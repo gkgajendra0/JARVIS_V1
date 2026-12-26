@@ -630,6 +630,7 @@ class WindowSnapshot:
             "iconic": self.iconic,
             "zoomed": self.zoomed,
             "foreground": self.foreground,
+            "pid": self.pid,
         }
 
 
@@ -684,6 +685,31 @@ def _other_app_tab(needle: str, window: WindowSnapshot) -> bool:
     if browser is None or _words(needle) in browser:
         return False
     return _words(window.title).endswith(browser)
+
+
+def _owned_by(app_id: str, pid: int, title: str) -> bool:
+    """Windows itself reports that this window's process is this app."""
+
+    if not app_id or not pid:
+        return False
+    identity = process_identity(pid, title=title)
+    if identity is None:
+        return False
+    program = ntpath.basename(identity.image_path).casefold()
+    if not identity.aumid and program in _SHARED_PROGRAMS:
+        return False
+    return identity_matches_app(app_id, identity) is True
+
+
+def window_shows_app(app_id: str, name: str, window: dict[str, Any]) -> bool:
+    """Strong evidence only: the app's own process, or its name as whole title."""
+
+    title = str(window.get("title") or "")
+    if title == "Program Manager":
+        return False
+    return _owned_by(app_id, int(window.get("pid") or 0), title) or (
+        bool(_words(name)) and _words(title) == _words(name)
+    )
 
 
 def _words(value: object) -> str:
@@ -750,20 +776,6 @@ class PyWin32WindowBackend:
             LOGGER.debug("Window target identity unknown | reason=%s", exc)
             return ""
 
-    @staticmethod
-    def _owned_by(app_id: str, window: WindowSnapshot) -> bool:
-        """Windows itself reports that this window's process is this app."""
-
-        if not app_id or not window.pid:
-            return False
-        identity = process_identity(window.pid, title=window.title)
-        if identity is None:
-            return False
-        program = ntpath.basename(identity.image_path).casefold()
-        if not identity.aumid and program in _SHARED_PROGRAMS:
-            return False
-        return identity_matches_app(app_id, identity) is True
-
     def _matching(self, app: str) -> list[WindowSnapshot]:
         """This app's windows, on the best evidence there is.
 
@@ -778,7 +790,7 @@ class PyWin32WindowBackend:
             raise NativeWindowsError("window target app must not be empty")
         windows = [w for w in self.list_windows() if w.title != "Program Manager"]
         app_id = self._app_id(app)
-        owned = [item for item in windows if self._owned_by(app_id, item)]
+        owned = [item for item in windows if _owned_by(app_id, item.pid, item.title)]
         if owned:
             return owned
         named = [
@@ -795,11 +807,10 @@ class PyWin32WindowBackend:
     def is_open(self, app: str) -> bool:
         """Strong evidence only: the app's own process, or its name as title."""
 
-        app_id, words = self._app_id(app), _words(app)
+        app_id = self._app_id(app)
         return any(
-            self._owned_by(app_id, item) or _words(item.title) == words
+            window_shows_app(app_id, app, item.payload())
             for item in self.list_windows()
-            if item.title != "Program Manager"
         )
 
     def snapshot(self, app: str) -> WindowSnapshot:

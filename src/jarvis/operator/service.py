@@ -81,7 +81,13 @@ class OperatorService:
     # -- the goal ----------------------------------------------------------------
 
     def busy(self) -> bool:
-        return self._runner is not None and not self._runner.done()
+        """Working on a goal; a finished task that is still speaking is not."""
+
+        return (
+            self._runner is not None
+            and not self._runner.done()
+            and not (self._task is not None and self._task.report.finished())
+        )
 
     def start(self, goal: str, *, handoff: Handoff | None = None) -> dict[str, Any]:
         goal = " ".join(str(goal).split())[:1500]
@@ -122,7 +128,14 @@ class OperatorService:
     def steer(self, words: str) -> dict[str, Any]:
         task = self._task
         if not self.busy() or task is None:
-            return {"ok": False, "status": "idle"}
+            return {
+                "ok": False,
+                "status": "idle",
+                "guidance": (
+                    "The operator already finished; nothing was passed on. If the "
+                    "user asked for something new, start it now."
+                ),
+            }
         if task.waiting_for_answer():
             task.answer(words)
             return {"ok": True, "status": "answered"}

@@ -24,6 +24,7 @@ from typing import Any
 
 from jarvis.authority.spoken_confirmation import BROKER
 from jarvis.authority.types import ActionOrigin
+from jarvis.operator.handoff import STARTED
 from jarvis.voice.atomic_worker import run_atomic_worker
 from jarvis.voice.hands_transaction import LeaseAwareCapabilityRuntime
 
@@ -215,6 +216,28 @@ class GovernedSteps:
             "reason": reason,
         }
 
+    async def shown(self, app_id: str, display_name: str) -> bool:
+        """Whether this app has a window now (Windows' own list, governed read)."""
+
+        if not self.conversation.active():
+            return False
+        from jarvis.capabilities.windows_native import window_shows_app
+
+        runtime = LeaseAwareCapabilityRuntime(self._runtime, self.conversation.active)
+        result = await run_atomic_worker(
+            runtime.execute_operation,
+            session_id=self.session_id,
+            operation="list_windows",
+            parameters={},
+            origin=ActionOrigin.DIRECT_USER,
+        )
+        rows = (result.data or {}).get("windows") if result.ok else None
+        return any(
+            window_shows_app(app_id, display_name, row)
+            for row in rows or ()
+            if isinstance(row, dict)
+        )
+
     async def open_app(self, name: str) -> dict[str, Any]:
         """Open (or bring forward) an installed app through the governed lifecycle."""
 
@@ -249,8 +272,14 @@ class GovernedSteps:
             if not front.get("ok"):
                 out["note"] = str(front.get("reason") or front.get("status"))[:200]
             return out
-        return {
+        reason = str(result.reason or "the app could not be opened")[:300]
+        out = {
             "ok": False,
             "status": getattr(result.status, "value", str(result.status)),
-            "reason": str(result.reason or "the app could not be opened")[:300],
+            "reason": reason,
         }
+        if STARTED in reason:
+            found = await self.installed(str(name)[:160])
+            if found is not None:
+                out["started"] = found
+        return out

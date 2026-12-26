@@ -29,6 +29,7 @@ from jarvis.conversation import (
 )
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
+from jarvis.operator.handoff import UNGROUNDED
 from jarvis.performance import stages as perf_timing
 from jarvis.voice.execution_context import (
     ExecutedAction,
@@ -48,7 +49,7 @@ from jarvis.voice.hands_fast_path import (
     execute_fast_hint,
     normalize_fast_action,
 )
-from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
+from jarvis.voice.hands_orchestrator import _TARGET_QUESTION, VoiceHandsOrchestrator
 from jarvis.voice.hands_proposals import (
     admit,
     bind,
@@ -1619,6 +1620,13 @@ class HandsGoalAgentTools:
         self._remember_outcome(generation, result)
         return result
 
+    @staticmethod
+    def _operator_free() -> bool:
+        from jarvis.operator.service import operator_service
+
+        service = operator_service()
+        return service is not None and not service.busy()
+
     def _hand_to_operator(
         self,
         result: dict[str, object],
@@ -1965,6 +1973,19 @@ class HandsGoalAgentTools:
             if redirect is not None:
                 self._log_goal_latency("in_app_redirect", total_started, claim_ms)
                 return redirect
+
+            unknown_app = str(getattr(orchestrator, "fast_target_error", ""))
+            if (
+                command is not None
+                and command.kind == "action"
+                and unknown_app.startswith(UNGROUNDED)
+                and self._operator_free()
+            ):
+                # A plain app command with a name JARVIS does not know. The Hands
+                # planner can only ask back, after two cloud calls (owner PC,
+                # 26 Dec 2026: 12 s, then a timeout); the operator can find out.
+                self._log_goal_latency("unknown_app_name", total_started, claim_ms)
+                return self._clarification(_TARGET_QUESTION, unknown_app, turn)
 
             planner_kwargs: dict[str, object] = {}
             if (

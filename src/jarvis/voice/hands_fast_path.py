@@ -274,6 +274,8 @@ async def normalize_fast_action(
             operation,
             exc,
         )
+        # Lets the caller tell "no such app name" from any other refusal.
+        orchestrator.fast_target_error = str(exc)
         return None
 
 

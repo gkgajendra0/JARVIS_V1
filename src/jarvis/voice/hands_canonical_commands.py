@@ -56,6 +56,7 @@ WAKE_VOCATIVES = frozenset(
         "jueves",
         "jardín",
         "jardin",
+        "llaves",  # owner PC, 26 Dec 2026: "llaves close FIFA"
         "जार्विस",
         "जारविस",
         "जर्विस",
@@ -73,6 +74,7 @@ _LEADING_FILLERS = frozenset(
         "alright",
         "so",
         "now",
+        "then",  # "Okay, then close FIFA."
         "please",
         "achha",
         "acha",
@@ -369,6 +371,19 @@ _CLOSE_SUFFIX = (
     r"बन्द\s+कर\s+दो|क्लोज़?\s+करो|क्लोज़?\s+कर\s+दो)"
 )
 
+_WINDOW_VERBS = tuple(
+    (
+        operation,
+        rf"(?:{verb})",
+        rf"(?:{verb})\s+(?:karo|kar\s+do|kardo|करो|कर\s+दो)",
+    )
+    for operation, verb in (
+        ("maximize_window", r"maximi[sz]e|मैक्सिमाइज़?"),
+        ("minimize_window", r"minimi[sz]e|मिनिमाइज़?"),
+        ("restore_window", r"restore"),
+    )
+)
+
 _NUMBER_WORDS = {
     "zero": 0,
     "one": 1,
@@ -647,6 +662,7 @@ def _match_app(text: str) -> CanonicalCommand | None:
     for operation, prefix, suffix in (
         ("open_app", _OPEN_PREFIX, _OPEN_SUFFIX),
         ("close_app", _CLOSE_PREFIX, _CLOSE_SUFFIX),
+        *_WINDOW_VERBS,
     ):
         match = re.fullmatch(rf"{prefix}\s+(?P<app>.+)", text) or re.fullmatch(
             rf"(?P<app>.+?)\s+(?:ko\s+)?{suffix}", text

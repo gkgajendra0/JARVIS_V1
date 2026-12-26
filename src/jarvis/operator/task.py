@@ -218,6 +218,7 @@ class OperatorTask:
         max_seconds: float = MAX_SECONDS,
         answer_wait_seconds: float = ANSWER_WAIT_SECONDS,
         handoff: Handoff | None = None,
+        window_wait_seconds: float = 75.0,
     ) -> None:
         self.goal = goal
         self.report = OperatorReport(goal=goal)
@@ -241,6 +242,9 @@ class OperatorTask:
         self._names = ""
         self._opened: dict[str, tuple[str, str]] = {}  # name said -> app
         self._window_proof = ""  # the last step: a window change JARVIS verified
+        self._window_wait = window_wait_seconds
+        self._shown_app = ""  # the app opened last, its window verified
+        self._steered: list[str] = []
         self._worked_in_app = False  # clicked or typed: needs its own evidence
 
     # -- owner input ---------------------------------------------------------
@@ -249,6 +253,7 @@ class OperatorTask:
         words = " ".join(str(words).split())[:500]
         if words and words not in self._owner_said:
             self._owner_said.append(words)
+            self._steered.append(words.split(" (meaning: ", 1)[0])
             for heard in list(self._heard):
                 if heard in words:
                     self._heard.remove(heard)
@@ -388,6 +393,34 @@ class OperatorTask:
                 called, app_id=app_id, display_name=display, confirmed=confirmed
             )
 
+    async def _asked_to_close(self, app_id: str) -> bool:
+        """A plain close command in the owner's words that clearly names this app."""
+
+        from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+        for words in (self._words(), *self._steered):
+            command = parse_canonical_command(words)
+            if (
+                command is not None
+                and command.kind == "action"
+                and command.operation == "close_app"
+                and await self._steps.names_app(words, app_id)
+            ):
+                return True
+        return False
+
+    async def _wait_shown(self, app_id: str, display: str) -> bool:
+        """Watch for a started app's window without asking the brain each time."""
+
+        deadline = time.monotonic() + self._window_wait
+        while not self._stopped and not self._owner_said:
+            if await self._steps.shown(app_id, display):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(min(2.0, self._window_wait))
+        return False
+
     async def _window(self, name: str, action: dict[str, Any]) -> bool:
         """Close or resize an app the owner named, or ask them first."""
 
@@ -402,13 +435,8 @@ class OperatorTask:
             return False
         app_id, display = found
         called = self._called(action)
-        asked_for_close = (
-            self._handoff is not None and self._handoff.operation == "close_app"
-        )
         confirmed = False
-        if name == "close_app" and not (
-            asked_for_close and await self._steps.names_app(self._words(), app_id)
-        ):
+        if name == "close_app" and not await self._asked_to_close(app_id):
             # Closing can lose work: an app the owner did not clearly name is
             # closed only on their own yes.
             words = await self._ask_owner(f"Should I close {display}?")
@@ -545,9 +573,20 @@ class OperatorTask:
             return False
         if name == "open_app":
             result = await self._steps.open_app(str(action.get("app") or ""))
+            if result.get("started"):
+                app_id, display = result["started"]
+                LOGGER.info("Operator waits for the started app's window")
+                if await self._wait_shown(app_id, display):
+                    result = {
+                        "ok": True,
+                        "status": "succeeded",
+                        "app": display,
+                        "app_id": app_id,
+                    }
             self._note(name, result, detail=str(action.get("app") or ""))
             if result.get("ok"):
                 called = self._called(action)
+                self._shown_app = str(result["app"])
                 if called and result.get("app_id"):
                     self._opened[called] = (result["app_id"], str(result["app"]))
                 if self._handoff is not None and (
@@ -670,13 +709,31 @@ class OperatorTask:
         return Screen("\n".join(parts), image, " ".join(seen))
 
     async def _done(self, action: dict[str, Any]) -> bool:
+        if self._owner_said:
+            # Said while this was being finished: do it before reporting done.
+            self._notes.append("done: WAIT - the owner just asked for more")
+            return False
         if self._window_proof and not self._worked_in_app:
             # Verified by Windows itself; a closed window leaves nothing to read.
             await self._finish("done", self._window_proof)
             return False
         summary = str(action.get("summary") or "Done.")[:300]
+        shown, claim = self._shown_app, str(action.get("evidence") or "")
+        if (
+            shown
+            and not self._worked_in_app
+            and usable_name(claim)
+            and name_in(claim, shown)
+        ):
+            # The evidence is only that this app is open, and JARVIS verified
+            # that itself; its window title may be written differently ("FC26").
+            await self._finish("done", f"{shown} is open.")
+            return False
         evidence = _norm(str(action.get("evidence") or ""))
         screen = await self._look()
+        if self._owner_said:
+            self._notes.append("done: WAIT - the owner just asked for more")
+            return False
         if evidence and evidence_seen(evidence, _norm(screen.seen)):
             await self._finish("done", summary)
             return False

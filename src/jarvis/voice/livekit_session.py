@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
@@ -184,7 +185,11 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             instructions=build_instructions(
                 default_media_target=config.default_media_target
             ),
-            input_audio_transcription={},
+            input_audio_transcription=(
+                google_types.AudioTranscriptionConfig(language_codes=languages)
+                if (languages := spoken_languages())
+                else {}
+            ),
             output_audio_transcription={},
             **options,
             realtime_input_config=google_types.RealtimeInputConfig(
@@ -230,6 +235,26 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             interrupt_response=True,
         ),
     )
+
+
+LANGUAGES_ENV = "JARVIS_VOICE_LANGUAGES"
+
+
+def spoken_languages() -> list[str]:
+    """Languages the owner speaks, e.g. ``en-IN,hi-IN``; empty: detect per turn.
+
+    Opt-in: Google documents the hint for its live transcription model, not for
+    the conversational Live model, so the default request is unchanged. Without
+    it a short "yes" came back as "Ouais" (owner PC, 26 Dec 2026).
+    """
+
+    codes = [c.strip() for c in os.environ.get(LANGUAGES_ENV, "").split(",")]
+    codes = [c for c in codes if c]
+    if len(codes) > 5 or any(
+        not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", c) for c in codes
+    ):
+        raise ValueError(f"{LANGUAGES_ENV} must list language codes such as en-IN")
+    return codes
 
 
 ENDPOINT_SILENCE_ENV = "JARVIS_GEMINI_SILENCE_MS"
