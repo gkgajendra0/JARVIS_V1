@@ -23,6 +23,8 @@ from typing import Any
 
 from jarvis.authority.spoken_confirmation import is_spoken_no, is_spoken_yes
 from jarvis.operator.brain import BrainError, OperatorBrain, SpendLimitReached
+from jarvis.operator.handoff import APP_OPERATIONS, Handoff
+from jarvis.operator.lessons import lesson_store, name_in, usable_name
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,7 +53,15 @@ DESKTOP_ACTIONS = frozenset(
         "click_point",
     }
 )
-OWN_ACTIONS = frozenset({"open_app", "pause", "ask_owner", "done", "fail"})
+WINDOW_ACTIONS = {
+    "close_app": "close",
+    "maximize": "maximise",
+    "minimize": "minimise",
+    "restore": "restore",
+}
+OWN_ACTIONS = frozenset(
+    {"open_app", "pause", "ask_owner", "done", "fail"} | set(WINDOW_ACTIONS)
+)
 _ARG_NAMES = (
     "app",
     "element",
@@ -74,6 +84,9 @@ Use several actions only when you are sure of the screens in between (e.g. press
 Actions:
 - {"action":"open_app","app":"Google Chrome"}  open an installed app, or bring it to the front if it is already open.
   Work in an app only after opening it this way. The next actions work in the app opened last.
+  Add "called":"fifa" with the owner's own word for the app when it differs from the installed name.
+- {"action":"close_app","app":"EA SPORTS FC 26","called":"fifa"}  close an app. Also "maximize", "minimize" and
+  "restore" for its window. Use the INSTALLED name. Only when the goal asks for it.
 - {"action":"observe"}  list the controls of the app's window (refs such as "r12"). JARVIS observes after every
   change and shows you the result, so you rarely need this.
 - {"action":"find","query":"Search","role":"textbox"}  find controls by words.
@@ -204,6 +217,7 @@ class OperatorTask:
         max_steps: int = MAX_STEPS,
         max_seconds: float = MAX_SECONDS,
         answer_wait_seconds: float = ANSWER_WAIT_SECONDS,
+        handoff: Handoff | None = None,
     ) -> None:
         self.goal = goal
         self.report = OperatorReport(goal=goal)
@@ -222,6 +236,12 @@ class OperatorTask:
         self._stopped = False
         self._done_misses = 0
         self._brain_errors = 0
+        self._handoff = handoff
+        self._names_shown = False
+        self._names = ""
+        self._opened: dict[str, tuple[str, str]] = {}  # name said -> app
+        self._window_proof = ""  # the last step: a window change JARVIS verified
+        self._worked_in_app = False  # clicked or typed: needs its own evidence
 
     # -- owner input ---------------------------------------------------------
 
@@ -298,6 +318,9 @@ class OperatorTask:
         if self.report.finished():
             return
         self.report.state, self.report.summary = state, summary
+        if state == "done":
+            for called, (app_id, display) in self._opened.items():
+                self._learn(called, app_id, display, confirmed=False)
         LOGGER.info(
             "Operator finished | state=%s | steps=%s | brain_calls=%s | cost_usd=%.4f",
             state,
@@ -314,7 +337,113 @@ class OperatorTask:
             or time.monotonic() - self.report.started > self._max_seconds
         )
 
+    # -- app names: what the owner said, and what was learned --------------------
+
+    def _words(self) -> str:
+        """The owner's own words, never JARVIS's reading of them."""
+
+        if self._handoff is not None:
+            return self._handoff.said
+        return self.goal.split("\n(JARVIS understood", 1)[0]
+
+    async def _prepare(self) -> None:
+        store = lesson_store()
+        for lesson in store.matching(self._words())[:3] if store else ():
+            self._notes.append(
+                f"LEARNED EARLIER: when the owner says {lesson.name!r} they mean the "
+                f"installed app {lesson.display_name!r}"
+            )
+        if self._handoff is not None:
+            self._notes.append(
+                f"The quick command to {APP_OPERATIONS[self._handoff.operation]} the app "
+                "could not find it. Work out which app the owner means, then do it."
+            )
+            await self._show_names()
+
+    async def _show_names(self) -> None:
+        if self._names_shown:
+            return
+        self._names_shown = True
+        names = await self._steps.installed_names()
+        if names:
+            self._names = "INSTALLED APPS: " + "; ".join(names)
+
+    def _called(self, action: dict[str, Any]) -> str:
+        """The owner's word for the app, only if they really said it."""
+
+        for name in (
+            str(action.get("called") or ""),
+            self._handoff.name if self._handoff is not None else "",
+        ):
+            if usable_name(name) and name_in(name, self._words()):
+                return name
+        return ""
+
+    def _learn(
+        self, called: str, app_id: str, display: str, *, confirmed: bool
+    ) -> None:
+        store = lesson_store()
+        if store is not None and called and not name_in(called, display):
+            store.learn(
+                called, app_id=app_id, display_name=display, confirmed=confirmed
+            )
+
+    async def _window(self, name: str, action: dict[str, Any]) -> bool:
+        """Close or resize an app the owner named, or ask them first."""
+
+        verb = WINDOW_ACTIONS[name]
+        found = await self._steps.installed(str(action.get("app") or ""))
+        if found is None:
+            await self._show_names()
+            self._notes.append(
+                f"{name} {action.get('app')}: that is not one installed app; use an "
+                "exact name from INSTALLED APPS"
+            )
+            return False
+        app_id, display = found
+        called = self._called(action)
+        asked_for_close = (
+            self._handoff is not None and self._handoff.operation == "close_app"
+        )
+        confirmed = False
+        if name == "close_app" and not (
+            asked_for_close and await self._steps.names_app(self._words(), app_id)
+        ):
+            # Closing can lose work: an app the owner did not clearly name is
+            # closed only on their own yes.
+            words = await self._ask_owner(f"Should I close {display}?")
+            if self._stopped:
+                return False
+            if not (words and is_spoken_yes(words)):
+                if words and not is_spoken_no(words):
+                    self._owner_said.append(words)
+                    self._notes.append(f"close {display}: NOT DONE - no yes")
+                    return False
+                await self._finish("stopped", "")
+                await self._announce(f"Okay, I left {display} open.")
+                return False
+            confirmed = True
+        result = await self._steps.window(name, display)
+        self._note(name, result, detail=display)
+        if not result.get("ok"):
+            return False
+        self._learn(called, app_id, display, confirmed=confirmed)
+        done = {
+            "close": "closed",
+            "maximise": "maximised",
+            "minimise": "minimised",
+            "restore": "restored",
+        }[verb]
+        self._window_proof = f"{display} is {done}."
+        if self._handoff is not None and self._handoff.operation in {
+            name,
+            f"{name}_window",
+        }:
+            await self._finish("done", self._window_proof)
+        return True
+
     async def _loop(self) -> None:
+        await self._prepare()
         screen = await self._look()
         while not self._stopped:
             if self._over_budget():
@@ -334,6 +463,7 @@ class OperatorTask:
             prompt = (
                 f"GOAL (the owner's words): {self.goal}\n\nDONE SO FAR:\n"
                 + ("\n".join(self._notes[-16:]) or "(nothing yet)")
+                + (f"\n\n{self._names}" if self._names else "")
                 + f"\n\nCURRENT SCREEN:\n{screen.text}"
             )
             try:
@@ -405,10 +535,31 @@ class OperatorTask:
                 else f"YOU ASKED: {question} | no answer; do not ask again"
             )
             return False
+        if name in WINDOW_ACTIONS:
+            return await self._window(name, action)
+        self._window_proof = ""
+        if name == "open_app" and (
+            self._handoff is not None and self._handoff.operation == "close_app"
+        ):
+            self._notes.append("open_app: NOT DONE - the owner asked to close an app")
+            return False
         if name == "open_app":
             result = await self._steps.open_app(str(action.get("app") or ""))
             self._note(name, result, detail=str(action.get("app") or ""))
+            if result.get("ok"):
+                called = self._called(action)
+                if called and result.get("app_id"):
+                    self._opened[called] = (result["app_id"], str(result["app"]))
+                if self._handoff is not None and (
+                    self._handoff.operation in {"open_app", "focus_window"}
+                ):
+                    await self._finish("done", f"{result['app']} is open.")
+            elif result.get("status") in {"invalid", "failed"}:
+                # Show the real names instead of letting the brain guess them.
+                await self._show_names()
             return bool(result.get("ok"))
+        if name not in {"observe", "find", "read", "look", "activate"}:
+            self._worked_in_app = True
         args = {"action": name}
         for key in _ARG_NAMES:
             value = action.get(key)
@@ -519,6 +670,10 @@ class OperatorTask:
         return Screen("\n".join(parts), image, " ".join(seen))
 
     async def _done(self, action: dict[str, Any]) -> bool:
+        if self._window_proof and not self._worked_in_app:
+            # Verified by Windows itself; a closed window leaves nothing to read.
+            await self._finish("done", self._window_proof)
+            return False
         summary = str(action.get("summary") or "Done.")[:300]
         evidence = _norm(str(action.get("evidence") or ""))
         screen = await self._look()

@@ -23,6 +23,7 @@ from jarvis.hands.multilingual import (
     has_contextual_reference,
     romanize,
 )
+from jarvis.operator.lessons import lesson_store, name_in
 
 LOGGER = logging.getLogger(__name__)
 
@@ -274,6 +275,30 @@ class AppEntityResolver:
                 )
         return self._resolved(app, source_text)
 
+    def _learned_app(
+        self, query: str, text: str, proposed: InstalledApp | None
+    ) -> InstalledApp | None:
+        """The app the owner once confirmed for the name they just said.
+
+        Checked against the live catalogue by app id. The planner's target must
+        be that app or that very name, so a lesson never redirects anything else.
+        """
+
+        store = lesson_store()
+        for lesson in store.matching(text, confirmed_only=True) if store else ():
+            if proposed is not None and proposed.app_id != lesson.app_id:
+                continue
+            if proposed is None and not name_in(lesson.name, query):
+                continue
+            try:
+                entries = self._catalog.entries()
+            except AppCatalogError:
+                return None
+            for app in entries:
+                if app.app_id == lesson.app_id:
+                    return app
+        return None
+
     def resolve(
         self,
         query: str,
@@ -308,6 +333,10 @@ class AppEntityResolver:
             and renamed_product_named(latest_text, proposed.display_name)
         ):
             return self._resolved(proposed, latest_text)
+        if latest_mentioned is None:
+            learned = self._learned_app(bounded_query, latest_text, proposed)
+            if learned is not None:
+                return self._resolved(learned, latest_text)
         if latest_mentioned is not None:
             app, grounded_from = latest_mentioned
             if proposed is not None and proposed.app_id == app.app_id:

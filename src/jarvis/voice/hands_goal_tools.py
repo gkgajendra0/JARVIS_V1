@@ -1496,7 +1496,12 @@ class HandsGoalAgentTools:
 
             signals = improvement_signals()
             if signals is not None:
-                signals.observe_hands_result(result)
+                # A handed-over request still counts as a quick command that failed.
+                signals.observe_hands_result(
+                    {**result, "status": result["quick_status"]}
+                    if result and result.get("quick_status")
+                    else result
+                )
 
     async def _execute_goal(
         self,
@@ -1589,6 +1594,10 @@ class HandsGoalAgentTools:
             total_started=total_started,
             claim_ms=claim_ms,
         )
+        if self._orchestrator is None and is_current():
+            result = self._hand_to_operator(
+                result, ledger, turn.text, operation_hint, parameters_json
+            )
         self._record_app_outcomes(
             generation, None if self._orchestrator is not None else ledger
         )
@@ -1609,6 +1618,54 @@ class HandsGoalAgentTools:
                 )
         self._remember_outcome(generation, result)
         return result
+
+    def _hand_to_operator(
+        self,
+        result: dict[str, object],
+        ledger: list[CapabilityResult],
+        said: str,
+        operation_hint: str,
+        parameters_json: str,
+    ) -> dict[str, object]:
+        """Let the operator try when a quick app command found no app or window."""
+
+        from jarvis.operator.handoff import handoff_for
+        from jarvis.operator.service import operator_service
+
+        service = operator_service()
+        if service is None or service.busy() or not is_single_request(said):
+            return result
+        command = parse_canonical_command(said)
+        if command is not None and command.kind == "action":
+            operation, app = command.operation, command.parameters.get("app")
+        elif command is None:
+            operation = operation_hint
+            try:
+                app = _decode_fast_parameters(parameters_json).get("app")
+            except (TypeError, ValueError):
+                app = None
+        else:
+            return result
+        handoff = handoff_for(
+            result, ledger, operation=str(operation or ""), app=app, said=said
+        )
+        if handoff is None or not service.start(said, handoff=handoff).get("ok"):
+            return result
+        LOGGER.info("Hands handed to the operator | operation=%s", operation)
+        return {
+            "ok": False,
+            "status": "handed_to_operator",
+            "quick_status": result.get("status"),
+            "execution_outcome": "not_started",
+            "completion_mode": result.get("completion_mode") or "planner",
+            "canonical_user_turn_id": result.get("canonical_user_turn_id"),
+            "guidance": (
+                "The quick way did not find the app, so the operator is now trying "
+                "another way. Say only, in the user's language, that you will try "
+                "another way. It is NOT done yet: never claim it is, and do not call "
+                "a tool again. The operator speaks its question or the result itself."
+            ),
+        }
 
     def _domain_of(self, operation: str) -> str:
         registry = getattr(self._runtime, "hands_registry", None)

@@ -18,6 +18,7 @@ import logging
 from livekit.agents import RunContext, function_tool
 
 from jarvis.conversation import ConversationRole, ConversationSession
+from jarvis.operator.lessons import lesson_store
 from jarvis.operator.service import operator_service
 from jarvis.voice.request_binding import bind_invocation, unbound_invocation_result
 
@@ -25,7 +26,13 @@ LOGGER = logging.getLogger(__name__)
 
 _TRANSCRIPT_WAIT_SECONDS = 4.0
 TOOL_NAMES = frozenset(
-    {"operator_start", "operator_steer", "operator_stop", "operator_status"}
+    {
+        "operator_start",
+        "operator_steer",
+        "operator_stop",
+        "operator_status",
+        "operator_forget_name",
+    }
 )
 
 OPERATOR_INSTRUCTIONS = """
@@ -46,6 +53,9 @@ The operator speaks its own questions and results through you. When it asked a
 question (for example "Should I send ...?"), JARVIS passes the user's answer to
 it itself: do not call a tool for that, just acknowledge in one word. Never
 claim a task is done unless the operator said so.
+The operator remembers which app the user means by a name. If the user says a
+name was understood as the wrong app, or asks to forget one, call
+operator_forget_name with that name.
 """.strip()
 
 
@@ -60,6 +70,7 @@ class OperatorAgentTools:
             self.operator_steer,
             self.operator_stop,
             self.operator_status,
+            self.operator_forget_name,
         ]
 
     async def _owner_words(self, invocation) -> str | None:
@@ -172,3 +183,19 @@ class OperatorAgentTools:
         if service is None:
             return {"ok": False, "status": "unavailable"}
         return service.status()
+
+    @function_tool()
+    async def operator_forget_name(
+        self, context: RunContext, name: str
+    ) -> dict[str, object]:
+        """Forget which app a learned name means (the user says it was wrong).
+
+        name: the user's word for the app, for example "fifa".
+        """
+
+        invocation = bind_invocation(context, self._conversation)
+        if invocation is None:
+            return unbound_invocation_result(self._conversation)
+        store = lesson_store()
+        found = store is not None and store.forget(name)
+        return {"ok": True, "status": "forgotten" if found else "nothing_learned"}

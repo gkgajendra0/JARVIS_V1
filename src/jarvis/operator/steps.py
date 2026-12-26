@@ -59,6 +59,15 @@ class OperatorConversation:
         return self.status == "active"
 
 
+WINDOW_OPERATIONS = {
+    "close_app": "close_app",
+    "maximize": "maximize_window",
+    "minimize": "minimize_window",
+    "restore": "restore_window",
+}
+_MAX_NAMES_SHOWN = 150
+
+
 class GovernedSteps:
     def __init__(
         self,
@@ -88,6 +97,8 @@ class GovernedSteps:
             from jarvis.voice.desktop_tool import DesktopSession
 
             desktop_factory = DesktopSession
+        self._resolver_factory = resolver_factory
+        self._resolver: Any = None
         self.desktop = desktop_factory(
             runtime=runtime,
             conversation=self.conversation,
@@ -140,6 +151,70 @@ class GovernedSteps:
     def declined(self) -> None:
         BROKER.clear(self.session_id)
 
+    def _resolved(self) -> Any:
+        if self._resolver is None:
+            self._resolver = self._resolver_factory()
+        return self._resolver
+
+    async def installed(self, name: str) -> tuple[str, str] | None:
+        """(app id, display name) of the one installed app with this name."""
+
+        try:
+            entry = await run_atomic_worker(self._resolved()._catalog.resolve, name)
+        except Exception:  # noqa: BLE001 - not found or not one app
+            return None
+        return entry.app_id, entry.display_name
+
+    async def installed_names(self) -> list[str]:
+        try:
+            entries = await run_atomic_worker(self._resolved()._catalog.entries)
+        except Exception:  # noqa: BLE001 - the operator works without the list
+            return []
+        return [item.display_name for item in entries][:_MAX_NAMES_SHOWN]
+
+    async def names_app(self, words: str, app_id: str) -> bool:
+        """Whether the owner's words name this app, by the resolver that guards
+        the quick commands."""
+
+        try:
+            entries = await run_atomic_worker(self._resolved()._catalog.entries)
+            display = next(e.display_name for e in entries if e.app_id == app_id)
+            found = await run_atomic_worker(
+                self._resolved().resolve, display, latest_user_text=words
+            )
+        except Exception:  # noqa: BLE001 - not named: the owner is asked
+            return False
+        return found.app_id == app_id
+
+    async def window(self, action: str, display_name: str) -> dict[str, Any]:
+        """Close or resize one installed app through the governed capabilities."""
+
+        if not self.conversation.active():
+            return {
+                "ok": False,
+                "status": "stopped",
+                "execution_outcome": "not_started",
+            }
+        runtime = LeaseAwareCapabilityRuntime(self._runtime, self.conversation.active)
+        result = await run_atomic_worker(
+            runtime.execute_operation,
+            session_id=self.session_id,
+            operation=WINDOW_OPERATIONS[action],
+            parameters={"app": display_name[:100]},
+            origin=ActionOrigin.DIRECT_USER,
+        )
+        data = result.data if isinstance(result.data, dict) else {}
+        if result.ok and data.get("verification_passed") is True:
+            return {"ok": True, "status": "succeeded", "app": display_name}
+        reason = str(result.reason or "the window did not change")[:300]
+        if action == "close_app" and data.get("closed") is False:
+            reason = "it was asked to close but is still open; it may be asking to save"
+        return {
+            "ok": False,
+            "status": getattr(result.status, "value", str(result.status)),
+            "reason": reason,
+        }
+
     async def open_app(self, name: str) -> dict[str, Any]:
         """Open (or bring forward) an installed app through the governed lifecycle."""
 
@@ -165,7 +240,12 @@ class GovernedSteps:
             # (owner bench 24 Dec 2026): bring it forward through the governed
             # activate step, bound to that app's verified process.
             front = await self.step({"action": "activate", "app": display})
-            out = {"ok": True, "status": "succeeded", "app": display}
+            out = {
+                "ok": True,
+                "status": "succeeded",
+                "app": display,
+                "app_id": str(app.get("app_id") or ""),
+            }
             if not front.get("ok"):
                 out["note"] = str(front.get("reason") or front.get("status"))[:200]
             return out

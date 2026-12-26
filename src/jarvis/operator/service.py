@@ -14,6 +14,7 @@ import os
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from jarvis.operator.handoff import Handoff
 from jarvis.operator.task import OperatorReport, OperatorTask
 
 LOGGER = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ class OperatorService:
     def busy(self) -> bool:
         return self._runner is not None and not self._runner.done()
 
-    def start(self, goal: str) -> dict[str, Any]:
+    def start(self, goal: str, *, handoff: Handoff | None = None) -> dict[str, Any]:
         goal = " ".join(str(goal).split())[:1500]
         if not goal:
             return {"ok": False, "status": "invalid", "reason": "no goal"}
@@ -106,7 +107,7 @@ class OperatorService:
             LOGGER.warning("Operator brain unavailable: %s", exc)
             return {"ok": False, "status": "unavailable", "reason": str(exc)[:200]}
         steps = self._steps_factory(self._runtime, goal)
-        task = OperatorTask(goal, brain, steps, announce=self._say)
+        task = OperatorTask(goal, brain, steps, announce=self._say, handoff=handoff)
         self._task = task
         self._runner = asyncio.get_running_loop().create_task(
             self._run(task), name="jarvis-operator"
