@@ -18,7 +18,7 @@ Protected-main squash merge:
 
 Owner-machine evidence file:
 
-`C:\Users\gkgaj\AppData\Local\Temp\jarvis_phase6_owner_acceptance_45643ef\phase6-owner-acceptance.json`
+`C:\Users\<user>\AppData\Local\Temp\jarvis_phase6_owner_acceptance_45643ef\phase6-owner-acceptance.json`
 
 Evidence digest:
 

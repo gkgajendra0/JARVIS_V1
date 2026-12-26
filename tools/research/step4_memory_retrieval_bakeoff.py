@@ -72,7 +72,7 @@ CORPUS = (
     ),
     MemoryDoc(
         "bike",
-        "Gajendra owns a BMW G 310 GS motorcycle.",
+        "Ravi owns a BMW G 310 GS motorcycle.",
     ),
     MemoryDoc(
         "research_rule",
@@ -92,7 +92,7 @@ CORPUS = (
     ),
     MemoryDoc(
         "jimny",
-        "Gajendra plans a Maruti Suzuki Jimny Alpha manual for family and adventure use.",
+        "Ravi plans a Maruti Suzuki Jimny Alpha manual for family and adventure use.",
     ),
     MemoryDoc(
         "self_knowledge",

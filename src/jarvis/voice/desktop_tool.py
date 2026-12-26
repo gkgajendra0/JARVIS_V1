@@ -162,7 +162,7 @@ Habits that work in every app:
   user about anything that saves, sends, deletes, signs in or pays.
 - After the last step, confirm the result in one short sentence.
 Requests that mix app actions with steps inside an app ("open WhatsApp, then
-search Akash and open his chat"): send the whole request to use_computer once.
+search Arjun and open his chat"): send the whole request to use_computer once.
 If its result has "remaining_steps", the request is not finished: carry them out
 yourself with operate_app now, in order, and speak only when the last step is
 done or a step fails.

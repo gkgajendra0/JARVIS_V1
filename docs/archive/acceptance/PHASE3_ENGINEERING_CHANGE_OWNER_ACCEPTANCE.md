@@ -15,7 +15,7 @@ Status: **OWNER-MACHINE ACCEPTED 2026-09-25 WITH EXTERNAL PROVIDER LIMITATION**.
 From the protected-main checkout, create or update a separate branch worktree at the PR head:
 
 ```powershell
-cd C:\Users\gkgaj\Desktop\jarvis_v1
+cd C:\Users\<user>\Desktop\jarvis_v1
 git fetch origin refs/pull/108/head
 
 # First creation only:
@@ -29,8 +29,8 @@ git rev-parse HEAD
 For the live acceptance process, use the existing production virtual environment without modifying it:
 
 ```powershell
-$mainPython = "C:\Users\gkgaj\Desktop\jarvis_v1\.venv\Scripts\python.exe"
-$acceptanceRoot = "C:\Users\gkgaj\Desktop\jarvis_phase3_acceptance"
+$mainPython = "C:\Users\<user>\Desktop\jarvis_v1\.venv\Scripts\python.exe"
+$acceptanceRoot = "C:\Users\<user>\Desktop\jarvis_phase3_acceptance"
 $previousPythonPath = $env:PYTHONPATH
 $env:PYTHONPATH = "$acceptanceRoot\src"
 

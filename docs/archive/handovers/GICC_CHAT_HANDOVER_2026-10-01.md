@@ -24,7 +24,7 @@ Repository:
 
 Local owner machine:
 
-`C:\Users\gkgaj\Desktop\jarvis_v1`
+`C:\Users\<user>\Desktop\jarvis_v1`
 
 Documentation branch used for the completed design work:
 

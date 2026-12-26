@@ -14,7 +14,7 @@ PR:
 
 Owner-machine evidence file:
 
-`C:\Users\gkgaj\AppData\Local\Temp\jarvis_phase5_final_bb23898c0e1e4585a6df6d5fa6bf95ea\phase5-owner-acceptance-b8918d1.json`
+`C:\Users\<user>\AppData\Local\Temp\jarvis_phase5_final_bb23898c0e1e4585a6df6d5fa6bf95ea\phase5-owner-acceptance-b8918d1.json`
 
 Evidence digest:
 

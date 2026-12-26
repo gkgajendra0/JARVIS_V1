@@ -55,15 +55,13 @@ def test_successful_and_clarifying_tasks_are_not_failures(tmp_path):
 
 def test_owner_correction_after_a_reply_is_recorded_without_its_words(tmp_path):
     store, clock, signals = setup(tmp_path)
-    signals.observe_turn(
-        turn("assistant", "Arpit Purwar ki chat open kar di gayi hai.")
-    )
+    signals.observe_turn(turn("assistant", "Kabir Sethi ki chat open kar di gayi hai."))
     clock.now += 6
-    signals.observe_turn(turn("user", "नहीं, गलत चैट ओपन करी है। अर्पित की चैट ओपन करिए।"))
+    signals.observe_turn(turn("user", "नहीं, गलत चैट ओपन करी है। कबीर की चैट ओपन करिए।"))
     (incident,) = store.list_recent(limit=10)
     assert incident.title == "conversation: owner correction"
     stored = incident.symptom + " ".join(e.summary for e in incident.evidence)
-    assert "अर्पित" not in stored and "Arpit" not in stored
+    assert "कबीर" not in stored and "Kabir" not in stored
     store.close()
 
 

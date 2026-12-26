@@ -59,7 +59,7 @@ Use immutable opaque grant/permit handles backed by issuer registry membership, 
 
 ## Verification conventions
 
-From `C:\Users\gkgaj\Desktop\jarvis_v1`, use `& .\.venv\Scripts\python.exe -X utf8 -m pytest ...`. In every code task: write the named failing test(s), observe a behavior/import failure attributable to the missing feature, implement the smallest change, rerun the task tests and indicated regressions, then commit only that task's files. Do not infer a RED result from an unrelated environment failure. No live network, real Hello or owner DB is needed for unit/integration tests.
+From `C:\Users\<user>\Desktop\jarvis_v1`, use `& .\.venv\Scripts\python.exe -X utf8 -m pytest ...`. In every code task: write the named failing test(s), observe a behavior/import failure attributable to the missing feature, implement the smallest change, rerun the task tests and indicated regressions, then commit only that task's files. Do not infer a RED result from an unrelated environment failure. No live network, real Hello or owner DB is needed for unit/integration tests.
 
 At execution start verify branch/status, Python dependency health and the full existing suite once. Record baseline failures before changes. No dependency install merely for setup: the working environment already exists.
 

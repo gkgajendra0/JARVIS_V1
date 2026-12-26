@@ -10,7 +10,7 @@ Accepted protected-main baseline tested:
 
 Acceptance evidence file on the owner machine:
 
-`C:\Users\gkgaj\AppData\Local\JARVIS\operations\acceptance\phase2-engineeringknowledge-20260925-104003.json`
+`C:\Users\<user>\AppData\Local\JARVIS\operations\acceptance\phase2-engineeringknowledge-20260925-104003.json`
 
 ## Final acceptance result
 

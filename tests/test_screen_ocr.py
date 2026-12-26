@@ -18,11 +18,11 @@ from jarvis.computer.screen_ocr import (
 RAW = json.dumps(
     [
         {
-            "t": "Akash Singh Thakur",
+            "t": "Arjun Kumar Mehra",
             "w": [
-                {"t": "Akash", "x": 10, "y": 50, "w": 40, "h": 12},
-                {"t": "Singh", "x": 55, "y": 50, "w": 38, "h": 12},
-                {"t": "Thakur,", "x": 98, "y": 50, "w": 45, "h": 12},
+                {"t": "Arjun", "x": 10, "y": 50, "w": 40, "h": 12},
+                {"t": "Kumar", "x": 55, "y": 50, "w": 38, "h": 12},
+                {"t": "Mehra,", "x": 98, "y": 50, "w": 45, "h": 12},
             ],
         },
         {"t": "File", "w": {"t": "File", "x": 5, "y": 5, "w": 20, "h": 10}},
@@ -32,7 +32,7 @@ RAW = json.dumps(
 
 def test_parse_handles_powershell_single_object_shapes():
     lines = parse(RAW)
-    assert [line.text for line in lines] == ["Akash Singh Thakur", "File"]
+    assert [line.text for line in lines] == ["Arjun Kumar Mehra", "File"]
     assert lines[1].words[0].w == 20
     assert (
         parse(
@@ -46,14 +46,14 @@ def test_parse_handles_powershell_single_object_shapes():
 
 
 def test_a_multi_word_label_matches_the_union_of_its_words():
-    (match,) = find_text(parse(RAW), "akash singh thakur")
+    (match,) = find_text(parse(RAW), "arjun kumar mehra")
     assert (match.left, match.top, match.right, match.bottom) == (10, 50, 143, 62)
     assert match.center == (76.5, 56)
 
 
 def test_partial_and_absent_labels():
     lines = parse(RAW)
-    assert len(find_text(lines, "Singh")) == 1
+    assert len(find_text(lines, "Kumar")) == 1
     assert find_text(lines, "Durgesh") == []
     assert find_text(lines, "") == []
 
@@ -66,7 +66,7 @@ def test_devanagari_text_matches():
 
 
 def test_text_lines_are_top_to_bottom_with_heights():
-    assert text_lines(parse(RAW), 100) == ["5%: File", "50%: Akash Singh Thakur"]
+    assert text_lines(parse(RAW), 100) == ["5%: File", "50%: Arjun Kumar Mehra"]
 
 
 def _runner(returncode=0, result=RAW, exc=None, seen=None, stdout="noise"):
@@ -86,7 +86,7 @@ def _runner(returncode=0, result=RAW, exc=None, seen=None, stdout="noise"):
 def test_the_image_path_goes_through_the_environment_not_the_command():
     seen = []
     lines = WindowsOcr(runner=_runner(seen=seen)).read(r"C:\x\pic.png")
-    assert lines and lines[0].text == "Akash Singh Thakur"
+    assert lines and lines[0].text == "Arjun Kumar Mehra"
     argv, kwargs = seen[0]
     assert argv[0] == "powershell.exe" and r"C:\x\pic.png" not in " ".join(argv)
     assert kwargs["env"]["JARVIS_OCR_IMAGE"] == r"C:\x\pic.png"

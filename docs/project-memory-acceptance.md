@@ -657,7 +657,7 @@ tokens versus11581 at52ee:28.7% lower **in this single comparison**. The persona
 no-match detour was absent. Summed provider latency was8741.2083ms versus4008.1119ms:
 this run was slower. This establishes neither representative savings nor a speed
 improvement. The75dd lab was retained at
-`C:\Users\gkgaj\AppData\Local\Temp\jarvis-efficiency-4163dc30506a4380bdfeefa08bb126e6`.
+`C:\Users\<user>\AppData\Local\Temp\jarvis-efficiency-4163dc30506a4380bdfeefa08bb126e6`.
 
 ## Six-case development batch
 
