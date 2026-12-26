@@ -47,3 +47,51 @@ Akash 'on my way'"). Gemini Live no longer clicks step by step: it calls
 
 Spend is kept in `operator_spend.json` next to `machine.json` (date, rupees,
 call count). Limits per goal: 30 steps, 5 minutes.
+
+## The execution contract (reviews 25 Dec 2026)
+
+Generic for every application; enforced by JARVIS (`jarvis.operator.outcome`),
+not by the brain's prompt. Protected from autonomous change.
+
+- **Every effect is recorded.** Each step that can change something is an
+  Effect: requested → authorized (the owner's yes, when needed) → attempted
+  → delivered / unknown / not done; "invalidated" when the owner corrected
+  the task before it ran. Its identity is the action, the app, the control's
+  name (never its short-lived ref) and the payload.
+- **Done is checked against that record.** The evidence must be a phrase on
+  one line, with no negation on it, new since the task began and about the
+  task; OCR tolerance is a misread letter in a long word (or 0/o-type
+  confusions), never another word. In a window with a send/submit control,
+  or after any consequential step, done requires a consequential step the
+  owner authorized to have been delivered after the text was entered, that
+  text gone from every input box, and the text showing as a new line that
+  is not editable. This does not depend on the goal's language.
+- **Unknown outcomes.** An effect with an unknown outcome blocks "done". A
+  step that needed the owner's yes (sending, deleting, paying...) is never
+  repeated when its outcome is unknown: an unchanged screen does not prove a
+  message did not reach a server. The task ends "unconfirmed" and JARVIS asks
+  the owner to check. Other steps are repeated only if JARVIS observes no
+  change on the screen since just before they ran. The brain's word is not
+  evidence.
+- **Recipient.** JARVIS cannot know who a chat belongs to, so it does not
+  claim to. The confirmation question names the window JARVIS reads (and, in
+  a window with a send control, asks the owner to check it is the right chat
+  or recipient); "done" says "sent ... in <window>", never "sent to <name>".
+- **Corrections.** Each owner correction is a new revision; a step decided
+  under an older revision is never attempted, also when the correction
+  arrives while the owner is being asked to confirm it.
+- **Picture clicks** are judged by the actionable control under the point,
+  or, when none, by the whole text line the label matched ("account" inside
+  "Delete account" is a delete); a spot nothing identifies needs the owner's
+  yes (`unverified`).
+- **Spending.** Every call, each retry too, reserves its maximum cost first
+  and is refused if that could pass the daily limit; the real cost settles
+  the reservation; a call whose billing is unknown stays counted. The total
+  is shared by every task of the day. A damaged record locks paid calls for
+  the rest of the day, durably; the damaged file is kept. If a reservation
+  cannot be saved, no call is made; if a cost cannot be saved after a call,
+  that ledger makes no further calls (fail closed).
+- **Stopping** always ends a task as "stopped".
+
+Known limit: an incoming message with exactly the sent text, arriving in the
+same moment, cannot be told from the sent one by reading the screen.

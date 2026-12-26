@@ -22,6 +22,17 @@ from typing import Any
 
 from jarvis.authority.spoken_confirmation import is_spoken_no, is_spoken_yes
 from jarvis.operator.brain import BrainError, OperatorBrain, SpendLimitReached
+from jarvis.operator.outcome import (
+    EFFECT_ACTIONS,
+    SUBMIT_CONTROL_TERMS,
+    Effect,
+    EffectLog,
+    ScreenLine,
+    phrase_on_line,
+    retry_allowed,
+    screen_fingerprint,
+    verify_completion,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +74,7 @@ _ARG_NAMES = (
     "point",
     "label",
     "mouse",
+    "unverified",
 )
 
 SYSTEM = """You are the JARVIS operator. You carry out the owner's goal on their Windows PC.
@@ -86,7 +98,8 @@ Actions:
 - {"action":"look"}  a picture of the window plus the text read from it; JARVIS also looks by itself when the
   app hides its controls.
 - {"action":"click_point","point":"y,x","label":"exact words written on it"}  click a spot in the LATEST picture,
-  point on a 0-1000 scale of the picture (y first). For an icon without words, label = what it is.
+  point on a 0-1000 scale of the picture (y first). For an icon without words, label = what it does (e.g. "send").
+  JARVIS checks what is really at the point; if nothing identifies it, add "unverified":true and the owner is asked.
 - {"action":"pause","seconds":2}  wait for something to load.
 - {"action":"ask_owner","question":"..."}  only when the goal is truly ambiguous (two people with that name).
 - {"action":"done","summary":"what was achieved","evidence":"exact words now visible on screen that prove it"}
@@ -105,14 +118,25 @@ Rules:
   a question): do not undo it. If the goal is already achieved, finish with done; never reopen an
   app the owner asked to close.
 - Say done only when the screen shows the goal is achieved; "evidence" must be words JARVIS can find on screen
-  (a window title, a chat name, the typed text), not your own description."""
+  as one NEW line about this task (a window title, a result), not your own description. When something was
+  sent or submitted, the evidence is the sent text as it now shows outside the input box. JARVIS checks
+  this against its own record of what it did and refuses "done" otherwise.
+- If a step's outcome is UNKNOWN, look before anything else; JARVIS repeats it only if the screen shows it
+  did not happen."""
 
 
 @dataclass(slots=True)
 class Screen:
     text: str
     image: tuple[str, bytes] | None = None
-    seen: str = ""  # everything readable, for checking evidence
+    seen: str = ""  # everything readable (joined)
+    # Each readable line, marked when it is the content of an editable field.
+    lines: tuple[ScreenLine, ...] = ()
+    app: str = ""
+    window: str = ""  # the window's title as JARVIS read it
+    # The window has a send/submit control: its text box holds a message to
+    # be delivered (decided from the window, not from the goal's language).
+    submit_window: bool = False
 
 
 @dataclass(slots=True)
@@ -166,19 +190,35 @@ def _norm(text: str) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", str(text).casefold()).split())
 
 
-def evidence_seen(evidence: str, seen: str) -> bool:
-    """The evidence words are on screen: exactly, or (OCR misreads a word or
-    two) at least 3 of every 4 words of a 3+ word evidence appear."""
+_INPUT_ROLES = frozenset(
+    {"textbox", "document", "text area", "searchbox", "combobox", "edit"}
+)
+_ACTION_ROLES = frozenset(
+    {
+        "button",
+        "splitbutton",
+        "menuitem",
+        "link",
+        "hyperlink",
+        "listitem",
+        "tab",
+        "tabitem",
+    }
+)
 
-    if not evidence:
-        return False
-    if f" {evidence} " in f" {seen} ":
-        return True
-    words = evidence.split()
-    if len(words) < 3:
-        return False
-    present = set(seen.split())
-    return sum(word in present for word in words) * 4 >= len(words) * 3
+
+def evidence_seen(evidence: str, seen: str) -> bool:
+    """The evidence as a phrase on one line of ``seen`` (see outcome.py)."""
+
+    return any(phrase_on_line(evidence, line) for line in (seen.splitlines() or [seen]))
+
+
+def _submit_control(item: dict[str, Any]) -> bool:
+    name = _norm(str(item.get("name") or ""))
+    role = str(item.get("role") or "").casefold()
+    return role in _ACTION_ROLES and any(
+        re.search(rf"(?<![a-z]){term}(?![a-z])", name) for term in SUBMIT_CONTROL_TERMS
+    )
 
 
 def _read_image(path: str) -> tuple[str, bytes] | None:
@@ -229,6 +269,13 @@ class OperatorTask:
         self._stopped = False
         self._done_misses = 0
         self._brain_errors = 0
+        # Every correction from the owner is a new revision of the task; an
+        # action decided under an older revision is never carried out.
+        self._revision = 0
+        self._baseline: dict[str, int] = {}
+        # JARVIS's own record of every step that can change something.
+        self._log = EffectLog()
+        self._submit_seen = False
 
     # -- owner input ---------------------------------------------------------
 
@@ -236,6 +283,7 @@ class OperatorTask:
         words = " ".join(str(words).split())[:500]
         if words and words not in self._owner_said:
             self._owner_said.append(words)
+            self._revision += 1
             for heard in list(self._heard):
                 if heard in words:
                     self._heard.remove(heard)
@@ -304,6 +352,15 @@ class OperatorTask:
     async def run(self) -> OperatorReport:
         try:
             await self._loop()
+            if not self.report.finished():
+                # Stopped by the owner (or the loop ended): always a final state.
+                await self._finish(
+                    "stopped" if self._stopped else "failed",
+                    "Stopped." if self._stopped else "I could not finish that.",
+                )
+        except asyncio.CancelledError:
+            await self._finish("stopped", "Stopped.")
+            raise
         except SpendLimitReached as exc:
             await self._finish("failed", f"I stopped: {exc}.")
         except Exception as exc:
@@ -338,6 +395,9 @@ class OperatorTask:
 
     async def _loop(self) -> None:
         screen = await self._look()
+        for item in screen.lines:
+            line = _norm(item.text)
+            self._baseline[line] = self._baseline.get(line, 0) + 1
         while not self._stopped:
             if self._over_budget():
                 await self._finish(
@@ -353,6 +413,7 @@ class OperatorTask:
                 )
             self._owner_said.clear()
             self._heard.clear()
+            revision = self._revision
             prompt = (
                 f"GOAL (the owner's words): {self.goal}\n\nDONE SO FAR:\n"
                 + ("\n".join(self._notes[-16:]) or "(nothing yet)")
@@ -386,7 +447,14 @@ class OperatorTask:
             for action in actions:
                 if self._stopped:
                     return
-                outcome = await self._do(action, screen)
+                if self._revision != revision:
+                    self._notes.append(
+                        "OWNER CORRECTED YOU while you were deciding: the rest of your "
+                        "planned actions were NOT done; decide again from the correction"
+                    )
+                    LOGGER.info("Operator dropped actions decided before a correction")
+                    break
+                outcome = await self._do(action, screen, revision)
                 if self.report.finished():
                     return
                 if outcome is False:
@@ -399,7 +467,9 @@ class OperatorTask:
 
     # -- one action ------------------------------------------------------------
 
-    async def _do(self, action: dict[str, Any], screen: Screen) -> bool | Screen:
+    async def _do(
+        self, action: dict[str, Any], screen: Screen, revision: int | None = None
+    ) -> bool | Screen:
         """True: go on with the next action; False: decide again; Screen: a picture."""
 
         name = action["action"]
@@ -436,9 +506,10 @@ class OperatorTask:
             value = action.get(key)
             if value not in (None, ""):
                 args[key] = str(value)
-        result = await self._steps.step(args)
-        if result.get("status") == "confirmation_required":
-            result = await self._confirm(args, result)
+        if name not in EFFECT_ACTIONS:
+            result = await self._steps.step(args)
+        else:
+            result = await self._effect(name, args, screen, revision)
             if result is None:
                 return False
         self._note(name, result, detail=args.get("keys") or args.get("element") or "")
@@ -448,17 +519,129 @@ class OperatorTask:
             return self._screen_from_look(result)
         return bool(result.get("ok"))
 
+    def _target_name(self, name: str, args: dict[str, Any]) -> str:
+        if name == "click_point":
+            return args.get("label", "")
+        ref = args.get("element", "")
+        controls = getattr(self._steps.desktop.context, "controls", {}) or {}
+        control = controls.get(ref) if ref else None
+        return str((control or {}).get("name") or ref)
+
+    def _stale(self, revision: int | None, name: str) -> bool:
+        if revision is None or revision == self._revision:
+            return False
+        self._notes.append(
+            f"{name}: NOT DONE - the owner corrected the task after you decided it; "
+            "decide again from the correction"
+        )
+        return True
+
+    async def _effect(
+        self, name: str, args: dict[str, Any], screen: Screen, revision: int | None
+    ) -> dict[str, Any] | None:
+        """One step that can change something, through the execution contract."""
+
+        effect = Effect(
+            action=name,
+            app=screen.app,
+            target=self._target_name(name, args),
+            payload=args.get("text") or args.get("keys") or "",
+            revision=self._revision if revision is None else revision,
+            before=screen_fingerprint(screen.lines),
+            window=screen.window,
+        )
+        maybe_done = False
+        earlier = self._log.unresolved_unknown(effect.identity)
+        if earlier is not None:
+            if earlier.consequential:
+                # Never repeated: a server may have it even if the screen
+                # did not change. The owner decides (review 25 Dec).
+                self._notes.append(
+                    f"{name}: NOT DONE - this step needed the owner's yes and its outcome "
+                    "is UNKNOWN; JARVIS never repeats it"
+                )
+                return None
+            if not retry_allowed(earlier, screen.lines):
+                self._notes.append(
+                    f"{name}: NOT DONE - the same step before had an UNKNOWN outcome and the "
+                    "screen has changed since, so it probably happened; continue from the "
+                    "current screen instead of repeating it"
+                )
+                return None
+            earlier.move("not_done")  # JARVIS saw no change: it did not happen
+            maybe_done = True
+        self._log.add(effect)
+        if self._stale(revision, name):
+            effect.move("invalidated")
+            return None
+        effect.move("attempted")
+        result = await self._steps.step(args)
+        if result.get("status") == "confirmation_required":
+            effect.consequential = True
+            effect.move("requested")
+            result = await self._confirm(
+                args, result, maybe_done=maybe_done, revision=revision, screen=screen
+            )
+            if result is None:
+                if effect.state == "requested":
+                    effect.move("not_done")
+                return None
+            effect.move("authorized")
+        if (
+            result.get("status") == "outcome_unknown"
+            or result.get("execution_outcome") == "unknown"
+        ):
+            effect.move("unknown")
+            if effect.consequential:
+                place = f' in "{effect.window}"' if effect.window else ""
+                await self._finish(
+                    "unconfirmed",
+                    f"I am not sure whether that went through{place}; please check. "
+                    "If it did not, ask me again.",
+                )
+        elif result.get("ok") and result.get("execution_outcome") not in {
+            "not_started",
+            "no_effect",
+        }:
+            effect.move("delivered")
+        else:
+            effect.move("not_done")
+        return result
+
     async def _confirm(
-        self, args: dict[str, Any], result: dict[str, Any]
+        self,
+        args: dict[str, Any],
+        result: dict[str, Any],
+        *,
+        maybe_done: bool = False,
+        revision: int | None = None,
+        screen: Screen | None = None,
     ) -> dict[str, Any] | None:
         summary = str(result.get("confirm") or args["action"])
         why = self._thought.strip().rstrip(".")
         # Say why, so "press Enter" is not heard as "send" (owner PC test 24 Dec).
-        question = f"Should I {summary}?" + (f" I want to: {why}." if why else "")
+        question = f"Should I {summary}?"
+        if screen is not None:
+            # What JARVIS itself read, not the planner's description: the owner's
+            # yes is the check that it is the right chat or recipient.
+            if screen.window:
+                question += f' It happens in the window "{screen.window}".'
+            if screen.submit_window or self._submit_seen:
+                question += " Please check it is the right chat or recipient."
+        question += f" I want to: {why}." if why else ""
+        if maybe_done:
+            question += (
+                " My last attempt may already have gone through, so please check first."
+            )
         words = await self._ask_owner(question)
         if self._stopped:
             return None
         if words and is_spoken_yes(words):
+            # A correction that arrived while the owner was being asked makes
+            # this step obsolete, even with a yes.
+            if self._stale(revision, args["action"]):
+                self._steps.declined()
+                return None
             return await self._steps.confirmed(args, words)
         self._steps.declined()
         if words and not is_spoken_no(words):
@@ -493,7 +676,10 @@ class OperatorTask:
             "top to bottom:\n" + "\n".join(str(line) for line in lines)
         )
         return Screen(
-            text, _read_image(str(result.get("image") or "")), " ".join(lines)
+            text,
+            _read_image(str(result.get("image") or "")),
+            " ".join(lines),
+            tuple(ScreenLine(str(line)) for line in lines),
         )
 
     async def _look(self) -> Screen:
@@ -501,6 +687,8 @@ class OperatorTask:
 
         parts: list[str] = []
         seen: list[str] = []
+        lines: list[ScreenLine] = []
+        app, submit, window = "", False, ""
         windows = await self._steps.step({"action": "list_windows"})
         if windows.get("ok"):
             parts.append("OPEN WINDOWS:")
@@ -510,9 +698,12 @@ class OperatorTask:
                     f"- {item.get('app')} | {str(item.get('title'))[:90]}{mark}"
                 )
                 seen.append(str(item.get("title") or ""))
+                lines.append(ScreenLine(str(item.get("title") or "")))
         context = self._steps.desktop.context
         if context.current() is None and context.recently_opened() is None:
-            return Screen("\n".join(parts) or "(no windows)", None, " ".join(seen))
+            return Screen(
+                "\n".join(parts) or "(no windows)", None, " ".join(seen), tuple(lines)
+            )
         observed = await self._steps.step({"action": "observe"})
         controls = list(observed.get("controls") or ())
         if observed.get("ok"):
@@ -520,10 +711,19 @@ class OperatorTask:
                 f"\nWORKING IN: {observed.get('app')} | window: {observed.get('window')}"
             )
             seen.append(str(observed.get("window") or ""))
+            lines.append(ScreenLine(str(observed.get("window") or "")))
+            app = str(observed.get("app") or "")
+            window = str(observed.get("window") or "")
             parts.append(f"CONTROLS ({len(controls)} shown):")
             for item in controls[:MAX_CONTROLS_SHOWN]:
                 parts.append(json.dumps(item, ensure_ascii=False))
                 seen.append(f"{item.get('name', '')} {item.get('value', '')}")
+                lines.append(ScreenLine(str(item.get("name") or "")))
+                submit = submit or _submit_control(item)
+                editable = str(item.get("role") or "").casefold() in _INPUT_ROLES
+                if item.get("value") or editable:
+                    # An empty input box is recorded too: JARVIS can see it.
+                    lines.append(ScreenLine(str(item.get("value") or ""), editable))
         else:
             parts.append(
                 f"\n(observe failed: {observed.get('reason') or observed.get('status')})"
@@ -538,13 +738,33 @@ class OperatorTask:
                 parts.append("\n" + picture.text)
                 image = picture.image
                 seen.append(picture.seen)
-        return Screen("\n".join(parts), image, " ".join(seen))
+                lines.extend(picture.lines)
+        if submit:
+            self._submit_seen = True  # the task touched a window that sends
+        return Screen(
+            "\n".join(parts), image, " ".join(seen), tuple(lines), app, window, submit
+        )
 
     async def _done(self, action: dict[str, Any]) -> bool:
         summary = str(action.get("summary") or "Done.")[:300]
         evidence = _norm(str(action.get("evidence") or ""))
         screen = await self._look()
-        if evidence and evidence_seen(evidence, _norm(screen.seen)):
+        accepted, why = verify_completion(
+            goal=self.goal,
+            evidence=evidence,
+            lines=screen.lines,
+            baseline=self._baseline,
+            log=self._log,
+            submit_window=self._submit_seen or screen.submit_window,
+        )
+        if accepted:
+            delivered, payload = self._log.delivery()
+            if delivered is not None and (self._submit_seen or screen.submit_window):
+                # Reported from JARVIS's own record: what was sent and where it
+                # was sent, never "to <name>" (the screen cannot prove that).
+                where = f' in "{delivered.window}"' if delivered.window else ""
+                what = f'"{payload}"' if payload else "it"
+                summary = f"I sent {what}{where}."
             await self._finish("done", summary)
             return False
         self._done_misses += 1
@@ -555,8 +775,7 @@ class OperatorTask:
             )
             return False
         self._notes.append(
-            "done: NOT ACCEPTED - JARVIS could not find your evidence "
-            f"{action.get('evidence')!r} on the screen; check the screen, finish the goal "
-            "or give evidence that is visible"
+            f"done: NOT ACCEPTED - evidence {action.get('evidence')!r}: {why}; check the "
+            "screen, finish the goal, or give words on screen that newly prove it"
         )
         return False

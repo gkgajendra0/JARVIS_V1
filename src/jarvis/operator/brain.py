@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import shutil
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -49,6 +52,10 @@ class BrainError(RuntimeError):
 
 class SpendLimitReached(BrainError):
     """Today's operator spending limit is used up."""
+
+
+class SpendNotRecorded(SpendLimitReached):
+    """Spending could not be recorded, so no paid call is made (fail closed)."""
 
 
 @dataclass(slots=True)
@@ -105,8 +112,36 @@ def daily_limit_inr(env: dict[str, str] | None = None) -> float:
     return max(0.0, value)
 
 
+MAX_OUTPUT_TOKENS = 2048
+# Thinking tokens are billed as output and are not capped by max_output_tokens.
+THINKING_TOKEN_BOUND = 8192
+IMAGE_TOKEN_BOUND = 2600
+
+
+def max_call_usd(model: str, system: str, text: str, image: object) -> float:
+    """An upper bound on one call's cost (reserved before the call is made)."""
+
+    tokens_in = (
+        (len(system) + len(text)) // 2 + (IMAGE_TOKEN_BOUND if image else 0) + 64
+    )
+    return cost_usd(model, tokens_in, MAX_OUTPUT_TOKENS + THINKING_TOKEN_BOUND)
+
+
 class SpendLedger:
-    """Today's operator spend in rupees, persisted; thread-safe."""
+    """Today's operator spend in rupees: persisted, shared by every instance,
+    reserved before each call (review 25 Dec, second round).
+
+    - Every call (each retry too) first reserves its maximum possible cost;
+      the call is refused if spent + reserved + that bound would pass the
+      limit, so the limit holds as long as the bound holds. The reservation
+      is settled to the real cost after the call; a call whose billing is
+      unknown (it failed after being sent) keeps its reservation as spent.
+    - The record is read fresh for every decision, so two ledgers (two tasks)
+      on one day share one total.
+    - An unreadable record locks paid calls for the rest of the day, and the
+      lock itself is written back (a new task the same day stays locked); the
+      damaged file is kept beside it. Writes are atomic.
+    """
 
     def __init__(
         self, path: Path | None, *, limit_inr: float, today=date.today
@@ -115,65 +150,154 @@ class SpendLedger:
         self._limit = float(limit_inr)
         self._today = today
         self._lock = threading.Lock()
-        self._day = ""
-        self._spent_inr = 0.0
-        self._calls = 0
-        self._load()
-
-    def _load(self) -> None:
-        if self._path is None or not self._path.is_file():
-            return
-        try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
-            self._day = str(data.get("day") or "")
-            self._spent_inr = float(data.get("spent_inr") or 0.0)
-            self._calls = int(data.get("calls") or 0)
-        except (OSError, ValueError, TypeError):
-            LOGGER.warning("Operator spend ledger unreadable; starting today at zero")
-
-    def _roll(self) -> None:
-        day = self._today().isoformat()
-        if day != self._day:
-            self._day, self._spent_inr, self._calls = day, 0.0, 0
+        self._memory: dict[str, Any] = {}
+        # A cost that could not be saved: this ledger makes no further calls.
+        self._unrecorded = False
 
     @property
     def limit_inr(self) -> float:
         return self._limit
 
+    def _fresh(self) -> dict[str, Any]:
+        return {
+            "day": self._today().isoformat(),
+            "spent_inr": 0.0,
+            "calls": 0,
+            "reserved": {},
+        }
+
+    def _read(self) -> dict[str, Any]:
+        if self._path is None:
+            state = self._memory or self._fresh()
+        elif not self._path.is_file():
+            state = self._fresh()
+        else:
+            try:
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                state = {
+                    "day": str(data["day"]),
+                    "spent_inr": float(data["spent_inr"]),
+                    "calls": int(data.get("calls") or 0),
+                    "reserved": {
+                        str(k): float(v)
+                        for k, v in (data.get("reserved") or {}).items()
+                    },
+                    "locked": bool(data.get("locked", False)),
+                }
+                values = [state["spent_inr"], *state["reserved"].values()]
+                if not state["day"] or not all(
+                    math.isfinite(v) and v >= 0 for v in values
+                ):
+                    raise ValueError("implausible ledger")
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                state = self._lockout()
+        if state["day"] != self._today().isoformat():
+            state = self._fresh()  # a new day starts from zero (and unlocked)
+        return state
+
+    def _lockout(self) -> dict[str, Any]:
+        """Damaged record: keep a copy, and lock paid calls for today - durably.
+
+        The damaged file is copied aside and only REPLACED by the lock record;
+        if the lock cannot be saved, the damaged file stays and every reader
+        locks again (it never becomes a missing file that reads as zero).
+        """
+
+        if self._path is not None:
+            try:
+                shutil.copy2(
+                    self._path,
+                    self._path.with_name(
+                        f"{self._path.name}.unreadable-{int(time.time())}"
+                    ),
+                )
+            except OSError:
+                pass
+        state = {**self._fresh(), "spent_inr": self._limit, "locked": True}
+        self._write(state)
+        LOGGER.warning("Operator spend ledger unreadable; no paid calls until tomorrow")
+        return state
+
+    def _write(self, state: dict[str, Any]) -> bool:
+        """True only if the record is safely on disk (or in memory, pathless)."""
+
+        if self._path is None:
+            self._memory = state
+            return True
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._path.with_name(self._path.name + ".tmp")
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self._path)
+        except OSError:
+            LOGGER.warning("Operator spend ledger could not be saved")
+            return False
+        return True
+
+    @staticmethod
+    def _committed(state: dict[str, Any]) -> float:
+        return state["spent_inr"] + sum(state["reserved"].values())
+
     def spent_today_inr(self) -> float:
         with self._lock:
-            self._roll()
-            return self._spent_inr
+            return self._read()["spent_inr"]
 
     def check(self) -> None:
         with self._lock:
-            self._roll()
-            if self._spent_inr >= self._limit:
+            state = self._read()
+            if state.get("locked") or self._committed(state) >= self._limit:
                 raise SpendLimitReached(
                     f"today's operator limit of Rs {self._limit:.0f} is used up"
                 )
+            if self._unrecorded:
+                raise SpendNotRecorded("an earlier cost could not be recorded")
+
+    def reserve(self, usd_bound: float) -> str:
+        """Reserve a call's maximum cost; refused if it could pass the limit."""
+
+        amount = max(0.0, usd_bound) * USD_TO_INR
+        with self._lock:
+            state = self._read()
+            if state.get("locked") or self._committed(state) + amount > self._limit:
+                raise SpendLimitReached(
+                    f"today's operator limit of Rs {self._limit:.0f} is used up"
+                )
+            if self._unrecorded:
+                raise SpendNotRecorded("an earlier cost could not be recorded")
+            token = uuid.uuid4().hex[:12]
+            state["reserved"][token] = amount
+            if not self._write(state):
+                # Not on disk, not reserved: no paid call (review 25 Dec).
+                raise SpendNotRecorded("today's spending could not be recorded")
+            return token
+
+    def settle(self, token: str, usd: float | None) -> None:
+        """The real cost; None: unknown (the reservation counts as spent)."""
+
+        with self._lock:
+            state = self._read()
+            reserved = state["reserved"].pop(token, None)
+            if usd is None:
+                spent = reserved or 0.0
+            else:
+                spent = max(0.0, usd) * USD_TO_INR
+            state["spent_inr"] += spent
+            state["calls"] += 1
+            if not self._write(state):
+                self._unrecorded = True
 
     def add(self, usd: float) -> None:
+        """A cost with no reservation (kept for callers that settle directly)."""
+
         with self._lock:
-            self._roll()
-            self._spent_inr += max(0.0, usd) * USD_TO_INR
-            self._calls += 1
-            if self._path is None:
-                return
-            try:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                self._path.write_text(
-                    json.dumps(
-                        {
-                            "day": self._day,
-                            "spent_inr": round(self._spent_inr, 4),
-                            "calls": self._calls,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                LOGGER.warning("Operator spend ledger could not be saved")
+            state = self._read()
+            state["spent_inr"] += max(0.0, usd) * USD_TO_INR
+            state["calls"] += 1
+            if not self._write(state):
+                self._unrecorded = True
 
 
 _CLIENTS: dict[str, Any] = {}
@@ -234,13 +358,14 @@ class GeminiOperatorBrain:
         from google.genai import types
 
         self._ledger.check()
+        bound = max_call_usd(self.model, system, text, image)
         parts: list[Any] = [types.Part.from_text(text=text)]
         if image is not None:
             parts.append(types.Part.from_bytes(data=image[1], mime_type=image[0]))
         config = types.GenerateContentConfig(
             system_instruction=system,
             response_mime_type="application/json",
-            max_output_tokens=2048,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
             http_options=types.HttpOptions(timeout=int(CALL_TIMEOUT_SECONDS * 1000)),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(
                 disable=True
@@ -251,6 +376,7 @@ class GeminiOperatorBrain:
         last: Exception | None = None
         for attempt in range(2):
             started = time.perf_counter()
+            token = self._ledger.reserve(bound)  # every attempt, retries included
             try:
                 response = self._client.models.generate_content(
                     model=self.model,
@@ -258,6 +384,8 @@ class GeminiOperatorBrain:
                     config=config,
                 )
             except Exception as exc:
+                # Billing unknown: the reservation stays counted as spent.
+                self._ledger.settle(token, None)
                 last = exc
                 if attempt == 0 and _RETRYABLE.search(str(exc)):
                     time.sleep(1.5)
@@ -268,7 +396,7 @@ class GeminiOperatorBrain:
             out += int(getattr(usage, "thoughts_token_count", 0) or 0)
             tokens_in = int(getattr(usage, "prompt_token_count", 0) or 0)
             usd = cost_usd(self.model, tokens_in, out)
-            self._ledger.add(usd)
+            self._ledger.settle(token, usd)
             return BrainReply(
                 text=response.text or "",
                 input_tokens=tokens_in,

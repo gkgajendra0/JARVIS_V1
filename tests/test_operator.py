@@ -249,10 +249,15 @@ async def test_enter_waits_for_the_owners_spoken_yes(spoken):
     # The question says why, so Enter is not mistaken for something else.
     assert said[-1].endswith("I want to: Type the message and send it.")
     assert [a for a in spoken.daemon.inputs if a.get("keys")] == []
+    # The question names the window JARVIS read and asks to check the recipient.
+    assert 'in the window "Fictional Chat"' in said[-1]
+    assert "right chat or recipient" in said[-1]
     assert task.answer("Yes.")
     report = await runner
     assert [a["keys"] for a in spoken.daemon.inputs if a.get("keys")] == [["ENTER"]]
     assert report.state == "done", report
+    # Reported from JARVIS's record ("Sent." from the planner is not used).
+    assert report.summary == 'I sent "see you" in "Fictional Chat".', report.summary
 
 
 @pytest.mark.asyncio
@@ -819,3 +824,57 @@ async def test_a_later_conversation_still_needs_speech_evidence(world):
     service.observe_turn(spoken, later)
     assert await asyncio.wait_for(asker, 2) == "yes"
     service._runner.cancel()
+
+
+# -- review 25 Dec: operator reliability ------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_task_always_ends_in_a_final_state(world, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="jarvis.operator.task")
+    brain = ScriptedBrain([{"actions": [{"action": "pause", "seconds": 3}]}] * 3)
+    task, said, _ = _task(world, brain)
+    runner = asyncio.create_task(task.run())
+    await asyncio.sleep(0.2)
+    task.stop()
+    report = await asyncio.wait_for(runner, 5)
+    assert report.state == "stopped" and report.finished()
+    assert said == []  # stopping is silent
+    assert any("Operator finished | state=stopped" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_task_is_recorded_as_stopped(world):
+    brain = ScriptedBrain([{"actions": [{"action": "pause", "seconds": 5}]}])
+    task, _, _ = _task(world, brain)
+    runner = asyncio.create_task(task.run())
+    await asyncio.sleep(0.2)
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+    assert task.report.state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_actions_decided_before_a_correction_are_never_carried_out(world):
+    holder = {}
+
+    def corrected_while_deciding(_prompt):
+        holder["task"].steer("no, open Calculator instead")
+        return {
+            "actions": [
+                {"action": "open_app", "app": "Notepad"},
+                {"action": "type", "element": "r2", "text": "hello"},
+            ]
+        }
+
+    brain = ScriptedBrain([{"actions": [{"action": "look"}]}, corrected_while_deciding])
+    task, _, _ = _task(world, brain)
+    holder["task"] = task
+    report = await task.run()
+    assert world.daemon.inputs == []  # nothing typed from the stale decision
+    assert any("OWNER CORRECTED YOU" in p for p in brain.prompts)
+    assert any("OWNER SAID: no, open Calculator instead" in p for p in brain.prompts)
+    assert report.finished()
