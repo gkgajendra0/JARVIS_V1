@@ -302,7 +302,7 @@ async def test_the_wake_reply_never_asks_the_conversation(monkeypatch):
     monkeypatch.setattr(own_voice, "play", play)
     runtime, session, _audio = ack_runtime()
     runtime._own_voice = OwnVoice(Recorder())
-    runtime._own_voice._fixed[own_voice.WAKE_REPLY] = b"yes"
+    runtime._own_voice._fixed["Yes, sir?"] = b"yes"
     task = asyncio.create_task(runtime._run_one_session(pre_roll_after_monotonic=1.0))
     await asyncio.wait_for(session.started.wait(), 1)
     try:

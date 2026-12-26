@@ -40,7 +40,6 @@ _REMEMBERED = 8
 # One recording: 16-bit mono PCM at 24 kHz, and the words the model reports.
 Recording = tuple[bytes, str]
 _WARM_UP = "Hello, I am checking that my voice works."
-WAKE_REPLY = "Yes, sir?"
 OUTAGE = "Sorry, I can't reach Google right now. Please try again in a moment."
 
 

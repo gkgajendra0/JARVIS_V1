@@ -209,9 +209,14 @@ def build_default_self_model() -> SelfModelRegistry:
                 "src/jarvis/voice/startup_greeting.py",
                 "src/jarvis/voice/scripted_speech.py",
                 "src/jarvis/voice/own_voice.py",
+                "src/jarvis/voice/personality.py",
             ),
             parent_component_id="runtime.voice",
-            tests=("tests/test_semantic_standby.py", "tests/test_voice_runtime.py"),
+            tests=(
+                "tests/test_semantic_standby.py",
+                "tests/test_voice_runtime.py",
+                "tests/test_personality.py",
+            ),
             logger_prefixes=("jarvis.voice.runtime", "jarvis.voice.scripted_speech"),
         ),
         C(

@@ -119,6 +119,7 @@ from jarvis.voice.media_devices_audio import (
     MediaDevicesConversationRuntime,
 )
 from jarvis.voice.own_voice import OwnVoiceStatus, build_own_voice
+from jarvis.voice.personality import build_personality
 from jarvis.voice.provider_resilience import ProviderResilienceSessionObserver
 from jarvis.voice.silent_audio_recovery import SilentRealtimeAudioRecovery
 from jarvis.voice.wakeword import LiveKitWakeDetector, load_livekit_predictor
@@ -820,6 +821,7 @@ def build_production_voice_runtime(
         ),
         local_status_speech=OwnVoiceStatus(own_voice) if own_voice else None,
         own_voice=own_voice,
+        personality=build_personality(),
         auto_pause_vision=tool_allowlist is None,
         startup_readiness_waiter=(
             tracking_observer.wait_for_startup_lock

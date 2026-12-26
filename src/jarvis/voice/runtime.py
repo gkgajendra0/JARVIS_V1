@@ -60,8 +60,9 @@ from jarvis.voice.livekit_session import (
     create_voice_session,
 )
 from jarvis.voice.observed_audio import ObservedSessionAudioInput
-from jarvis.voice.own_voice import OUTAGE, WAKE_REPLY, OwnVoice, StatusSpeech
+from jarvis.voice.own_voice import OUTAGE, OwnVoice, StatusSpeech
 from jarvis.voice.paired_audio import PairedAudioRuntime
+from jarvis.voice.personality import WAKE_REPLIES, Personality
 from jarvis.voice.scripted_speech import ScriptedSpeech
 from jarvis.voice.standby_tools import StandbyAgentTools
 from jarvis.voice.startup_greeting import select_startup_greeting
@@ -186,12 +187,14 @@ class VoiceRuntimeController:
         tool_allowlist: frozenset[str] | None = None,
         session_audio_tap: Callable | None = None,
         own_voice: OwnVoice | None = None,
+        personality: Personality | None = None,
         auto_pause_vision: bool = False,
     ) -> None:
         self._auto_pause_vision = auto_pause_vision
         # JARVIS's own sentences in JARVIS's own voice; None: only the
         # conversation's model (and the Windows voice) can speak them.
         self._own_voice = own_voice
+        self._personality = personality or Personality()
         self._prepare_task: asyncio.Task[int] | None = None
         self._prepare_tries = 0
         if session_audio_tap is not None and not callable(session_audio_tap):
@@ -469,7 +472,7 @@ class VoiceRuntimeController:
 
         voice, wanted = (
             self._own_voice,
-            (WAKE_REPLY, *PHRASES, *FIXED_SENTENCES, OUTAGE),
+            (*PHRASES, *FIXED_SENTENCES, OUTAGE, *WAKE_REPLIES),
         )
         if (
             voice is None
@@ -1292,7 +1295,7 @@ class VoiceRuntimeController:
                     return
                 wake_ack_started = True
                 recording = (
-                    self._own_voice.ready(WAKE_REPLY)
+                    self._personality.wake_reply(self._own_voice.ready)
                     if self._own_voice is not None
                     else None
                 )
@@ -1710,6 +1713,7 @@ class VoiceRuntimeController:
             )
             standby_tools = StandbyAgentTools(request_standby, bridge.conversation)
             tools.extend(standby_tools.tools)
+            tools.extend(self._personality.tools)
         tools = restrict_tools(tools, self._tool_allowlist)
         startup_timer.add("session_tools", perf_timing.elapsed_ms(tools_started))
         try:
@@ -1718,6 +1722,7 @@ class VoiceRuntimeController:
                     tools=tools,
                     default_media_target=self.config.default_media_target,
                     personal_learning_mode=self.config.personal_learning_mode,
+                    humour=self._personality.instructions,
                 )
                 if handoff is not None:
                     handoff.guard = lambda: self._validate_gemini_handoff(bridge)

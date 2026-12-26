@@ -198,7 +198,7 @@ def forget_confirmation(receipt, *, canonical_already=False) -> str:
 
 
 # Conversation-control tools whose acknowledgement needs no project context.
-CONTROL_TOOLS = frozenset({"enter_standby"})
+CONTROL_TOOLS = frozenset({"enter_standby", "set_humour"})
 
 # Repair by delivery: the application itself gives Gemini the prepared context
 # (no reliance on the model calling a tool), then asks for the answer.
