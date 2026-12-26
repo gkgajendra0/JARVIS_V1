@@ -33,7 +33,8 @@ _AMBIGUITY_MARGIN = 15
 
 
 class EntityResolutionError(ValueError):
-    pass
+    # The one installed app the planner had in mind, for the question back.
+    suggestion: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,6 +356,9 @@ class AppEntityResolver:
                     "planner-selected app target conflicts with the referenced recent app"
                 )
 
-        raise EntityResolutionError(
+        error = EntityResolutionError(
             "application target could not be grounded to one installed app identity"
         )
+        if proposed is not None:
+            error.suggestion = proposed.display_name
+        raise error

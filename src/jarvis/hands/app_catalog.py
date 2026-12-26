@@ -395,6 +395,11 @@ class WindowsAppsFolderCatalog:
         # A newly installed app is not in the cached names yet: refresh once.
         return self._resolve_in(self.refresh(), bounded)
 
+    def identify(self, name: str) -> str:
+        """App id for a name among the known entries, without a live refresh."""
+
+        return self._resolve_in(self.entries(), _bounded_query(name)).app_id
+
     @staticmethod
     def _resolve_in(entries: tuple[InstalledApp, ...], bounded: str) -> InstalledApp:
         ranked = sorted(

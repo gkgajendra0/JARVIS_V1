@@ -90,7 +90,17 @@ def identity_matches_app(
         return None
     if not expected:
         return None
-    return _normal_path(expected) == _normal_path(identity.image_path)
+    program, image = _normal_path(expected), _normal_path(identity.image_path)
+    if program == image:
+        return True
+    # A helper program inside the app's own folder shows the window (Steam:
+    # steam.exe, windows by bin\\cef\\...\\steamwebhelper.exe). Not proof, but
+    # not "another app" either. Programs side by side (Word, Excel) stay False.
+    if image.startswith(ntpath.dirname(program) + "\\") and ntpath.dirname(
+        image
+    ) != ntpath.dirname(program):
+        return None
+    return False
 
 
 _APPS_FOLDER = "shell:::{4234d49b-0245-4df3-b780-3893943456e1}"
