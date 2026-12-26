@@ -62,6 +62,10 @@ def is_reading_of(text: str, recording: Recording, *, exact: bool) -> bool:
         return False
     if exact:
         return said == wanted
+    if not said:
+        # A short sentence sometimes comes without its transcript. The length
+        # still tells it from the instructions read aloud.
+        return seconds <= 1.0 + 0.6 * len(wanted)
     # Names and numbers may be written differently ("26" / "twenty six").
     common = sum(word in wanted for word in said)
     if said and common >= 0.6 * max(len(said), len(wanted)):

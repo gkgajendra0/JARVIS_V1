@@ -108,6 +108,25 @@ def warm_planner_sdk() -> str:
     return prewarm_planner_sdk()
 
 
+def warm_desktop_engine() -> str:
+    from jarvis.capabilities.runtime import warm_desktop_engine as warm
+
+    return warm()
+
+
+def warm_desktop_engine_at_wake() -> None:
+    """The engine may have stopped while idle: check while the owner speaks."""
+
+    if not prewarm_enabled() or platform.system() != "Windows":
+        return
+    threading.Thread(
+        target=_run_one,
+        args=("desktop_engine", warm_desktop_engine),
+        name="jarvis-warm-desktop-engine",
+        daemon=True,
+    ).start()
+
+
 def default_tasks(
     capability_runtime: object | None,
 ) -> list[tuple[str, Callable[[], str]]]:
@@ -130,6 +149,7 @@ def default_tasks(
         ("app_catalogue", warm_app_catalogue),
         ("winapp_cli", warm_winapp_cli),
         ("uia_typelib", warm_uia_typelib),
+        ("desktop_engine", warm_desktop_engine),
     ]
     return tasks
 

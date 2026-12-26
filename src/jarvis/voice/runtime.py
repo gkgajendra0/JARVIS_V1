@@ -488,6 +488,7 @@ class VoiceRuntimeController:
         speaking,
         restart,
         speak_system,
+        session_input,
     ):
         """Watch that every request in this conversation gets some answer."""
 
@@ -505,7 +506,8 @@ class VoiceRuntimeController:
                 return
             speaking(True)
             try:
-                await play(output, recording)
+                with session_input.deaf():
+                    await play(output, recording)
             finally:
                 speaking(False)
                 if not closing() and getattr(session, "agent_state", "") == "listening":
@@ -1551,7 +1553,8 @@ class VoiceRuntimeController:
         async def play_own(recording: bytes) -> bool:
             from jarvis.voice.own_voice import play
 
-            return await play(output, recording)
+            with session_input.deaf():
+                return await play(output, recording)
 
         speak_system = SystemSpeaker(
             own=self._own_voice.sentence if self._own_voice is not None else None,
@@ -1616,6 +1619,7 @@ class VoiceRuntimeController:
                 speak_system=speak_system,
                 closing=lambda: exit_in_progress or active_end.is_set(),
                 speaking=set_guard_speaking,
+                session_input=session_input,
                 restart=restart_session,
             )
             add_turn_observer(
@@ -1699,6 +1703,9 @@ class VoiceRuntimeController:
             self._state = VoiceRuntimeState.ACTIVE
             startup_timer.emit("active")
             LOGGER.info("JARVIS realtime conversation is active")
+            from jarvis.voice.runtime_prewarm import warm_desktop_engine_at_wake
+
+            warm_desktop_engine_at_wake()
             if initial_instructions is not None:
                 # A proactive question can itself take longer than the normal
                 # initial-request window. Do not let the wake-flow timer expire

@@ -10,7 +10,7 @@ sound from JARVIS? It never reads, answers or repeats a request and calls no
 tool. It says one of a few fixed sentences, recorded earlier in JARVIS's own
 voice (``own_voice``), so they play while the realtime model is busy or silent:
 
-* work is still running: "Working on it.", then "Still working on it.";
+* work is still running: "I am working on it.", then "Still working on it.";
 * nothing is running and nothing was said: it says so and asks again.
 """
 
@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 LOGGER = logging.getLogger(__name__)
 
-MOMENT = "Working on it."
+MOMENT = "I am working on it."
 WORKING = "Still working on it."
 LONGER = "This is taking longer than usual. I am still on it."
 NO_ANSWER = "Sorry, I have no answer for that. Please say it again."
