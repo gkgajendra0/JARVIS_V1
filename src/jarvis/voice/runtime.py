@@ -98,6 +98,15 @@ _WAKE_ACK_INSTRUCTIONS = (
 )
 
 
+def _log_prepared(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    if task.exception() is not None:
+        LOGGER.warning("Fixed sentences could not be prepared | %s", task.exception())
+    else:
+        LOGGER.info("Fixed sentences ready | count=%s", task.result())
+
+
 def _system_reply(bridge):
     """Context marking a Jarvis-initiated utterance (tolerates test doubles)."""
 
@@ -434,6 +443,58 @@ class VoiceRuntimeController:
         if self._active_end is not None:
             self._active_end.set()
 
+    def _build_turn_guard(
+        self, *, session, conversation, output, played, closing, speaking, restart
+    ):
+        """Watch that every request in this conversation gets some answer."""
+
+        from jarvis.operator.service import operator_service
+        from jarvis.voice.turn_guard import TurnGuard
+
+        async def say(sentence: str) -> None:
+            speaking(True)
+            try:
+                await self._local_status_speech.speak(output, sentence)
+            finally:
+                speaking(False)
+                if not closing() and getattr(session, "agent_state", "") == "listening":
+                    # Nothing is running: the normal end-of-conversation timer
+                    # applies (a sentence of the guard never keeps the mic open).
+                    self._arm_timeout(self.config.follow_up_timeout_seconds)
+
+        def background() -> bool:
+            service = operator_service()
+            return (
+                service is not None
+                and service.busy()
+                and not service.pending_question()
+            )
+
+        return TurnGuard(
+            say=say,
+            played=played,
+            thinking=lambda: getattr(session, "agent_state", "") == "thinking",
+            speaking=lambda: getattr(session, "agent_state", "") == "speaking",
+            background=background,
+            paused=lambda: (
+                closing() or getattr(conversation, "contested", False) is True
+            ),
+            no_answer=restart,
+        )
+
+    @staticmethod
+    def _guard_turn(guard, turn, closing: bool) -> None:
+        if closing or turn.role is not ConversationRole.USER:
+            return
+        from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+        command = parse_canonical_command(turn.text)
+        # "Stop", "ruko": JARVIS is meant to go quiet.
+        guard.owner_said(
+            turn.text,
+            reply_expected=command is None or command.kind != "stop",
+        )
+
     def _cancel_timeout(self) -> None:
         if self._timeout_handle is not None:
             self._timeout_handle.cancel()
@@ -701,6 +762,14 @@ class VoiceRuntimeController:
                     )
 
             await self.audio.start()
+            prepare = getattr(self._local_status_speech, "prepare", None)
+            if callable(prepare):
+                from jarvis.voice.turn_guard import PHRASES
+
+                self._prepare_task = asyncio.create_task(
+                    prepare(PHRASES), name="jarvis-prepare-sentences"
+                )
+                self._prepare_task.add_done_callback(_log_prepared)
             if isinstance(self.audio, PairedAudioRuntime):
                 LOGGER.info(
                     "Canonical microphone source is GStreamer WebRTC-AEC-cleaned DJI PCM; "
@@ -1016,6 +1085,7 @@ class VoiceRuntimeController:
         self._active_end = active_end
         contested_watch: asyncio.Task | None = None
         contested_recovery = None
+        guard_task: asyncio.Task[None] | None = None
         operator = None
         with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
             notice = await self._before_conversation_session()
@@ -1263,6 +1333,8 @@ class VoiceRuntimeController:
 
         speech_confirm_task: asyncio.Task[None] | None = None
         system_speaker = None
+        turn_guard = None
+        guard_speaking = False
 
         async def confirm_owner_speech() -> None:
             # A VAD "speaking" blip of a few ms (12 Dec: 9 ms right after the wake
@@ -1279,6 +1351,8 @@ class VoiceRuntimeController:
             if event.new_state == "speaking":
                 if system_speaker is not None:
                     system_speaker.owner_spoke()
+                if turn_guard is not None:
+                    turn_guard.owner_started()
                 if owner_activity.is_set() or wake_ack_started:
                     # Once the acknowledgement was requested, owner speech wins
                     # at once (it must never talk over the owner).
@@ -1289,6 +1363,8 @@ class VoiceRuntimeController:
                     )
                 self._arm_timeout(self.config.max_utterance_seconds)
             elif event.new_state == "listening":
+                if turn_guard is not None:
+                    turn_guard.owner_stopped()
                 if speech_confirm_task is not None and not speech_confirm_task.done():
                     speech_confirm_task.cancel()
                     speech_confirm_task = None
@@ -1358,6 +1434,10 @@ class VoiceRuntimeController:
 
         def on_playback_finished(event: PlaybackFinishedEvent) -> None:
             nonlocal standby_playback_finished, session_success_observed
+            if guard_speaking and not exit_in_progress:
+                # "One moment." is not the answer: the work goes on, so the
+                # end-of-conversation timer must not start here.
+                return
             if exit_in_progress:
                 standby_playback_finished = True
                 if standby_ack_observed:
@@ -1418,7 +1498,8 @@ class VoiceRuntimeController:
             request=request_sentence,
             played=played_segments,
             busy=lambda: (
-                getattr(bridge.conversation, "user_speaking", False) is True
+                guard_speaking
+                or getattr(bridge.conversation, "user_speaking", False) is True
                 or getattr(session, "agent_state", "") in {"thinking", "speaking"}
             ),
             user_turns=lambda: sum(
@@ -1438,6 +1519,10 @@ class VoiceRuntimeController:
                 )
                 active_end.set()
 
+        def set_guard_speaking(value: bool) -> None:
+            nonlocal guard_speaking
+            guard_speaking = value
+
         contested_recovery = ContestedRecovery(
             conversation=bridge.conversation,
             speak=speak_system,
@@ -1445,6 +1530,7 @@ class VoiceRuntimeController:
             answerer=desktop_session_for,
             command=plain_command_for,
             settled=speak_system.settled,
+            unanswered=lambda: turn_guard is not None and turn_guard.unanswered,
         )
         add_turn_observer = getattr(bridge, "add_accepted_turn_observer", None)
         if callable(add_turn_observer):
@@ -1458,6 +1544,20 @@ class VoiceRuntimeController:
             operator.attach_speaker(speak_system)
             if callable(add_turn_observer):
                 add_turn_observer(operator.observe_turn)
+        if self._local_status_speech is not None and callable(add_turn_observer):
+            turn_guard = self._build_turn_guard(
+                session=session,
+                conversation=bridge.conversation,
+                output=output,
+                played=played_segments,
+                closing=lambda: exit_in_progress or active_end.is_set(),
+                speaking=set_guard_speaking,
+                restart=restart_session,
+            )
+            add_turn_observer(
+                lambda turn: self._guard_turn(turn_guard, turn, exit_in_progress)
+            )
+            guard_task = asyncio.create_task(turn_guard.run(), name="jarvis-turn-guard")
         contested_watch = asyncio.create_task(
             contested_recovery.watch(), name="jarvis-contested-watch"
         )
@@ -1582,6 +1682,8 @@ class VoiceRuntimeController:
             self._cancel_timeout()
             if operator is not None:
                 operator.detach_speaker(speak_system)
+            if guard_task is not None:
+                guard_task.cancel()
             if contested_watch is not None:
                 contested_watch.cancel()
             if contested_recovery is not None:

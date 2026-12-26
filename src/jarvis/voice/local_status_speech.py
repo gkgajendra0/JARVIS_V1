@@ -26,6 +26,7 @@ _LOCAL_STATUS_SAMPLE_RATE = 24_000
 _LOCAL_STATUS_FRAME_MS = 20
 _LOCAL_STATUS_SYNTH_TIMEOUT_SECONDS = 10.0
 _LOCAL_STATUS_PLAYBACK_TIMEOUT_SECONDS = 20.0
+_MAX_PREPARED = 16
 
 
 class LocalStatusSpeech(Protocol):
@@ -45,6 +46,34 @@ class WindowsLocalStatusSpeech:
             raise ValueError("local status speech timeouts must be positive")
         self._synth_timeout_seconds = synth_timeout_seconds
         self._playback_timeout_seconds = playback_timeout_seconds
+        # Fixed sentences made ahead of time, so they play at once.
+        self._ready: dict[str, bytes] = {}
+
+    async def prepare(self, texts: tuple[str, ...]) -> int:
+        """Synthesize fixed sentences now; returns how many are ready."""
+
+        for text in texts:
+            if text in self._ready or len(self._ready) >= _MAX_PREPARED:
+                continue
+            path = self._temporary_path()
+            try:
+                await self._synthesize_to_wave(path, text)
+                self._ready[text] = path.read_bytes()
+            finally:
+                self._remove(path)
+        return len(self._ready)
+
+    @staticmethod
+    def _temporary_path() -> Path:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+            return Path(handle.name)
+
+    @staticmethod
+    def _remove(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.warning("Temporary local status WAV could not be removed: %s", path)
 
     async def _synthesize_to_wave(self, path: Path, text: str) -> None:
         powershell = shutil.which("powershell.exe") or shutil.which("powershell")
@@ -147,20 +176,16 @@ try {{
         if not script:
             raise ValueError("local status speech text must not be empty")
 
-        path: Path | None = None
+        path = self._temporary_path()
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
-                path = Path(handle.name)
-            await self._synthesize_to_wave(path, script)
+            ready = self._ready.get(script)
+            if ready is not None:
+                path.write_bytes(ready)
+            else:
+                await self._synthesize_to_wave(path, script)
             await self._play_wave(output, path)
         finally:
-            if path is not None:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    LOGGER.warning(
-                        "Temporary local status WAV could not be removed: %s", path
-                    )
+            self._remove(path)
 
 
 def build_local_status_speech() -> LocalStatusSpeech | None:

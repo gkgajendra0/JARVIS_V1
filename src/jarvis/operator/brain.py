@@ -194,7 +194,14 @@ class GeminiOperatorBrain:
         if client is None:
             from google import genai
 
-            client = genai.Client(api_key=api_key)
+            from jarvis.voice.gemini_tls import shared_ssl_context
+
+            # A client without a context builds its own on the event loop:
+            # 0.7-2.3 s in which JARVIS heard nothing (owner PC, 26 Dec 2026).
+            client = genai.Client(
+                api_key=api_key,
+                http_options={"client_args": {"verify": shared_ssl_context()}},
+            )
         self._client = client
 
     def ask(

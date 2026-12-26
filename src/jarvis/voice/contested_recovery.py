@@ -31,6 +31,7 @@ LOGGER = logging.getLogger(__name__)
 _QUESTION_SETTLE_SECONDS = 1.5
 _RESTART_SETTLE_SECONDS = 2.5
 _POLL_SECONDS = 0.25
+_SAY_AGAIN = "Sorry, I lost track for a moment. Please say that again."
 
 
 class ContestedRecovery:
@@ -43,6 +44,7 @@ class ContestedRecovery:
         answerer: Callable[[str], Any],
         command: Callable[[str], Any] | None = None,
         settled: Callable[[], Awaitable[None]] | None = None,
+        unanswered: Callable[[], bool] = lambda: False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._conversation = conversation
@@ -51,6 +53,7 @@ class ContestedRecovery:
         self._answerer = answerer
         self._command = command
         self._settled = settled
+        self._unanswered = unanswered
         self._clock = clock
         self._handled = False
         self._asked: str | None = None
@@ -90,6 +93,8 @@ class ContestedRecovery:
                     self._handled = True
                     LOGGER.info("Contested conversation with no new words")
                     await self._settled()
+                    if self._unanswered():
+                        await self._speak(_SAY_AGAIN)
                     self._restart()
                     return
                 if (
@@ -120,7 +125,7 @@ class ContestedRecovery:
         task.add_done_callback(self._tasks.discard)
 
     async def _recover(self, turn: Any) -> None:
-        reply = "Sorry, I lost track for a moment. Please say that again."
+        reply = _SAY_AGAIN
         try:
             session = self._answerer(self._conversation.session_id)
             outcome = (
