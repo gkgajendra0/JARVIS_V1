@@ -108,6 +108,10 @@ def _log_prepared(task: asyncio.Task) -> None:
         LOGGER.info("Fixed sentences ready | count=%s", task.result())
 
 
+def _nothing_said() -> bool:
+    return False
+
+
 def _system_reply(bridge):
     """Context marking a Jarvis-initiated utterance (tolerates test doubles)."""
 
@@ -154,6 +158,9 @@ def restrict_tools(tools: list, allowlist: frozenset[str] | None) -> list:
 class VoiceRuntimeController:
     """Own wake, activation, active-session, recovery, and shutdown truth."""
 
+    # Whether one of JARVIS's own sentences is on its way or playing.
+    _sentence_in_progress: Callable[[], bool] = staticmethod(_nothing_said)
+
     def __init__(
         self,
         config: JarvisConfig,
@@ -183,8 +190,6 @@ class VoiceRuntimeController:
         self._own_voice = own_voice
         self._prepare_task: asyncio.Task[int] | None = None
         self._prepare_tries = 0
-        # Whether one of those sentences is on its way or playing.
-        self._sentence_in_progress: Callable[[], bool] = lambda: False
         if session_audio_tap is not None and not callable(session_audio_tap):
             raise TypeError("session_audio_tap must be callable")
         # Isolated lab diagnostics only; None (normal Jarvis) adds no audio observer.
@@ -1739,7 +1744,7 @@ class VoiceRuntimeController:
             await active_end.wait()
         finally:
             self._cancel_timeout()
-            self._sentence_in_progress = lambda: False
+            self._sentence_in_progress = _nothing_said
             if operator is not None:
                 operator.detach_speaker(speak_system)
             if guard_task is not None:

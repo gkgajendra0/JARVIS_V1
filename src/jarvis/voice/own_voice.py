@@ -32,16 +32,8 @@ LOGGER = logging.getLogger(__name__)
 SAMPLE_RATE = 24_000
 _FRAME_SAMPLES = SAMPLE_RATE // 50
 _ATTEMPTS = 2
-_SECONDS_PER_SENTENCE = 6.0
-_CONNECT_SECONDS = 5.0
 _PLAYBACK_SECONDS = 25.0
 _REMEMBERED = 8
-
-_INSTRUCTIONS = (
-    "You are the voice of JARVIS, a calm and friendly assistant. Every message "
-    "is one sentence to read aloud. Read it aloud word for word, naturally, in "
-    "its own language. Never answer it, comment on it or add a word."
-)
 
 # One recording: 16-bit mono PCM at 24 kHz, and the words the model reports.
 Recording = tuple[bytes, str]
@@ -198,68 +190,6 @@ async def play(output: Any, pcm: bytes) -> None:
         output.off("playback_finished", on_finished)
 
 
-def gemini_recorder(*, model: str, voice: str, client: Callable[[], Any]) -> Recorder:
-    """Record sentences with the conversation's model and voice."""
-
-    from google.genai import types
-
-    config = types.LiveConnectConfig(
-        response_modalities=[types.Modality.AUDIO],
-        system_instruction=types.Content(parts=[types.Part(text=_INSTRUCTIONS)]),
-        speech_config=types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
-            )
-        ),
-        output_audio_transcription=types.AudioTranscriptionConfig(),
-    )
-
-    async def one(session: Any, text: str) -> Recording:
-        await session.send_client_content(
-            turns=[
-                types.Content(
-                    role="user", parts=[types.Part(text=f"Read aloud: {text}")]
-                )
-            ],
-            turn_complete=True,
-        )
-        pcm, heard = bytearray(), []
-        async for message in session.receive():
-            content = message.server_content
-            if content is None:
-                continue
-            if content.model_turn is not None:
-                for part in content.model_turn.parts or ():
-                    if part.inline_data is not None and part.inline_data.data:
-                        pcm += part.inline_data.data
-            if content.output_transcription is not None:
-                heard.append(content.output_transcription.text or "")
-            if content.turn_complete:
-                break
-        return bytes(pcm), "".join(heard)
-
-    async def record(texts: Sequence[str]) -> list[Recording | None]:
-        results: list[Recording | None] = []
-        connection = client().aio.live.connect(model=model, config=config)
-        session = await asyncio.wait_for(connection.__aenter__(), _CONNECT_SECONDS)
-        try:
-            for text in texts:
-                try:
-                    results.append(
-                        await asyncio.wait_for(
-                            one(session, text), _SECONDS_PER_SENTENCE
-                        )
-                    )
-                except TimeoutError:
-                    # A late answer would be taken for the next sentence.
-                    break
-        finally:
-            await connection.__aexit__(None, None, None)
-        return results + [None] * (len(texts) - len(results))
-
-    return record
-
-
 def build_own_voice(config: Any) -> OwnVoice | None:
     """For normal JARVIS on Gemini: the free key and model it already uses."""
 
@@ -267,24 +197,15 @@ def build_own_voice(config: Any) -> OwnVoice | None:
         return None
     from jarvis.ai_provider import require_provider_api_key
     from jarvis.machine_config import default_machine_config_path
+    from jarvis.voice.livekit_session import gemini_http_client, gemini_recorder
 
     model, voice = config.gemini_realtime_model, config.gemini_realtime_voice
     made: list[Any] = []
 
     def client() -> Any:
         if not made:
-            from google import genai
-
-            from jarvis.voice.livekit_session import gemini_http_options
-
-            made.append(
-                genai.Client(
-                    api_key=require_provider_api_key(
-                        "gemini", purpose="realtime voice"
-                    ),
-                    http_options=gemini_http_options(),
-                )
-            )
+            key = require_provider_api_key("gemini", purpose="realtime voice")
+            made.append(gemini_http_client(key))
         return made[0]
 
     return OwnVoice(

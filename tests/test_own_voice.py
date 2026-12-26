@@ -7,8 +7,9 @@ import types
 
 import pytest
 
-from jarvis.voice import own_voice
-from jarvis.voice.own_voice import OwnVoice, gemini_recorder, is_reading_of
+from jarvis.voice import livekit_session, own_voice
+from jarvis.voice.livekit_session import gemini_recorder
+from jarvis.voice.own_voice import OwnVoice, is_reading_of
 from jarvis.voice.system_speech import SystemSpeaker
 
 
@@ -128,7 +129,7 @@ def message(*, audio=None, text=None, done=False):
 
 @pytest.mark.asyncio
 async def test_one_connection_with_the_same_voice_records_them_all(monkeypatch):
-    monkeypatch.setattr(own_voice, "_SECONDS_PER_SENTENCE", 0.1)
+    monkeypatch.setattr(livekit_session, "_RECORD_SENTENCE_SECONDS", 0.1)
     opened, sent = [], []
 
     class Session:
