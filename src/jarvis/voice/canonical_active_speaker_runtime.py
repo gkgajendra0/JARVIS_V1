@@ -47,6 +47,8 @@ from jarvis.voice.runtime_prewarm import (
     prewarm_enabled,
     run_prewarm,
 )
+from jarvis.tv.config import load_tv_config
+from jarvis.tv.voice_tools import TvAgentTools
 from jarvis.voice.work_tools import WorkAgentTools
 from jarvis.work.models import WorkDeliveryKind, WorkState
 from jarvis.work.provider_retry import delivery_retry_delay_seconds, provider_retry_hint
@@ -124,6 +126,9 @@ class _SessionToolBundle:
             )
         if self._work_runtime is not None:
             tools.extend(WorkAgentTools(self._work_runtime, conversation).tools)
+        tv_config = load_tv_config()
+        if tv_config.enabled:
+            tools.extend(TvAgentTools(tv_config).tools)
         return _with_recall(
             tools,
             conversation,
