@@ -9,33 +9,33 @@ description = "Clean application foundation for JARVIS V1."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "livekit==1.1.18",
-    "livekit-agents[google,openai]==1.8.3",
-    "livekit-plugins-google==1.8.3",
+    "livekit==1.4.0",
+    "livekit-agents[google,openai]==1.9.7",
+    "livekit-plugins-google==1.9.7",
     "livekit-wakeword==0.2.1",
     "openwakeword==0.6.0",
     "openai==2.54.0",
     "PyJWT[crypto]>=2.10,<3",
     "google-genai==2.22.0",
-    "exa-py==2.20.0",
+    "exa-py==2.31.0",
     "dbos==2.31.1",
     "sounddevice>=0.5,<1",
     "numpy>=2,<3",
-    "opencv-python==5.0.0.93",
-    "opencv-contrib-python==5.0.0.93",
+    "opencv-python==5.1.0.95",
+    "opencv-contrib-python==5.1.0.95",
     "cryptography==50.0.1",
     "number-parser==0.3.2",
-    "pydantic==2.13.5",
+    "pydantic==2.14.4",
     "psutil==7.2.2",
     "structlog==26.1.0",
-    "opentelemetry-api==1.44.0",
-    "opentelemetry-sdk==1.44.0",
-    "opentelemetry-exporter-otlp-proto-grpc==1.44.0",
+    "opentelemetry-api==1.46.2",
+    "opentelemetry-sdk==1.46.2",
+    "opentelemetry-exporter-otlp-proto-grpc==1.46.2",
     "rfc8785==0.1.4",
-    "pypi-attestations==0.0.30",
-    "zeroconf==0.151.3",
+    "pypi-attestations==0.0.32",
+    "zeroconf==0.154.1",
     "tomli-w==1.2.0",
-    "tzdata==2026.5",
+    "tzdata==2026.6",
 ]
 
 [project.scripts]
@@ -75,25 +75,25 @@ jarvis-step7-smoke = "jarvis.capabilities.smoke:main"
 
 [project.optional-dependencies]
 vision = [
-    "torch==2.13.0",
-    "torchvision==0.28.0",
-    "rfdetr==1.9.4",
-    "trackers==2.6.0",
-    "mediapipe==1.0.1",
-    "onnxruntime==1.29.0",
+    "torch==2.16.0",
+    "torchvision==0.29.2",
+    "rfdetr==1.13.2",
+    "trackers==2.7.1",
+    "mediapipe==1.5.0",
+    "onnxruntime==1.32.0",
     "bleak>=1,<3",
     "duvc-ctl==2.1.0; platform_system == 'Windows'",
 ]
 retrieval = [
-    "sentence-transformers==6.0.1",
-    "transformers==5.16.1",
+    "sentence-transformers==6.3.0",
+    "transformers==5.27.1",
 ]
-phase45d-verifier = ["gliclass==0.1.20"]
+phase45d-verifier = ["gliclass==0.1.22"]
 phase45d-acceptance = ["scipy>=1.14,<2"]
 phase45d-task-guard = [
-    "sentence-transformers==6.0.1",
-    "transformers==5.16.1",
-    "scikit-learn==1.9.0",
+    "sentence-transformers==6.3.0",
+    "transformers==5.27.1",
+    "scikit-learn==1.9.1",
     "psutil==7.2.2",
 ]
 speaker = ["sherpa-onnx==1.13.6"]
@@ -104,11 +104,11 @@ active-speaker = [
 active-speaker-benchmark = [
     "python_speech_features==0.6",
     "scipy>=1.14,<2",
-    "scikit-learn==1.9.0",
+    "scikit-learn==1.9.1",
     "psutil==7.2.2",
 ]
 sensor-av = [
-    "gstreamer-bundle==1.28.6; platform_system == 'Windows'",
+    "gstreamer-bundle==1.28.10; platform_system == 'Windows'",
 ]
 computer-use = [
     "mss==10.2.0; platform_system == 'Windows'",
@@ -121,20 +121,20 @@ windows-hands = [
     "winrt-Windows.Foundation==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Media.Control==3.2.1; platform_system == 'Windows'",
 ]
-hands-files = ["Send2Trash==2.1.0"]
+hands-files = ["Send2Trash==2.2.0"]
 hands-documents = [
     "python-docx==1.2.0",
     "openpyxl==3.1.5",
     "python-pptx==1.0.2",
 ]
-browser-hands = ["playwright==1.62.0"]
+browser-hands = ["playwright==1.66.1"]
 device-hands = [
     "screen-brightness-control==0.27.2; platform_system == 'Windows'",
     "winrt-Windows.Foundation.Collections==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Devices.Enumeration==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Devices.Bluetooth==3.2.1; platform_system == 'Windows'",
 ]
-development-hands = ["dulwich==1.2.12"]
+development-hands = ["dulwich==1.2.22"]
 hands = [
     "pywin32==312; platform_system == 'Windows'",
     "pycaw==20251023; platform_system == 'Windows'",
@@ -144,19 +144,19 @@ hands = [
     "winrt-Windows.Media.Control==3.2.1; platform_system == 'Windows'",
     "mss==10.2.0; platform_system == 'Windows'",
     "pyautogui==0.9.54; platform_system == 'Windows'",
-    "Send2Trash==2.1.0",
+    "Send2Trash==2.2.0",
     "python-docx==1.2.0",
     "openpyxl==3.1.5",
     "python-pptx==1.0.2",
-    "playwright==1.62.0",
+    "playwright==1.66.1",
     "screen-brightness-control==0.27.2; platform_system == 'Windows'",
     "winrt-Windows.Devices.Enumeration==3.2.1; platform_system == 'Windows'",
     "winrt-Windows.Devices.Bluetooth==3.2.1; platform_system == 'Windows'",
-    "dulwich==1.2.12",
+    "dulwich==1.2.22",
     "uroman==1.3.1.1",
-    "jellyfish==1.2.1",
+    "jellyfish==1.3.0",
 ]
-dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "ruff==0.16.5"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "ruff==0.17.8"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
