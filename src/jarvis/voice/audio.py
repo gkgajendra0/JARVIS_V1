@@ -8,6 +8,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -31,6 +32,9 @@ CAPTURE_QUEUE_CAPACITY_FRAMES = 1_000
 _INPUT_CLOSED = object()
 
 
+_ECHO_TAIL_SECONDS = 0.35
+
+
 class SessionAudioInput(io.AudioInput):
     """Bounded queue that connects local PCM to one AgentSession."""
 
@@ -43,6 +47,23 @@ class SessionAudioInput(io.AudioInput):
         )
         self._closed = False
         self._transport_enabled = True
+        self._deaf = 0
+        self._deaf_until = 0.0
+
+    @contextmanager
+    def deaf(self):
+        """Hear silence while JARVIS's own recording plays, and just after.
+
+        On a busy PC the echo canceller let it through: JARVIS heard "still
+        working on it", took it for the owner and answered (26 Dec 2026).
+        """
+
+        self._deaf += 1
+        try:
+            yield
+        finally:
+            self._deaf -= 1
+            self._deaf_until = time.monotonic() + _ECHO_TAIL_SECONDS
 
     def push_frame(
         self,
@@ -53,6 +74,13 @@ class SessionAudioInput(io.AudioInput):
         del observed_at_monotonic
         if self._closed or not self._transport_enabled or self._queue.full():
             return False
+        if self._deaf or time.monotonic() < self._deaf_until:
+            frame = rtc.AudioFrame(
+                bytes(len(frame.data) * 2),
+                frame.sample_rate,
+                frame.num_channels,
+                frame.samples_per_channel,
+            )
         self._queue.put_nowait(frame)
         return True
 

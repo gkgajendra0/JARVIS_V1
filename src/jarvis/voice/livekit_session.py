@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
@@ -184,7 +185,11 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             instructions=build_instructions(
                 default_media_target=config.default_media_target
             ),
-            input_audio_transcription={},
+            input_audio_transcription=(
+                google_types.AudioTranscriptionConfig(language_codes=languages)
+                if (languages := spoken_languages())
+                else {}
+            ),
             output_audio_transcription={},
             **options,
             realtime_input_config=google_types.RealtimeInputConfig(
@@ -230,6 +235,26 @@ def _create_realtime_model(config: JarvisConfig, *, target=None, transport_state
             interrupt_response=True,
         ),
     )
+
+
+LANGUAGES_ENV = "JARVIS_VOICE_LANGUAGES"
+
+
+def spoken_languages() -> list[str]:
+    """Languages the owner speaks, e.g. ``en-IN,hi-IN``; empty: detect per turn.
+
+    Opt-in: Google documents the hint for its live transcription model, not for
+    the conversational Live model, so the default request is unchanged. Without
+    it a short "yes" came back as "Ouais" (owner PC, 26 Dec 2026).
+    """
+
+    codes = [c.strip() for c in os.environ.get(LANGUAGES_ENV, "").split(",")]
+    codes = [c for c in codes if c]
+    if len(codes) > 5 or any(
+        not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", c) for c in codes
+    ):
+        raise ValueError(f"{LANGUAGES_ENV} must list language codes such as en-IN")
+    return codes
 
 
 ENDPOINT_SILENCE_ENV = "JARVIS_GEMINI_SILENCE_MS"
@@ -1061,6 +1086,87 @@ def gemini_http_options(timeout_s: float = DEFAULT_API_CONNECT_OPTIONS.timeout):
         client_args={"verify": context},
         async_client_args={"verify": context, "ssl": context},
     )
+
+
+def gemini_http_client(api_key: str):
+    return genai.Client(api_key=api_key, http_options=gemini_http_options())
+
+
+_READ_ALOUD = (
+    "You are the voice of JARVIS, a calm and friendly assistant. Every message "
+    "is one sentence to read aloud. Read it aloud word for word, naturally, in "
+    "its own language. Never answer it, comment on it or add a word."
+)
+_RECORD_CONNECT_SECONDS = 5.0
+_RECORD_SENTENCE_SECONDS = 6.0  # and more for each word: about real time
+_RECORD_WORD_SECONDS = 0.6
+
+
+def gemini_recorder(*, model: str, voice: str, client: Callable[[], Any]) -> Callable:
+    """Record sentences with the conversation's model and voice, on a connection
+    of its own without tools or microphone (see jarvis.voice.own_voice)."""
+
+    config = google_types.LiveConnectConfig(
+        response_modalities=[google_types.Modality.AUDIO],
+        system_instruction=google_types.Content(
+            parts=[google_types.Part(text=_READ_ALOUD)]
+        ),
+        speech_config=google_types.SpeechConfig(
+            voice_config=google_types.VoiceConfig(
+                prebuilt_voice_config=google_types.PrebuiltVoiceConfig(voice_name=voice)
+            )
+        ),
+        output_audio_transcription=google_types.AudioTranscriptionConfig(),
+    )
+
+    async def one(session: Any, text: str) -> tuple[bytes, str]:
+        await session.send_client_content(
+            turns=[
+                google_types.Content(
+                    role="user", parts=[google_types.Part(text=f"Read aloud: {text}")]
+                )
+            ],
+            turn_complete=True,
+        )
+        pcm, heard = bytearray(), []
+        async for message in session.receive():
+            content = message.server_content
+            if content is None:
+                continue
+            if content.model_turn is not None:
+                for part in content.model_turn.parts or ():
+                    if part.inline_data is not None and part.inline_data.data:
+                        pcm += part.inline_data.data
+            if content.output_transcription is not None:
+                heard.append(content.output_transcription.text or "")
+            if content.turn_complete:
+                break
+        return bytes(pcm), "".join(heard)
+
+    async def record(texts: list[str]) -> list[tuple[bytes, str] | None]:
+        results: list[tuple[bytes, str] | None] = []
+        connection = client().aio.live.connect(model=model, config=config)
+        session = await asyncio.wait_for(
+            connection.__aenter__(), _RECORD_CONNECT_SECONDS
+        )
+        try:
+            for text in texts:
+                try:
+                    results.append(
+                        await asyncio.wait_for(
+                            one(session, text),
+                            _RECORD_SENTENCE_SECONDS
+                            + _RECORD_WORD_SECONDS * len(text.split()),
+                        )
+                    )
+                except TimeoutError:
+                    # A late answer would be taken for the next sentence.
+                    break
+        finally:
+            await connection.__aexit__(None, None, None)
+        return results + [None] * (len(texts) - len(results))
+
+    return record
 
 
 class JarvisGeminiRealtimeModel(google.realtime.RealtimeModel):

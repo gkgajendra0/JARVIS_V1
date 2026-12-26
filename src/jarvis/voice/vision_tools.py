@@ -52,7 +52,24 @@ class VisionAgentTools:
         camera = report.get("camera", {})
         safe_camera = dict(camera) if isinstance(camera, dict) else {}
 
+        paused: dict[str, object] = {}
+        if report.get("paused") is True:
+            # Not "nobody is there": JARVIS cannot see now.
+            for key in ("visible_people", "visible_heads", "framing_source"):
+                if key in status:
+                    status[key] = None
+            paused = {
+                "paused": True,
+                "paused_for": report.get("paused_for") or "a heavy program",
+                "guidance": (
+                    "The camera is paused because this program uses most of the "
+                    "PC. It returns by itself when the program closes. Say that "
+                    "you cannot see right now; never guess."
+                ),
+            }
+
         return {
+            **paused,
             "status": status,
             "camera": safe_camera,
             "recent_events": safe_events,

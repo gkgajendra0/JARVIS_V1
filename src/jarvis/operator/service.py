@@ -14,6 +14,7 @@ import os
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from jarvis.operator.handoff import Handoff
 from jarvis.operator.task import OperatorReport, OperatorTask
 
 LOGGER = logging.getLogger(__name__)
@@ -64,25 +65,46 @@ class OperatorService:
         if self._speaker is speaker:
             self._speaker = None
 
-    async def _say(self, text: str) -> None:
+    async def _say(self, text: str) -> bool:
+        """Whether the owner heard it."""
+
         if not text:
-            return
+            return True
         speaker = self._speaker
         if speaker is None:
             self._unspoken.append(text)
             LOGGER.info("Operator message kept until the next conversation")
-            return
-        try:
-            await speaker(text)
-        except Exception:
-            LOGGER.warning("Operator message could not be spoken", exc_info=True)
+            return False
+        question = self.pending_question() == text
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(1.0)
+                if question and self.pending_question() != text:
+                    return False
+            try:
+                if await speaker(text) is not False:
+                    if question and self._task is not None:
+                        self._task.question_heard()
+                    return True
+            except Exception:
+                LOGGER.warning("Operator message could not be spoken", exc_info=True)
+        if not question:
+            # A result is still news in the next conversation.
+            self._unspoken.append(text)
+        return False
 
     # -- the goal ----------------------------------------------------------------
 
     def busy(self) -> bool:
-        return self._runner is not None and not self._runner.done()
+        """Working on a goal; a finished task that is still speaking is not."""
 
-    def start(self, goal: str) -> dict[str, Any]:
+        return (
+            self._runner is not None
+            and not self._runner.done()
+            and not (self._task is not None and self._task.report.finished())
+        )
+
+    def start(self, goal: str, *, handoff: Handoff | None = None) -> dict[str, Any]:
         goal = " ".join(str(goal).split())[:1500]
         if not goal:
             return {"ok": False, "status": "invalid", "reason": "no goal"}
@@ -106,7 +128,7 @@ class OperatorService:
             LOGGER.warning("Operator brain unavailable: %s", exc)
             return {"ok": False, "status": "unavailable", "reason": str(exc)[:200]}
         steps = self._steps_factory(self._runtime, goal)
-        task = OperatorTask(goal, brain, steps, announce=self._say)
+        task = OperatorTask(goal, brain, steps, announce=self._say, handoff=handoff)
         self._task = task
         self._runner = asyncio.get_running_loop().create_task(
             self._run(task), name="jarvis-operator"
@@ -121,7 +143,14 @@ class OperatorService:
     def steer(self, words: str) -> dict[str, Any]:
         task = self._task
         if not self.busy() or task is None:
-            return {"ok": False, "status": "idle"}
+            return {
+                "ok": False,
+                "status": "idle",
+                "guidance": (
+                    "The operator already finished; nothing was passed on. If the "
+                    "user asked for something new, start it now."
+                ),
+            }
         if task.waiting_for_answer():
             task.answer(words)
             return {"ok": True, "status": "answered"}
@@ -160,6 +189,7 @@ class OperatorService:
         accepted = getattr(turn, "accepted_at", None)
         when = accepted.timestamp() if hasattr(accepted, "timestamp") else 0.0
         if when and when < task.asked_at:
+            task.heard(text)
             return  # said before the question was asked
         if task.answer(text):
             LOGGER.info("Operator question answered by the owner's words")
@@ -187,7 +217,7 @@ class OperatorService:
 
     def pending_question(self) -> str:
         task = self._task
-        if self.busy() and task is not None and task.waiting_for_answer():
+        if self.busy() and task is not None:
             return task.report.question
         return ""
 

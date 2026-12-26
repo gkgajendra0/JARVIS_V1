@@ -52,6 +52,7 @@ HCU_SOCKET_ENV = "JARVIS_HCU_SOCKET"
 HCU_SESSION = "jarvis-hands"
 _CALL_TIMEOUT_SECONDS = 30.0
 _START_TIMEOUT_SECONDS = 20.0
+_WARM_AGAIN_SECONDS = 120.0
 
 
 def engine_selected() -> bool:
@@ -174,6 +175,7 @@ class HcuDesktopEngine:
             waker = default_waker()
         self._waker = waker
         self._pids: dict[str, int] = {}
+        self._used = 0.0
         self.last_wake: str = ""
 
     # -- lifecycle ---------------------------------------------------------
@@ -226,6 +228,24 @@ class HcuDesktopEngine:
         self._started_ms = (time.perf_counter() - started) * 1000
         return self._desktop
 
+    def warm(self) -> str:
+        """Have the daemon running before the first command needs it.
+
+        Starts and connects only: no window is listed, read or touched. Cold,
+        this cost the first operator step 10 s on a busy PC (26 Dec 2026).
+        """
+
+        with self._lock:
+            if self._desktop is None:
+                self._connect()
+                self._used = time.monotonic()
+                return "started"
+            if time.monotonic() - self._used > _WARM_AGAIN_SECONDS:
+                self._starter()  # does nothing while the daemon runs
+                self._used = time.monotonic()
+                return "checked"
+            return "ready"
+
     @property
     def instance_id(self) -> str:
         hello = getattr(self._transport, "hello", None)
@@ -264,6 +284,7 @@ class HcuDesktopEngine:
             )
         )
         with self._lock:
+            self._used = time.monotonic()
             try:
                 desktop = self._connect()
                 try:

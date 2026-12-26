@@ -581,3 +581,107 @@ def test_evidence_survives_an_ocr_slip_but_not_a_different_message():
     assert evidence_seen(_norm("aur bhai kahan ho?"), seen)
     assert not evidence_seen(_norm("see you tomorrow at office"), seen)
     assert not evidence_seen(_norm("hi"), _norm("this"))
+
+
+@pytest.mark.asyncio
+async def test_stop_the_game_is_work_when_nothing_is_running(world, monkeypatch):
+    """Owner PC, 26 Dec: "Stop the game in Vodka" was answered twice with "The
+    background task has been stopped" while the game kept running."""
+
+    from jarvis.operator.service import configure_operator
+    from jarvis.voice.operator_tools import (
+        OperatorAgentTools,
+        names_something_to_stop,
+    )
+
+    for words in ("Stop it.", "okay cancel that task", "रुको", "stop working on it"):
+        assert not names_something_to_stop(words), words
+    for words in ("Stop the game in Vodka.", "Okay, then stop the game from Vodka."):
+        assert names_something_to_stop(words), words
+
+    service = OperatorService(runtime=world.tools._runtime, brain_factory=lambda: None)
+    started = []
+    monkeypatch.setattr(
+        service,
+        "start",
+        lambda goal: started.append(goal) or {"ok": True, "status": "started"},
+    )
+    configure_operator(service)
+    try:
+        tools = OperatorAgentTools(world.conversation)
+        idle = await tools.operator_stop(world.utter("stop it"))
+        assert (idle["ok"], idle["status"]) == (False, "nothing_running")
+        result = await tools.operator_stop(world.utter("Stop the game in Vodka."))
+        assert result["status"] == "started"
+        assert "Nothing is stopped yet" in result["guidance"]
+        assert started == ["Stop the game in Vodka."]
+    finally:
+        configure_operator(None)
+
+
+@pytest.mark.asyncio
+async def test_words_before_the_question_was_heard_do_not_answer_it(world):
+    from jarvis.conversation import ConversationRole
+
+    service = OperatorService(runtime=world.tools._runtime, brain_factory=lambda: None)
+    task, _, _ = _task(world, ScriptedBrain([]))
+    task._announce = service._say
+    service._task = task
+    service._runner = asyncio.get_running_loop().create_future()  # busy
+    heard = asyncio.Event()
+
+    async def speaker(_text):
+        await heard.wait()
+        return True
+
+    def owner(words):
+        world.conversation.begin_user_activity()
+        world.conversation.end_user_activity()
+        service.observe_turn(
+            world.conversation.accept_turn(ConversationRole.USER, words)
+        )
+
+    service.attach_speaker(speaker)
+    asker = asyncio.create_task(task._ask_owner("Which game?"))
+    await asyncio.sleep(0.01)
+    owner("are you working on something?")
+    await asyncio.sleep(0.01)
+    assert not asker.done()
+    assert task._heard == ["are you working on something?"]
+    heard.set()
+    await asyncio.sleep(0.01)
+    owner("GTSX")
+    assert await asyncio.wait_for(asker, 2) == "GTSX"
+    service._runner.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_plain_command_does_not_wait_for_the_operator(world, monkeypatch):
+    from jarvis.operator.service import configure_operator
+    from jarvis.voice import hands_goal_tools
+    from jarvis.voice.operator_tools import OperatorAgentTools
+
+    service = OperatorService(runtime=world.tools._runtime, brain_factory=lambda: None)
+    started, ran, answer = [], [], ["Done."]
+    monkeypatch.setattr(
+        service, "start", lambda goal: started.append(goal) or {"ok": True}
+    )
+
+    async def plain(turn):
+        ran.append(turn.text)
+        return answer[0]
+
+    monkeypatch.setattr(hands_goal_tools, "plain_command_for", lambda _sid: plain)
+    configure_operator(service)
+    try:
+        tools = OperatorAgentTools(world.conversation)
+        done = await tools.operator_start(world.utter("close Notepad"), "close it")
+        assert (done["status"], ran, started) == ("done", ["close Notepad"], [])
+        # Not possible that way, or not a plain command: the operator's work.
+        answer[0] = "I couldn't do that: no window."
+        await tools.operator_start(world.utter("close Notepad"), "close Notepad")
+        await tools.operator_start(world.utter("open Notepad"), "open Notepad")
+        await tools.operator_start(world.utter("play some music for me"), "music")
+        assert len(started) == 3 and len(ran) == 2
+    finally:
+        configure_operator(None)

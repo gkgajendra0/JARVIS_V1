@@ -29,6 +29,9 @@ DEFAULT_MODEL = "gemini-3.8-flash"
 DEFAULT_DAILY_LIMIT_INR = 50.0
 USD_TO_INR = 88.0
 CALL_TIMEOUT_SECONDS = 30.0
+# A normal answer takes 2-7 s. One that hangs is asked again early instead of
+# after half a minute (owner PC, 26 Dec: 28 s of silence, then "504").
+FIRST_TIMEOUT_SECONDS = 12.0
 
 # USD per million tokens (input, output), checked 24 Dec 2026.
 PRICES: dict[str, tuple[float, float]] = {
@@ -39,7 +42,8 @@ PRICES: dict[str, tuple[float, float]] = {
 INTRO_PRICES = {"gemini-3.8-flash": (0.75, 3.75)}
 INTRO_END = datetime(2027, 1, 1, tzinfo=UTC)
 _RETRYABLE = re.compile(
-    r"\b(429|500|502|503|504|overload|unavailable|demand)", re.IGNORECASE
+    r"\b(429|500|502|503|504|overload|unavailable|demand|deadline|timed? ?out)",
+    re.IGNORECASE,
 )
 
 
@@ -194,7 +198,18 @@ class GeminiOperatorBrain:
         if client is None:
             from google import genai
 
-            client = genai.Client(api_key=api_key)
+            from jarvis.voice.gemini_tls import shared_ssl_context
+
+            # A client without a context builds its own on the event loop:
+            # 0.7-2.3 s in which JARVIS heard nothing (owner PC, 26 Dec 2026).
+            context = shared_ssl_context()
+            client = genai.Client(
+                api_key=api_key,
+                http_options={
+                    "client_args": {"verify": context},
+                    "async_client_args": {"verify": context, "ssl": context},
+                },
+            )
         self._client = client
 
     def ask(
@@ -210,7 +225,6 @@ class GeminiOperatorBrain:
             system_instruction=system,
             response_mime_type="application/json",
             max_output_tokens=2048,
-            http_options=types.HttpOptions(timeout=int(CALL_TIMEOUT_SECONDS * 1000)),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(
                 disable=True
             ),
@@ -220,6 +234,8 @@ class GeminiOperatorBrain:
         last: Exception | None = None
         for attempt in range(2):
             started = time.perf_counter()
+            seconds = CALL_TIMEOUT_SECONDS if attempt else FIRST_TIMEOUT_SECONDS
+            config.http_options = types.HttpOptions(timeout=int(seconds * 1000))
             try:
                 response = self._client.models.generate_content(
                     model=self.model,
@@ -228,8 +244,11 @@ class GeminiOperatorBrain:
                 )
             except Exception as exc:
                 last = exc
-                if attempt == 0 and _RETRYABLE.search(str(exc)):
-                    time.sleep(1.5)
+                slow = time.perf_counter() - started >= FIRST_TIMEOUT_SECONDS - 1
+                if attempt == 0 and (slow or _RETRYABLE.search(str(exc))):
+                    LOGGER.info("Operator brain asked again | %s", type(exc).__name__)
+                    if not slow:
+                        time.sleep(1.5)
                     continue
                 raise BrainError(f"the operator brain is unavailable: {exc}") from exc
             usage = response.usage_metadata

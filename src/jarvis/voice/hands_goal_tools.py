@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 
@@ -29,6 +30,8 @@ from jarvis.conversation import (
 )
 from jarvis.hands.orchestrator import HandsOrchestrationError, HandsOrchestrator
 from jarvis.hands.planner import HandsPlanningError, planning_failure_kind
+from jarvis.operator.handoff import UNGROUNDED
+from jarvis.operator.lessons import name_in
 from jarvis.performance import stages as perf_timing
 from jarvis.voice.execution_context import (
     ExecutedAction,
@@ -48,7 +51,7 @@ from jarvis.voice.hands_fast_path import (
     execute_fast_hint,
     normalize_fast_action,
 )
-from jarvis.voice.hands_orchestrator import VoiceHandsOrchestrator
+from jarvis.voice.hands_orchestrator import _TARGET_QUESTION, VoiceHandsOrchestrator
 from jarvis.voice.hands_proposals import (
     admit,
     bind,
@@ -469,6 +472,18 @@ def _names_this_action(proposal, clause: str) -> bool:
     return bool(set(words) & verbs) and all(w in words for w in wanted)
 
 
+_LIVE_TOOLS: weakref.WeakValueDictionary[str, HandsGoalAgentTools] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def plain_command_for(session_id: str):
+    """Runs a plain spoken command for this conversation without the model."""
+
+    tools = _LIVE_TOOLS.get(str(session_id or ""))
+    return tools.run_plain_command if tools is not None else None
+
+
 class HandsGoalAgentTools:
     """Hand one canonical USER goal at a time to the governed Hands orchestrator."""
 
@@ -505,6 +520,7 @@ class HandsGoalAgentTools:
         self._unavailable_activity_epoch: int | None = None
         self._execution_lock = asyncio.Lock()
         self._desktop = self._build_desktop_session()
+        _LIVE_TOOLS[conversation.session_id] = self
 
     def _build_desktop_session(self):
         """Typed desktop steps for Live, only when a desktop engine executes them."""
@@ -523,6 +539,36 @@ class HandsGoalAgentTools:
             app_resolver_factory=lambda: AppEntityResolver(WindowsAppsFolderCatalog()),
             transcript_wait_seconds=self._transcript_wait_seconds,
         )
+
+    async def run_plain_command(self, turn: ConversationTurn) -> str | None:
+        """Carry out the owner's newest words if they are one plain command.
+
+        Read from the canonical transcript by fixed rules, never from a model
+        response; grounding, Authority, permit and verification still apply.
+        Returns what to tell the owner, or None if it was not such a command.
+        """
+
+        command = parse_canonical_command(str(getattr(turn, "text", "") or ""))
+        users = [t for t in self._conversation.turns if t.role is ConversationRole.USER]
+        if (
+            command is None
+            or command.kind != "action"
+            or not users
+            or users[-1].turn_id != getattr(turn, "turn_id", None)
+        ):
+            return None
+        result = await self.execute_goal()
+        if result.get("ok") is True:
+            return "Done."
+        if result.get("status") == "handed_to_operator":
+            return "Let me try another way."
+        if result.get("status") in {"already_handled", "already_in_progress"}:
+            return None
+        question = result.get("clarification_question")
+        if question:
+            return str(question)
+        reason = str(result.get("reason") or "it did not work").rstrip(".")
+        return f"I couldn't do that: {reason}."
 
     @property
     def tools(self) -> list:
@@ -1496,7 +1542,12 @@ class HandsGoalAgentTools:
 
             signals = improvement_signals()
             if signals is not None:
-                signals.observe_hands_result(result)
+                # A handed-over request still counts as a quick command that failed.
+                signals.observe_hands_result(
+                    {**result, "status": result["quick_status"]}
+                    if result and result.get("quick_status")
+                    else result
+                )
 
     async def _execute_goal(
         self,
@@ -1589,6 +1640,10 @@ class HandsGoalAgentTools:
             total_started=total_started,
             claim_ms=claim_ms,
         )
+        if self._orchestrator is None and is_current():
+            result = self._hand_to_operator(
+                result, ledger, turn.text, operation_hint, parameters_json
+            )
         self._record_app_outcomes(
             generation, None if self._orchestrator is not None else ledger
         )
@@ -1609,6 +1664,65 @@ class HandsGoalAgentTools:
                 )
         self._remember_outcome(generation, result)
         return result
+
+    @staticmethod
+    def _operator_free() -> bool:
+        from jarvis.operator.service import operator_service
+
+        service = operator_service()
+        return service is not None and not service.busy()
+
+    def _hand_to_operator(
+        self,
+        result: dict[str, object],
+        ledger: list[CapabilityResult],
+        said: str,
+        operation_hint: str,
+        parameters_json: str,
+    ) -> dict[str, object]:
+        """Let the operator try when a quick app command found no app or window."""
+
+        from jarvis.operator.handoff import handoff_for
+        from jarvis.operator.service import operator_service
+
+        service = operator_service()
+        if service is None or service.busy() or not is_single_request(said):
+            return result
+        command = parse_canonical_command(said)
+        if command is not None and command.kind == "action":
+            operation, app = command.operation, command.parameters.get("app")
+        elif command is None:
+            operation = operation_hint
+            try:
+                app = _decode_fast_parameters(parameters_json).get("app")
+            except (TypeError, ValueError):
+                app = None
+            if not name_in(str(app or ""), said):
+                # The model's guess, not the owner's words: "kar rahe ho kya?"
+                # must never become "close an app" (owner PC, 26 Dec 2026).
+                return result
+        else:
+            return result
+        handoff = handoff_for(
+            result, ledger, operation=str(operation or ""), app=app, said=said
+        )
+        if handoff is None or not service.start(said, handoff=handoff).get("ok"):
+            return result
+        LOGGER.info("Hands handed to the operator | operation=%s", operation)
+        return {
+            "ok": False,
+            "status": "handed_to_operator",
+            "quick_status": result.get("status"),
+            "execution_outcome": "not_started",
+            "completion_mode": result.get("completion_mode") or "planner",
+            "canonical_user_turn_id": result.get("canonical_user_turn_id"),
+            "guidance": (
+                "The quick way did not find the app, so the operator is now trying "
+                "another way. Say only, in the user's language, that you will try "
+                "another way. It is NOT done yet: never claim it is, and do not call "
+                "a tool again. The operator speaks its question or the result itself."
+            ),
+        }
 
     def _domain_of(self, operation: str) -> str:
         registry = getattr(self._runtime, "hands_registry", None)
@@ -1908,6 +2022,19 @@ class HandsGoalAgentTools:
             if redirect is not None:
                 self._log_goal_latency("in_app_redirect", total_started, claim_ms)
                 return redirect
+
+            unknown_app = str(getattr(orchestrator, "fast_target_error", ""))
+            if (
+                command is not None
+                and command.kind == "action"
+                and unknown_app.startswith(UNGROUNDED)
+                and self._operator_free()
+            ):
+                # A plain app command with a name JARVIS does not know. The Hands
+                # planner can only ask back, after two cloud calls (owner PC,
+                # 26 Dec 2026: 12 s, then a timeout); the operator can find out.
+                self._log_goal_latency("unknown_app_name", total_started, claim_ms)
+                return self._clarification(_TARGET_QUESTION, unknown_app, turn)
 
             planner_kwargs: dict[str, object] = {}
             if (

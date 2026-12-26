@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import queue
+import threading
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -53,6 +57,75 @@ def _redact(
     return redact_event_dict(event_dict)
 
 
+class ConsoleHandler(logging.StreamHandler):
+    """Writes to the console window from its own thread.
+
+    The console is another program: while a game uses the processor it can keep
+    a writer waiting. On the audio loop that was up to 1.3 s in which JARVIS
+    heard nothing (owner PC, 26 Dec 2026).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lines: queue.Queue[str] = queue.Queue(maxsize=5_000)
+        self._writer: threading.Thread | None = None
+        atexit.register(self.flush)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._lines.put_nowait(self.format(record))
+        except queue.Full:
+            return  # the log file still has it
+        except Exception:  # noqa: BLE001 - logging must never raise
+            self.handleError(record)
+            return
+        if self._writer is None or not self._writer.is_alive():
+            self._writer = threading.Thread(
+                target=self._write, name="jarvis-console", daemon=True
+            )
+            self._writer.start()
+
+    def _write(self) -> None:
+        while True:
+            line = self._lines.get()
+            try:
+                self.stream.write(line + self.terminator)
+                self.stream.flush()
+            except (OSError, ValueError):
+                pass  # the window was closed
+            finally:
+                self._lines.task_done()
+
+    def flush(self) -> None:
+        lines = getattr(self, "_lines", None)
+        deadline = time.monotonic() + 1.0
+        while (
+            lines is not None and lines.unfinished_tasks and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+
+class RepeatedWarningFilter(logging.Filter):
+    """The audio library repeats one warning hundreds of times: once a minute."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._shown = float("-inf")
+        self._hidden = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != "livekit" or not str(record.msg).startswith("AudioMixer"):
+            return True
+        now = time.monotonic()
+        if now - self._shown < 60.0:
+            self._hidden += 1
+            return False
+        if self._hidden:
+            record.msg = f"{record.msg} ({self._hidden} more since the last one)"
+        self._shown, self._hidden = now, 0
+        return True
+
+
 def configure_structured_logging(
     level: str = "INFO",
     *,
@@ -78,7 +151,8 @@ def configure_structured_logging(
         cache_logger_on_first_use=True,
     )
 
-    console = logging.StreamHandler()
+    console = ConsoleHandler()
+    console.addFilter(RepeatedWarningFilter())
     console.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             processor=structlog.dev.ConsoleRenderer(colors=False),

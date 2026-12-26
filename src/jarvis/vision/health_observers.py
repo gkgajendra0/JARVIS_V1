@@ -78,6 +78,25 @@ class VisionFrameHealthTap:
         )
 
 
+def vision_pause_health(awareness: SelfAwarenessRuntime) -> Callable[[bool, str], None]:
+    """A camera paused for a game is switched off, not broken."""
+
+    def observe(paused: bool, program: str) -> None:
+        if paused:
+            _observe_safely(
+                awareness,
+                component_id="vision.base",
+                source="vision_frame_pipeline",
+                state=HealthState.DISABLED,
+                reason_code="paused_for_heavy_load",
+                summary="Vision is paused while a heavy program uses the PC",
+                ttl_seconds=86_400.0,
+                metadata={"program": program},
+            )
+
+    return observe
+
+
 class NativeTrackingHealthObserver:
     """Wrap native OWNER tracking and report transport health without changing it."""
 

@@ -767,7 +767,11 @@ class VoiceHandsOrchestrator(HandsOrchestrator):
                     "ok": False,
                     "status": "clarification_required",
                     "goal": latest,
-                    "clarification_question": _TARGET_QUESTION,
+                    "clarification_question": (
+                        f"Do you mean {exc.suggestion}? Please say the app's name."
+                        if exc.suggestion
+                        else _TARGET_QUESTION
+                    ),
                     "reason": str(exc),
                     "completed_steps": len(results),
                     "route_groups": list(selected),

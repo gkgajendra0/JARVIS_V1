@@ -741,6 +741,13 @@ class WorkAgentTools:
                 )
             else:
                 self._runtime.set_owner_work_focus(None)
+        from jarvis.operator.service import operator_service
+
+        operator = operator_service()
+        if operator is not None and operator.busy():
+            # PC goals are not WorkItems; without this JARVIS said it was idle
+            # while the operator was working (owner PC, 26 Dec 2026).
+            payload["pc_goal_in_progress"] = operator.status()
         return payload
 
     @function_tool()

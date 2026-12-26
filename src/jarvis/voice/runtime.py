@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
 
 from livekit.agents import (
@@ -24,7 +25,11 @@ from livekit.agents.llm import ChatMessage
 from livekit.agents.voice.io import PlaybackFinishedEvent
 
 from jarvis.config import JarvisConfig
-from jarvis.conversation import ConversationSession, ConversationStatus
+from jarvis.conversation import (
+    ConversationRole,
+    ConversationSession,
+    ConversationStatus,
+)
 from jarvis.dev_control import DevControlClient, parse_explicit_update_decision
 from jarvis.identity.active_speaker import (
     ActiveSpeakerVisualBuffer,
@@ -54,8 +59,8 @@ from jarvis.voice.livekit_session import (
     LiveKitConversationBridge,
     create_voice_session,
 )
-from jarvis.voice.local_status_speech import LocalStatusSpeech
 from jarvis.voice.observed_audio import ObservedSessionAudioInput
+from jarvis.voice.own_voice import OUTAGE, WAKE_REPLY, OwnVoice, StatusSpeech
 from jarvis.voice.paired_audio import PairedAudioRuntime
 from jarvis.voice.scripted_speech import ScriptedSpeech
 from jarvis.voice.standby_tools import StandbyAgentTools
@@ -82,7 +87,9 @@ _REALTIME_LIFECYCLE_TIMEOUT_SECONDS = 12.0
 _STANDBY_ACK_TIMEOUT_SECONDS = 8.0
 _WAKE_ACK_GRACE_SECONDS = 0.85
 # Local VAD speech shorter than this does not cancel the wake acknowledgement.
-_OWNER_SPEECH_CONFIRM_SECONDS = 0.25
+# The end of the word "Jarvis" itself lasted 0.26 s and cost the owner the reply
+# (26 Dec 2026).
+_OWNER_SPEECH_CONFIRM_SECONDS = 0.45
 _WAKE_ZERO_TURN_DEGRADED_THRESHOLD = 3
 _WAKE_ACK_INSTRUCTIONS = (
     "The owner invoked you and then paused without giving a request. "
@@ -92,6 +99,19 @@ _WAKE_ACK_INSTRUCTIONS = (
     "Use one short sentence only. Do not mention prompts, models, tools, wake-word "
     "mechanics, or internal implementation."
 )
+
+
+def _log_prepared(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    if task.exception() is not None:
+        LOGGER.warning("Fixed sentences could not be prepared | %s", task.exception())
+    else:
+        LOGGER.info("Fixed sentences ready | count=%s", task.result())
+
+
+def _nothing_said() -> bool:
+    return False
 
 
 def _system_reply(bridge):
@@ -140,6 +160,9 @@ def restrict_tools(tools: list, allowlist: frozenset[str] | None) -> list:
 class VoiceRuntimeController:
     """Own wake, activation, active-session, recovery, and shutdown truth."""
 
+    # Whether one of JARVIS's own sentences is on its way or playing.
+    _sentence_in_progress: Callable[[], bool] = staticmethod(_nothing_said)
+
     def __init__(
         self,
         config: JarvisConfig,
@@ -154,7 +177,7 @@ class VoiceRuntimeController:
         active_speaker_av_source: GStreamerPairedAVSource | None = None,
         speech_region_detector: SpeechRegionDetector | None = None,
         scripted_speech: ScriptedSpeech | None = None,
-        local_status_speech: LocalStatusSpeech | None = None,
+        local_status_speech: StatusSpeech | None = None,
         startup_greeting_factory: StartupGreetingFactory = select_startup_greeting,
         startup_readiness_waiter: StartupReadinessWaiter | None = None,
         startup_readiness_timeout_seconds: float = 30.0,
@@ -162,7 +185,15 @@ class VoiceRuntimeController:
         conversation_success_observer: ConversationSuccessObserver | None = None,
         tool_allowlist: frozenset[str] | None = None,
         session_audio_tap: Callable | None = None,
+        own_voice: OwnVoice | None = None,
+        auto_pause_vision: bool = False,
     ) -> None:
+        self._auto_pause_vision = auto_pause_vision
+        # JARVIS's own sentences in JARVIS's own voice; None: only the
+        # conversation's model (and the Windows voice) can speak them.
+        self._own_voice = own_voice
+        self._prepare_task: asyncio.Task[int] | None = None
+        self._prepare_tries = 0
         if session_audio_tap is not None and not callable(session_audio_tap):
             raise TypeError("session_audio_tap must be callable")
         # Isolated lab diagnostics only; None (normal Jarvis) adds no audio observer.
@@ -430,6 +461,107 @@ class VoiceRuntimeController:
         if self._active_end is not None:
             self._active_end.set()
 
+    def _prepare_sentences(self) -> None:
+        """Have the fixed sentences ready (recorded once, then kept on disk)."""
+
+        from jarvis.voice.contested_recovery import FIXED_SENTENCES
+        from jarvis.voice.turn_guard import PHRASES
+
+        voice, wanted = (
+            self._own_voice,
+            (WAKE_REPLY, *PHRASES, *FIXED_SENTENCES, OUTAGE),
+        )
+        if (
+            voice is None
+            or self._prepare_tries >= 3
+            or (self._prepare_task is not None and not self._prepare_task.done())
+            or not voice.missing(wanted)
+        ):
+            return
+        self._prepare_tries += 1
+        self._prepare_task = asyncio.create_task(
+            voice.prepare(wanted), name="jarvis-prepare-sentences"
+        )
+        self._prepare_task.add_done_callback(_log_prepared)
+
+    def _build_turn_guard(
+        self,
+        *,
+        session,
+        conversation,
+        output,
+        played,
+        closing,
+        speaking,
+        restart,
+        speak_system,
+        session_input,
+    ):
+        """Watch that every request in this conversation gets some answer."""
+
+        from jarvis.operator.service import operator_service
+        from jarvis.voice.own_voice import play
+        from jarvis.voice.turn_guard import NO_ANSWER, NOT_HEARD, TurnGuard
+
+        async def say(sentence: str) -> None:
+            recording = self._own_voice.ready(sentence)
+            if recording is None:
+                # Not recorded yet. Progress can go unsaid (never another
+                # voice); a request without any answer cannot.
+                if sentence in {NO_ANSWER, NOT_HEARD}:
+                    await speak_system(sentence)
+                return
+            speaking(True)
+            try:
+                with session_input.deaf():
+                    await play(output, recording)
+            finally:
+                speaking(False)
+                if not closing() and getattr(session, "agent_state", "") == "listening":
+                    # Nothing is running: the normal end-of-conversation timer
+                    # applies (a sentence of the guard never keeps the mic open).
+                    self._arm_timeout(self.config.follow_up_timeout_seconds)
+
+        def background() -> bool:
+            service = operator_service()
+            return (
+                service is not None
+                and service.busy()
+                and not service.pending_question()
+            )
+
+        def question_open() -> bool:
+            service = operator_service()
+            return service is not None and bool(service.pending_question())
+
+        return TurnGuard(
+            say=say,
+            played=played,
+            thinking=lambda: getattr(session, "agent_state", "") == "thinking",
+            speaking=lambda: (
+                getattr(session, "agent_state", "") == "speaking" or speak_system.active
+            ),
+            background=background,
+            paused=lambda: (
+                closing() or getattr(conversation, "contested", False) is True
+            ),
+            no_answer=restart,
+            question_open=question_open,
+        )
+
+    @staticmethod
+    def _guard_turn(guard, turn, closing: bool) -> None:
+        if closing or turn.role is not ConversationRole.USER:
+            return
+        from jarvis.voice.hands_canonical_commands import parse_canonical_command
+
+        command = parse_canonical_command(turn.text)
+        # "Stop", "ruko": JARVIS is meant to go quiet.
+        guard.owner_said(
+            turn.text,
+            reply_expected=command is None or command.kind != "stop",
+        )
+
     def _cancel_timeout(self) -> None:
         if self._timeout_handle is not None:
             self._timeout_handle.cancel()
@@ -446,6 +578,9 @@ class VoiceRuntimeController:
             from jarvis.operator.service import operator_service
 
             service = operator_service()
+            if self._sentence_in_progress() and not active_end.is_set():
+                self._timeout_handle = loop.call_later(seconds, expire)
+                return
             if service is not None and service.busy() and not active_end.is_set():
                 # The operator is still working: keep the conversation open so
                 # its question or result can be spoken (owner decision 24 Dec).
@@ -665,6 +800,7 @@ class VoiceRuntimeController:
     async def run(self) -> None:
         self.audio.set_overflow_handler(self._on_audio_overflow)
         vision_started = False
+        load_guard = None
         control_task: asyncio.Task[None] | None = None
         try:
             if self._dev_control is not None:
@@ -683,6 +819,17 @@ class VoiceRuntimeController:
                 await asyncio.to_thread(self._vision_service.start)
                 vision_started = True
                 LOGGER.info("JARVIS integrated vision is active in SAFE mode")
+                if self._auto_pause_vision:
+                    from jarvis.performance.load_guard import build_load_guard
+
+                    load_guard = await asyncio.to_thread(
+                        build_load_guard, self._vision_service
+                    )
+                    if load_guard is not None:
+                        load_guard.start()
+                        LOGGER.info(
+                            "The camera pauses while the PC is under heavy load"
+                        )
                 paired_source = self._active_speaker_av_source
                 if paired_source is not None:
                     if paired_source.pipeline_clock_name != "GstAudioSrcClock":
@@ -724,6 +871,7 @@ class VoiceRuntimeController:
             self._state = VoiceRuntimeState.IDLE
             LOGGER.info("JARVIS is idle; local wake detection is active")
             while not self._shutdown.is_set():
+                self._prepare_sentences()
                 detection_task = asyncio.create_task(
                     self.audio.detector.wait_for_detection()
                 )
@@ -817,6 +965,8 @@ class VoiceRuntimeController:
                 except Exception:
                     LOGGER.exception("JARVIS scripted speech did not shut down cleanly")
             await self.audio.aclose()
+            if load_guard is not None:
+                await asyncio.to_thread(load_guard.stop)
             if vision_started and self._vision_service is not None:
                 try:
                     await asyncio.to_thread(self._vision_service.stop)
@@ -1012,6 +1162,7 @@ class VoiceRuntimeController:
         self._active_end = active_end
         contested_watch: asyncio.Task | None = None
         contested_recovery = None
+        guard_task: asyncio.Task[None] | None = None
         operator = None
         with perf_timing.bound(startup_timer), perf_timing.stage("before_session_hook"):
             notice = await self._before_conversation_session()
@@ -1116,6 +1267,12 @@ class VoiceRuntimeController:
             value = getattr(self.audio.output, "started_segment_sequence", None)
             return value if isinstance(value, int) else None
 
+        def heard_segments():
+            # Segments that really made a sound: the model sometimes opens and
+            # closes one without speaking (owner PC, 26 Dec: a question).
+            value = getattr(self.audio.output, "audible_segment_count", None)
+            return value if isinstance(value, int) else played_segments()
+
         async def maybe_acknowledge_wake() -> None:
             nonlocal wake_ack_started, wake_ack_handle, wake_ack_audio_before
             try:
@@ -1134,6 +1291,20 @@ class VoiceRuntimeController:
                 ):
                     return
                 wake_ack_started = True
+                recording = (
+                    self._own_voice.ready(WAKE_REPLY)
+                    if self._own_voice is not None
+                    else None
+                )
+                if recording is not None:
+                    # Asked for this, the model once read its notes, called a
+                    # tool by itself and lost the owner's first request (26 Dec
+                    # 2026). The stored sentence cannot, and plays at once.
+                    from jarvis.voice.own_voice import play
+
+                    await play(output, recording)
+                    LOGGER.info("JARVIS wake reply played")
+                    return
                 LOGGER.info(
                     "Wake acknowledgement grace expired with no owner speech; "
                     "requesting one brief realtime acknowledgement"
@@ -1258,6 +1429,9 @@ class VoiceRuntimeController:
             return True
 
         speech_confirm_task: asyncio.Task[None] | None = None
+        system_speaker = None
+        turn_guard = None
+        guard_speaking = False
 
         async def confirm_owner_speech() -> None:
             # A VAD "speaking" blip of a few ms (12 Dec: 9 ms right after the wake
@@ -1272,6 +1446,10 @@ class VoiceRuntimeController:
             if exit_in_progress:
                 return
             if event.new_state == "speaking":
+                if system_speaker is not None:
+                    system_speaker.owner_spoke()
+                if turn_guard is not None:
+                    turn_guard.owner_started()
                 if owner_activity.is_set() or wake_ack_started:
                     # Once the acknowledgement was requested, owner speech wins
                     # at once (it must never talk over the owner).
@@ -1282,6 +1460,10 @@ class VoiceRuntimeController:
                     )
                 self._arm_timeout(self.config.max_utterance_seconds)
             elif event.new_state == "listening":
+                if system_speaker is not None:
+                    system_speaker.owner_stopped()
+                if turn_guard is not None:
+                    turn_guard.owner_stopped()
                 if speech_confirm_task is not None and not speech_confirm_task.done():
                     speech_confirm_task.cancel()
                     speech_confirm_task = None
@@ -1351,6 +1533,10 @@ class VoiceRuntimeController:
 
         def on_playback_finished(event: PlaybackFinishedEvent) -> None:
             nonlocal standby_playback_finished, session_success_observed
+            if guard_speaking and not exit_in_progress:
+                # "One moment." is not the answer: the work goes on, so the
+                # end-of-conversation timer must not start here.
+                return
             if exit_in_progress:
                 standby_playback_finished = True
                 if standby_ack_observed:
@@ -1390,21 +1576,44 @@ class VoiceRuntimeController:
         # restarts the session so the owner can say it again.
         from jarvis.voice.contested_recovery import ContestedRecovery
         from jarvis.voice.desktop_tool import desktop_session_for
+        from jarvis.voice.hands_goal_tools import plain_command_for
+        from jarvis.voice.system_speech import SystemSpeaker
 
-        async def speak_system(text: str) -> None:
-            try:
-                with _system_reply(bridge):
-                    handle = session.generate_reply(
-                        instructions=(
-                            "Say exactly this, briefly, in the language the user "
-                            f"is speaking, and nothing else: {text}"
-                        ),
-                        allow_interruptions=True,
-                        input_modality="text",
-                    )
-                await asyncio.wait_for(handle.wait_for_playout(), timeout=10.0)
-            except Exception:  # noqa: BLE001 - a missing sentence never blocks recovery
-                LOGGER.warning("Contested-session notice could not be spoken")
+        def request_sentence(text: str):
+            with _system_reply(bridge):
+                return session.generate_reply(
+                    instructions=(
+                        "Say exactly this, briefly, in the language the user "
+                        f"is speaking, and nothing else: {text}"
+                    ),
+                    allow_interruptions=True,
+                    input_modality="text",
+                )
+
+        async def play_own(recording: bytes) -> bool:
+            from jarvis.voice.own_voice import play
+
+            with session_input.deaf():
+                return await play(output, recording)
+
+        speak_system = SystemSpeaker(
+            own=self._own_voice.sentence if self._own_voice is not None else None,
+            play=play_own,
+            request=request_sentence,
+            played=heard_segments,
+            busy=lambda: (
+                guard_speaking
+                or getattr(bridge.conversation, "user_speaking", False) is True
+                or getattr(session, "agent_state", "") in {"thinking", "speaking"}
+            ),
+            user_turns=lambda: sum(
+                turn.role is ConversationRole.USER
+                for turn in getattr(bridge.conversation, "turns", ())
+            ),
+            awaiting_reply=lambda: turn_guard is not None and turn_guard.unanswered,
+        )
+        system_speaker = speak_system
+        self._sentence_in_progress = lambda: guard_speaking or speak_system.active
 
         def restart_session() -> None:
             if self._active_end is active_end and not active_end.is_set():
@@ -1415,11 +1624,18 @@ class VoiceRuntimeController:
                 )
                 active_end.set()
 
+        def set_guard_speaking(value: bool) -> None:
+            nonlocal guard_speaking
+            guard_speaking = value
+
         contested_recovery = ContestedRecovery(
             conversation=bridge.conversation,
             speak=speak_system,
             restart=restart_session,
             answerer=desktop_session_for,
+            command=plain_command_for,
+            settled=speak_system.settled,
+            unanswered=lambda: turn_guard is not None and turn_guard.unanswered,
         )
         add_turn_observer = getattr(bridge, "add_accepted_turn_observer", None)
         if callable(add_turn_observer):
@@ -1430,9 +1646,26 @@ class VoiceRuntimeController:
         if operator is not None:
             # The background operator speaks through this conversation, and an
             # answer to its question reaches it directly from the transcript.
-            operator.attach_speaker(speak_system)
+            operator_speaker = partial(speak_system, patient=True)
+            operator.attach_speaker(operator_speaker)
             if callable(add_turn_observer):
                 add_turn_observer(operator.observe_turn)
+        if self._own_voice is not None and callable(add_turn_observer):
+            turn_guard = self._build_turn_guard(
+                session=session,
+                conversation=bridge.conversation,
+                output=output,
+                played=heard_segments,
+                speak_system=speak_system,
+                closing=lambda: exit_in_progress or active_end.is_set(),
+                speaking=set_guard_speaking,
+                session_input=session_input,
+                restart=restart_session,
+            )
+            add_turn_observer(
+                lambda turn: self._guard_turn(turn_guard, turn, exit_in_progress)
+            )
+            guard_task = asyncio.create_task(turn_guard.run(), name="jarvis-turn-guard")
         contested_watch = asyncio.create_task(
             contested_recovery.watch(), name="jarvis-contested-watch"
         )
@@ -1510,6 +1743,9 @@ class VoiceRuntimeController:
             self._state = VoiceRuntimeState.ACTIVE
             startup_timer.emit("active")
             LOGGER.info("JARVIS realtime conversation is active")
+            from jarvis.voice.runtime_prewarm import warm_desktop_engine_at_wake
+
+            warm_desktop_engine_at_wake()
             if initial_instructions is not None:
                 # A proactive question can itself take longer than the normal
                 # initial-request window. Do not let the wake-flow timer expire
@@ -1555,8 +1791,11 @@ class VoiceRuntimeController:
             await active_end.wait()
         finally:
             self._cancel_timeout()
+            self._sentence_in_progress = _nothing_said
             if operator is not None:
-                operator.detach_speaker(speak_system)
+                operator.detach_speaker(operator_speaker)
+            if guard_task is not None:
+                guard_task.cancel()
             if contested_watch is not None:
                 contested_watch.cancel()
             if contested_recovery is not None:

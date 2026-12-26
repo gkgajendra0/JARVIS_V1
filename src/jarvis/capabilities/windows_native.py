@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ntpath
 import platform
 import re
 import time
@@ -20,6 +21,7 @@ from jarvis.capabilities.models import (
     CapabilityStatus,
 )
 from jarvis.computer.structured_windows import StructuredWindowsError, WinAppCliBackend
+from jarvis.computer.window_identity import identity_matches_app, process_identity
 from jarvis.hands.app_catalog import (
     AppCatalog,
     AppCatalogError,
@@ -616,6 +618,7 @@ class WindowSnapshot:
     iconic: bool
     zoomed: bool
     foreground: bool
+    pid: int = 0
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -627,6 +630,7 @@ class WindowSnapshot:
             "iconic": self.iconic,
             "zoomed": self.zoomed,
             "foreground": self.foreground,
+            "pid": self.pid,
         }
 
 
@@ -642,6 +646,74 @@ class WindowBackend(Protocol):
     def close(self, app: str) -> dict[str, Any]: ...
 
     def move_next_monitor(self, app: str) -> dict[str, Any]: ...
+
+
+# Programs that run many different apps: sharing one proves nothing.
+_SHARED_PROGRAMS = frozenset(
+    {
+        "applicationframehost.exe",
+        "cmd.exe",
+        "conhost.exe",
+        "explorer.exe",
+        "java.exe",
+        "javaw.exe",
+        "mmc.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "python.exe",
+        "pythonw.exe",
+        "rundll32.exe",
+        "wscript.exe",
+    }
+)
+# Browser program -> the name its ordinary windows end with. Installed web apps
+# run in the same program without that ending and stay matchable by title.
+_BROWSER_TITLES = {
+    "brave.exe": "brave",
+    "chrome.exe": "google chrome",
+    "firefox.exe": "mozilla firefox",
+    "msedge.exe": "microsoft edge",
+    "opera.exe": "opera",
+    "vivaldi.exe": "vivaldi",
+}
+
+
+def _other_app_tab(needle: str, window: WindowSnapshot) -> bool:
+    """Whether this is a browser window and ``needle`` is not that browser."""
+
+    browser = _BROWSER_TITLES.get(window.process.casefold())
+    if browser is None or _words(needle) in browser:
+        return False
+    return _words(window.title).endswith(browser)
+
+
+def _owned_by(app_id: str, pid: int, title: str) -> bool:
+    """Windows itself reports that this window's process is this app."""
+
+    if not app_id or not pid:
+        return False
+    identity = process_identity(pid, title=title)
+    if identity is None:
+        return False
+    program = ntpath.basename(identity.image_path).casefold()
+    if not identity.aumid and program in _SHARED_PROGRAMS:
+        return False
+    return identity_matches_app(app_id, identity) is True
+
+
+def window_shows_app(app_id: str, name: str, window: dict[str, Any]) -> bool:
+    """Strong evidence only: the app's own process, or its name as whole title."""
+
+    title = str(window.get("title") or "")
+    if title == "Program Manager":
+        return False
+    return _owned_by(app_id, int(window.get("pid") or 0), title) or (
+        bool(_words(name)) and _words(title) == _words(name)
+    )
+
+
+def _words(value: object) -> str:
+    return " ".join(re.sub(r"[^\w]+", " ", str(value).casefold()).split())
 
 
 class PyWin32WindowBackend:
@@ -670,6 +742,7 @@ class PyWin32WindowBackend:
             title = str(win32gui.GetWindowText(hwnd) or "").strip()
             if not title:
                 return
+            pid = 0
             try:
                 _, pid = win32process.GetWindowThreadProcessId(hwnd)
                 process = str(psutil.Process(pid).name())
@@ -687,21 +760,61 @@ class PyWin32WindowBackend:
                     iconic=show_cmd == win32con.SW_SHOWMINIMIZED,
                     zoomed=show_cmd == win32con.SW_SHOWMAXIMIZED,
                     foreground=int(hwnd) == foreground,
+                    pid=int(pid),
                 )
             )
 
         win32gui.EnumWindows(collect, None)
         return windows
 
-    def snapshot(self, app: str) -> WindowSnapshot:
+    def _app_id(self, app: str) -> str:
+        """The installed identity behind an app name; "" when it is not one app."""
+
+        try:
+            return WindowsAppsFolderCatalog().identify(app)
+        except Exception as exc:  # noqa: BLE001 - names still match by title
+            LOGGER.debug("Window target identity unknown | reason=%s", exc)
+            return ""
+
+    def _matching(self, app: str) -> list[WindowSnapshot]:
+        """This app's windows, on the best evidence there is.
+
+        1. The window's process is the installed app (any title at all).
+        2. The name is in the process name or title. A browser tab that merely
+           mentions the app is not the app: closing it would close the browser.
+        3. The whole title is the name apart from marks ("EA SPORTS FC\u2122 26").
+        """
+
         needle = str(app).strip().casefold()
         if not needle:
             raise NativeWindowsError("window target app must not be empty")
-        matches = [
+        windows = [w for w in self.list_windows() if w.title != "Program Manager"]
+        app_id = self._app_id(app)
+        owned = [item for item in windows if _owned_by(app_id, item.pid, item.title)]
+        if owned:
+            return owned
+        named = [
             item
-            for item in self.list_windows()
-            if needle in item.process.casefold() or needle in item.title.casefold()
+            for item in windows
+            if needle in item.process.casefold()
+            or (needle in item.title.casefold() and not _other_app_tab(needle, item))
         ]
+        if named:
+            return named
+        words = _words(app)
+        return [item for item in windows if words and _words(item.title) == words]
+
+    def is_open(self, app: str) -> bool:
+        """Strong evidence only: the app's own process, or its name as title."""
+
+        app_id = self._app_id(app)
+        return any(
+            window_shows_app(app_id, app, item.payload())
+            for item in self.list_windows()
+        )
+
+    def snapshot(self, app: str) -> WindowSnapshot:
+        matches = self._matching(app)
         if not matches:
             raise NativeWindowsError(f"no visible window matched application: {app}")
         matches.sort(key=lambda item: (not item.foreground, item.title.casefold()))
@@ -738,28 +851,18 @@ class PyWin32WindowBackend:
     def close(self, app: str) -> dict[str, Any]:
         """Request normal window closure without terminating the process."""
         _, _, win32con, win32gui, _ = self._modules()
-        needle = str(app).strip().casefold()
-        if not needle:
-            raise NativeWindowsError("window target app must not be empty")
-
-        def matches() -> list[WindowSnapshot]:
-            return [
-                item
-                for item in self.list_windows()
-                if needle in item.process.casefold() or needle in item.title.casefold()
-            ]
-
-        targets = matches()
+        targets = self._matching(app)
         if not targets:
             raise NativeWindowsError(f"no visible window matched application: {app}")
         for item in targets:
             win32gui.PostMessage(item.hwnd, win32con.WM_CLOSE, 0, 0)
 
         deadline = time.monotonic() + 5.0
-        remaining = matches()
+        asked = {item.hwnd for item in targets}
+        remaining = targets
         while remaining and time.monotonic() < deadline:
             time.sleep(0.05)
-            remaining = matches()
+            remaining = [w for w in self.list_windows() if w.hwnd in asked]
         return {
             "closed": not remaining,
             "requested_windows": len(targets),
@@ -993,7 +1096,7 @@ class CatalogAppLifecycleBackend:
         status = ui.status(app.ui_target, check=False)
         status_ms = (time.perf_counter() - started) * 1000
         running = int(status.payload.get("exit_code", 1)) == 0
-        if running and self._has_window(ui, app):
+        if (running and self._has_window(ui, app)) or self._window_open(app):
             # Running with a visible window: already open, nothing to launch.
             LOGGER.info("App open stages | launched=False | status_ms=%.1f", status_ms)
             return {
@@ -1009,7 +1112,7 @@ class CatalogAppLifecycleBackend:
         self._catalog.launch(app)
         launch_ms = (time.perf_counter() - launch_started) * 1000
         wait_started = time.perf_counter()
-        ready = ui.wait_until_running(app.ui_target, timeout_seconds=10.0)
+        running = self._wait_running(ui, app)
         wait_ms = (time.perf_counter() - wait_started) * 1000
         LOGGER.info(
             "App open stages | launched=True | status_ms=%.1f | launch_ms=%.1f | "
@@ -1021,7 +1124,7 @@ class CatalogAppLifecycleBackend:
         return {
             "app": app.payload(),
             "launched": True,
-            "running": int(ready.payload.get("exit_code", 1)) == 0,
+            "running": running,
             "foreground": self._bring_forward(app),
             "stage_ms": {
                 "status": round(status_ms, 1),
@@ -1029,6 +1132,32 @@ class CatalogAppLifecycleBackend:
                 "wait_running": round(wait_ms, 1),
             },
         }
+
+    def _window_open(self, app: InstalledApp) -> bool:
+        try:
+            return bool(self._window_backend_factory().is_open(app.display_name))
+        except Exception as exc:  # noqa: BLE001 - unknown means "not seen open"
+            LOGGER.debug("Window list unavailable | reason=%s", exc)
+            return False
+
+    def _wait_running(self, ui, app: InstalledApp) -> bool:
+        """Until winapp or Windows' own window list shows the launched app."""
+
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                ready = ui.wait_until_running(app.ui_target, timeout_seconds=1.0)
+                return int(ready.payload.get("exit_code", 1)) == 0
+            except StructuredWindowsError as exc:
+                # winapp looks the app up by name and misses some (owner PC,
+                # 26 Dec 2026: a running game was launched again and again).
+                if self._window_open(app):
+                    return True
+                if time.monotonic() >= deadline:
+                    raise NativeWindowsError(
+                        f"{app.display_name} was started but its window has not "
+                        "appeared yet; wait for it, do not start it again"
+                    ) from exc
 
     def _bring_forward(
         self, app: InstalledApp, *, timeout_seconds: float = 2.0

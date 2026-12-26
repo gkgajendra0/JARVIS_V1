@@ -56,6 +56,7 @@ WAKE_VOCATIVES = frozenset(
         "jueves",
         "jardín",
         "jardin",
+        "llaves",  # owner PC, 26 Dec 2026: "llaves close FIFA"
         "जार्विस",
         "जारविस",
         "जर्विस",
@@ -73,6 +74,7 @@ _LEADING_FILLERS = frozenset(
         "alright",
         "so",
         "now",
+        "then",  # "Okay, then close FIFA."
         "please",
         "achha",
         "acha",
@@ -350,6 +352,7 @@ _BRIGHTNESS_WORDS = (
 _UNIT = r"(?:\s*(?:%|percent|per\s+cent|pratishat|प्रतिशत))?"
 _NUMBER = r"(?P<num>\d{1,4}(?:\.\d{1,2})?)"
 _SET_VERB = r"(?:set|change|make|turn|put|adjust)"
+_LEVEL_VERB = r"(?:reduce|lower|decrease|drop|increase|raise|boost)"
 _HINGLISH_DO = (
     r"(?:pe|par|pr|tak|पर|पे|तक)?\s*"
     r"(?:set\s+)?(?:kar\s+do|kardo|karo|kar|kar\s+dijiye|karna|करो|कर\s+दो|कर)"
@@ -367,6 +370,19 @@ _CLOSE_SUFFIX = (
     r"(?:band\s+karo|band\s+kar\s+do|band\s+kardo|bandh\s+karo|bandh\s+kar\s+do|"
     r"close\s+karo|close\s+kar\s+do|close\s+kardo|बंद\s+करो|बंद\s+कर\s+दो|बन्द\s+करो|"
     r"बन्द\s+कर\s+दो|क्लोज़?\s+करो|क्लोज़?\s+कर\s+दो)"
+)
+
+_WINDOW_VERBS = tuple(
+    (
+        operation,
+        rf"(?:{verb})",
+        rf"(?:{verb})\s+(?:karo|kar\s+do|kardo|करो|कर\s+दो)",
+    )
+    for operation, verb in (
+        ("maximize_window", r"maximi[sz]e|मैक्सिमाइज़?"),
+        ("minimize_window", r"minimi[sz]e|मिनिमाइज़?"),
+        ("restore_window", r"restore"),
+    )
 )
 
 _NUMBER_WORDS = {
@@ -585,6 +601,10 @@ def _match_level(text: str, operation: str) -> CanonicalCommand | None:
     patterns = (
         rf"{_SET_VERB}\s+{words}\s+(?:to\s+|at\s+|on\s+)?{_NUMBER}{_UNIT}",
         rf"{words}\s+(?:to\s+|at\s+)?{_NUMBER}{_UNIT}",
+        # A direction with an end point ("bring it down TO 50"); "by 10" is not.
+        rf"(?:bring|turn|take|put)\s+(?:down|up)\s+{words}\s+to\s+{_NUMBER}{_UNIT}",
+        rf"(?:(?:bring|turn|take|put)\s+)?{words}\s+(?:down|up)\s+to\s+{_NUMBER}{_UNIT}",
+        rf"{_LEVEL_VERB}\s+{words}\s+to\s+{_NUMBER}{_UNIT}",
         rf"{words}\s+(?:ko\s+)?{_NUMBER}{_UNIT}\s+{_HINGLISH_DO}",
     )
     for pattern in patterns:
@@ -647,6 +667,7 @@ def _match_app(text: str) -> CanonicalCommand | None:
     for operation, prefix, suffix in (
         ("open_app", _OPEN_PREFIX, _OPEN_SUFFIX),
         ("close_app", _CLOSE_PREFIX, _CLOSE_SUFFIX),
+        *_WINDOW_VERBS,
     ):
         match = re.fullmatch(rf"{prefix}\s+(?P<app>.+)", text) or re.fullmatch(
             rf"(?P<app>.+?)\s+(?:ko\s+)?{suffix}", text

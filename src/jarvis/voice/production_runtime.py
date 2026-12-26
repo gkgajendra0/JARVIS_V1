@@ -103,6 +103,7 @@ from jarvis.vision.health_observers import (
     NativeTrackingHealthObserver,
     VisionFrameHealthTap,
     compose_frame_pair_taps,
+    vision_pause_health,
 )
 from jarvis.vision.native_owner_tracking import (
     SourceGatedNativeTrackingObserver,
@@ -113,11 +114,11 @@ from jarvis.voice.canonical_active_speaker_runtime import (
     CanonicalActiveSpeakerRuntimeController,
 )
 from jarvis.voice.livekit_session import create_voice_session
-from jarvis.voice.local_status_speech import build_local_status_speech
 from jarvis.voice.media_devices_audio import (
     MediaDevicesAudioOutput,
     MediaDevicesConversationRuntime,
 )
+from jarvis.voice.own_voice import OwnVoiceStatus, build_own_voice
 from jarvis.voice.provider_resilience import ProviderResilienceSessionObserver
 from jarvis.voice.silent_audio_recovery import SilentRealtimeAudioRecovery
 from jarvis.voice.wakeword import LiveKitWakeDetector, load_livekit_predictor
@@ -358,6 +359,9 @@ def build_production_voice_runtime(
         else None
     )
 
+    if vision_service is not None and self_awareness is not None:
+        vision_service.pause_observer = vision_pause_health(self_awareness)
+
     routing_runtime = (
         build_production_routing_runtime(config)
         if config.gemini_fallback.enabled and config.ai_provider == "gemini"
@@ -517,6 +521,8 @@ def build_production_voice_runtime(
         ImprovementSignals(incident_service) if incident_service is not None else None
     )
     from jarvis.operator.brain import build_brain as build_operator_brain
+    from jarvis.operator.brain import default_ledger_path
+    from jarvis.operator.lessons import LessonStore, configure_lessons
     from jarvis.operator.service import (
         OperatorService,
         configure_operator,
@@ -532,9 +538,13 @@ def build_production_voice_runtime(
                 runtime=capability_runtime, brain_factory=build_operator_brain
             )
         )
+        configure_lessons(
+            LessonStore(default_ledger_path().with_name("operator_lessons.json"))
+        )
         LOGGER.info("JARVIS operator is on: PC goals run in the background")
     else:
         configure_operator(None)
+        configure_lessons(None)
     structured_hands = capability_catalog.by_key("windows:desktop.control")
     visual_hands = capability_catalog.by_key("visual:desktop.control")
     browser_hands = capability_catalog.by_key("browser:playwright")
@@ -651,12 +661,17 @@ def build_production_voice_runtime(
             provider_migration_rollback_trigger.set()
             provider_lifecycle_trigger.set()
 
-    local_status_speech = build_local_status_speech()
+    # Normal JARVIS only: isolated labs stay exactly as configured.
+    own_voice = (
+        build_own_voice(config)
+        if tool_allowlist is None and gemini_live_diagnostic_plan is None
+        else None
+    )
     LOGGER.info(
         "Step-5 minimal provider resilience is configured: provider=%s "
         "terminal_error_diagnosis=True local_status_speech=%s automatic_failover=False",
         config.ai_provider,
-        local_status_speech is not None,
+        own_voice is not None,
     )
 
     def media_output():
@@ -705,7 +720,9 @@ def build_production_voice_runtime(
             session,
             provider=session_config.ai_provider,
             state=provider_resilience_state,
-            status_speech=local_status_speech,
+            status_speech=(
+                OwnVoiceStatus(own_voice, offline=True) if own_voice else None
+            ),
             output_getter=lambda: audio.output,
             health_observer=provider_health_observer,
             failure_observer=observe_provider_failure,
@@ -801,7 +818,9 @@ def build_production_voice_runtime(
             if session_audio_tap is not None
             else {}
         ),
-        local_status_speech=local_status_speech,
+        local_status_speech=OwnVoiceStatus(own_voice) if own_voice else None,
+        own_voice=own_voice,
+        auto_pause_vision=tool_allowlist is None,
         startup_readiness_waiter=(
             tracking_observer.wait_for_startup_lock
             if tracking_observer is not None
@@ -1132,7 +1151,9 @@ def main(argv: list[str] | None = None) -> int:
 
     apply_daily_defaults()
     from jarvis.performance.cpu_threads import apply_cpu_thread_defaults
+    from jarvis.performance.priority import raise_process_priority
 
+    raise_process_priority()
     apply_cpu_thread_defaults()  # before the vision stack first imports PyTorch
     if args.daily_driver_direct_audio and (
         args.personal_context != "off"

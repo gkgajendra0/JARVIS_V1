@@ -524,6 +524,7 @@ _HANDS = frozenset(
         "operator_steer",
         "operator_stop",
         "operator_status",
+        "operator_forget_name",
     }
 )
 _VISION = frozenset({"inspect_vision", "switch_vision_camera", "control_vision_follow"})

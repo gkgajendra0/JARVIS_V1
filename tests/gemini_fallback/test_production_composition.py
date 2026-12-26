@@ -91,7 +91,7 @@ def production_harness(tmp_path, monkeypatch, *, enabled, work, memory=False):
         "build_current_research_service",
         lambda: SimpleNamespace(provider_name="fictional"),
     )
-    monkeypatch.setattr(production, "build_local_status_speech", lambda: None)
+    monkeypatch.setattr(production, "build_own_voice", lambda _config: None)
     monkeypatch.setattr(
         production,
         "build_production_routing_runtime",

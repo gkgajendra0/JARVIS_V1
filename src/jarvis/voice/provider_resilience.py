@@ -16,7 +16,7 @@ from jarvis.provider_resilience import (
     ProviderResilienceState,
     classify_provider_failure,
 )
-from jarvis.voice.local_status_speech import LocalStatusSpeech
+from jarvis.voice.own_voice import StatusSpeech
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class ProviderResilienceSessionObserver:
         *,
         provider: str,
         state: ProviderResilienceState,
-        status_speech: LocalStatusSpeech | None,
+        status_speech: StatusSpeech | None,
         output_getter: Callable[[], io.AudioOutput | None],
         health_observer: Callable[[ProviderResilienceState], None] | None = None,
         failure_observer: Callable[[ProviderFailure], None] | None = None,

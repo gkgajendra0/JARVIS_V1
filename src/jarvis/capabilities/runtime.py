@@ -678,7 +678,8 @@ def _desktop_engine_executor():
     """The governed generic desktop executor when an engine is selected.
 
     Disabled unless JARVIS_HANDS_DESKTOP_ENGINE=hcu; the engine daemon starts
-    lazily on the first desktop step, never at runtime construction.
+    with the startup prewarm, at a wake or on the first desktop step, never at
+    runtime construction.
     """
 
     from jarvis.computer.hcu_engine import HcuDesktopEngine, engine_selected
@@ -687,9 +688,22 @@ def _desktop_engine_executor():
         return None
     from jarvis.capabilities.desktop_interact import DesktopInteractExecutor
 
-    return DesktopInteractExecutor(
+    global _desktop_executor
+    _desktop_executor = DesktopInteractExecutor(
         HcuDesktopEngine, execution_enabled=platform.system() == "Windows"
     )
+    return _desktop_executor
+
+
+_desktop_executor = None
+
+
+def warm_desktop_engine() -> str:
+    """Start the selected desktop engine early; it reads and touches nothing."""
+
+    if _desktop_executor is None or platform.system() != "Windows":
+        return "not_selected"
+    return _desktop_executor.engine.warm()
 
 
 def build_default_capability_runtime(
