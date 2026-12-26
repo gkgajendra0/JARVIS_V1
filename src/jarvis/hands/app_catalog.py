@@ -171,6 +171,29 @@ def without_kind_words(value: object) -> str:
     return " ".join(tokens)
 
 
+# A product renamed by its maker that people still call by the old name: spoken
+# word -> how the installed name now starts (owner PC, 26 Dec 2026: "close FIFA").
+_RENAMED_PRODUCTS = {"fifa": "ea sports fc"}
+
+
+def renamed_product_named(text: object, display_name: object) -> bool:
+    """Whether ``text`` names this app by the name its product used to have.
+
+    A spoken edition must be this one: "FIFA 23" never means FC 26.
+    """
+
+    spoken = _normalized(text).split()
+    name = _normalized(display_name)
+    for old, current in _RENAMED_PRODUCTS.items():
+        if old not in spoken or not name.startswith(f"{current} "):
+            continue
+        after = spoken[spoken.index(old) + 1 :][:1]
+        if after and after[0].isdigit() and after[0] not in name.split():
+            continue
+        return True
+    return False
+
+
 def validate_app_name(value: object) -> str:
     """Validate a user-facing app name without turning it into executable authority."""
 
@@ -379,6 +402,14 @@ class WindowsAppsFolderCatalog:
             key=lambda pair: (-pair[0], pair[1].display_name.casefold()),
         )
         if not ranked:
+            renamed = [
+                app
+                for app in entries
+                if len(_normalized(bounded).split()) <= 2
+                and renamed_product_named(bounded, app.display_name)
+            ]
+            if len(renamed) == 1:
+                return renamed[0]
             raise _AppNotFound(f"installed application was not found: {bounded}")
         best_score = ranked[0][0]
         best = tuple(app for score, app in ranked if score == best_score)

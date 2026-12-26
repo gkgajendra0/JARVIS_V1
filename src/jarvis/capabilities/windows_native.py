@@ -644,6 +644,10 @@ class WindowBackend(Protocol):
     def move_next_monitor(self, app: str) -> dict[str, Any]: ...
 
 
+def _words(value: object) -> str:
+    return " ".join(re.sub(r"[^\w]+", " ", str(value).casefold()).split())
+
+
 class PyWin32WindowBackend:
     @staticmethod
     def _modules():
@@ -693,15 +697,26 @@ class PyWin32WindowBackend:
         win32gui.EnumWindows(collect, None)
         return windows
 
-    def snapshot(self, app: str) -> WindowSnapshot:
+    def _matching(self, app: str) -> list[WindowSnapshot]:
         needle = str(app).strip().casefold()
         if not needle:
             raise NativeWindowsError("window target app must not be empty")
+        windows = self.list_windows()
         matches = [
             item
-            for item in self.list_windows()
+            for item in windows
             if needle in item.process.casefold() or needle in item.title.casefold()
         ]
+        if matches:
+            return matches
+        # The Start menu name can carry marks the window title leaves out
+        # ("EA SPORTS FC\u2122 26"). Whole title only, so a browser tab that merely
+        # mentions the app is never picked (or closed) by this fallback.
+        words = _words(app)
+        return [item for item in windows if words and _words(item.title) == words]
+
+    def snapshot(self, app: str) -> WindowSnapshot:
+        matches = self._matching(app)
         if not matches:
             raise NativeWindowsError(f"no visible window matched application: {app}")
         matches.sort(key=lambda item: (not item.foreground, item.title.casefold()))
@@ -738,28 +753,17 @@ class PyWin32WindowBackend:
     def close(self, app: str) -> dict[str, Any]:
         """Request normal window closure without terminating the process."""
         _, _, win32con, win32gui, _ = self._modules()
-        needle = str(app).strip().casefold()
-        if not needle:
-            raise NativeWindowsError("window target app must not be empty")
-
-        def matches() -> list[WindowSnapshot]:
-            return [
-                item
-                for item in self.list_windows()
-                if needle in item.process.casefold() or needle in item.title.casefold()
-            ]
-
-        targets = matches()
+        targets = self._matching(app)
         if not targets:
             raise NativeWindowsError(f"no visible window matched application: {app}")
         for item in targets:
             win32gui.PostMessage(item.hwnd, win32con.WM_CLOSE, 0, 0)
 
         deadline = time.monotonic() + 5.0
-        remaining = matches()
+        remaining = self._matching(app)
         while remaining and time.monotonic() < deadline:
             time.sleep(0.05)
-            remaining = matches()
+            remaining = self._matching(app)
         return {
             "closed": not remaining,
             "requested_windows": len(targets),

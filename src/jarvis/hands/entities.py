@@ -11,7 +11,12 @@ import logging
 import re
 from dataclasses import dataclass
 
-from jarvis.hands.app_catalog import AppCatalog, AppCatalogError, InstalledApp
+from jarvis.hands.app_catalog import (
+    AppCatalog,
+    AppCatalogError,
+    InstalledApp,
+    renamed_product_named,
+)
 from jarvis.hands.grounding import DEFAULT_GROUNDING, GroundingMode
 from jarvis.hands.multilingual import (
     _phonetic_skeleton,
@@ -296,6 +301,12 @@ class AppEntityResolver:
             return self._resolved(proposed, latest_text)
 
         latest_mentioned = self._unique_best(self._mentioned_apps((latest_text,)))
+        if (
+            latest_mentioned is None
+            and proposed is not None
+            and renamed_product_named(latest_text, proposed.display_name)
+        ):
+            return self._resolved(proposed, latest_text)
         if latest_mentioned is not None:
             app, grounded_from = latest_mentioned
             if proposed is not None and proposed.app_id == app.app_id:
